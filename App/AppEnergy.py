@@ -32,6 +32,8 @@ App/AppEnergy.py —— 预测量能功能域（沪深京盘中预测量能）
   bar 序号而非时间标签对齐：盘中 11:30 那根 bar 服务端会标成 13:00，
   按时间对齐会整体错位；按序号 0..239 对齐天然免疫。
   权重 = 0.5 ** ((N-1-i)/halflife)，越近权重越大（默认 N=20、halflife=10）。
+  形状异常日（指数调仓 / 午后爆量）整日剔除：判据是「11:30 累计占比」偏离
+  样本中位数超过 max(4×MAD, 8 个百分点)，见 `_drop_outlier_days`。
   回测（2026-10-15~11-25，30 个交易日，r 表用前 20 日）：11:30 MAPE 5.7%、
   14:00 3.3%、收盘 0.1%。
 
@@ -50,6 +52,7 @@ r 表缓存：落 {app_data_dir}/energy_ratio.json，每天收盘后首次请求
 """
 import json
 import os
+import statistics
 import threading
 import time
 from datetime import datetime
@@ -76,6 +79,15 @@ _BARS_PER_DAY = 240
 # 预测模型参数（见 Docs/预测量能.md 的敏感性扫描：N=20/halflife=10 最优）
 _RATIO_DAYS = 20
 _RATIO_HALFLIFE = 10.0
+
+# 异常日剔除（`_drop_outlier_days`）：日级形状指标 = 11:30 累计占比，
+# 偏离样本中位数超过 max(k×MAD, 8 个百分点) 就整日剔除。
+# 2026-11-27 实测 0.4595（20 日中位 0.6034、MAD 0.0320）：午后 13:01-14:00
+# 一小时成交 6973 亿 = 全天 34.6%，10:40 同刻占比只有 0.3229 —— 78 个交易
+# 日里唯一跌破 0.33 的一天。不剔除时它按 halflife 拿最高权重入表，
+# r(10:40) 会从 0.478 掉到 0.464（-3%），此后每次预测都系统性偏高。
+_RATIO_OUTLIER_MAD = 4.0
+_RATIO_OUTLIER_MIN = 0.08
 
 # eltdx 连接超时（秒）。主站握手 + 一条请求的保守上限
 _TDX_TIMEOUT_SEC = 8.0
@@ -259,8 +271,36 @@ def _fetch_today_minutes(client) -> tuple:
 # r(t) 表：构建 / 缓存
 # ═══════════════════════════════════════════════════════════════════════
 
+def _drop_outlier_days(hist, full):
+    """剔除形状异常日（指数调仓 / 午后爆量），返回真正入表的样本
+
+    指标取「11:30 累计占比」：分时形状里最稳的单一刻度。异常日在这里会掉到
+    0.46 以下（正常日 0.55~0.69），而它恰好拿 halflife 的最高权重 —— 一天的
+    偏差就能把整张表拖偏 2~3 个百分点。
+
+    判据用中位数 ± k×MAD 而不是均值 ± k×标准差：异常日本身会把标准差撑大，
+    3σ 判据反而放它过去。另设 8 个百分点的绝对下限：样本形状几乎一致时
+    MAD 趋近 0，纯 MAD 判据会把只差半个点的正常日也判成离群。
+
+    剔除后不足 5 天就整批保留 —— 宁可带一个异常日，也不能拿 4 天建表。
+    """
+    if len(hist) <= 5:
+        return hist
+    shares = [sum(full[d][:_BARS_PER_DAY // 2]) / sum(full[d]) for d in hist]
+    med = statistics.median(shares)
+    mad = statistics.median([abs(s - med) for s in shares])
+    limit = max(_RATIO_OUTLIER_MAD * mad, _RATIO_OUTLIER_MIN)
+    kept = [d for d, s in zip(hist, shares) if abs(s - med) <= limit]
+    if len(kept) < 5 or len(kept) == len(hist):
+        return hist
+    log.info(
+        "[预测量能] r(t) 表剔除形状异常日: %s（11:30 占比中位 %.3f，阈值 ±%.3f）"
+        % (", ".join(d for d in hist if d not in kept), med, limit))
+    return kept
+
+
 def _build_ratio(client) -> dict:
-    """拉历史分钟线构建 r(t) 表（最近 _RATIO_DAYS 个完整交易日）"""
+    """拉历史分钟线构建 r(t) 表（最近 _RATIO_DAYS 个完整交易日，剔除形状异常日）"""
     per_day = {}
     for code in _CODES:
         for day, arr in _fetch_minute_days(client, code).items():
@@ -282,6 +322,10 @@ def _build_ratio(client) -> dict:
     hist = sorted(full)[-_RATIO_DAYS:]
     if len(hist) < 5:
         raise DataFetchError(f"eltdx 可用完整交易日不足（{len(hist)} 天），无法构建 r(t) 表")
+
+    # 形状异常日整日剔除（指数调仓 / 午后消息爆量）：它们的「同刻占比」与
+    # 正常日差 5 个点以上，又拿最高权重，不剔除会让整张表偏移 2~3%。
+    hist = _drop_outlier_days(hist, full)
 
     cum_of, tot_of = {}, {}
     for day in hist:

@@ -52,6 +52,10 @@ v3（2026-11-26，评审 P2）：`pre`/`closed` 在本地 09:15~15:05 窗口内�
      都挡不住它，只能靠「d < today」这条日历条件（v1 漏了，当日被少记 1.2%）
   ⑰ 盘前：只有服务端那根占位 bar（amount=0）时 bars_done=0 / points=[] /
      pct=0 / delta=0，不吐 -100%；前端那行改「盘前｜昨日总量能 NNNN亿」
+  ⑱ 形状异常日剔除：11:30 累计占比偏离中位数超过 max(4×MAD, 8pp) 的整日剔除
+     （2026-11-27 午后爆量，10:40 同刻占比 0.3229，以最高权重入表会把
+     r(10:40) 拖低 3%）；形状一致的样本不动、偏差 5pp 的不误杀、
+     剔除后不足 5 天整批保留
 
 运行：python Test/test_energy_panel.py
 """
@@ -689,6 +693,51 @@ def test_energy_behavior():
           "盘前照样报准昨日总量能 13928.30 亿", f"实测 {pre['yesterday']}")
     check(pre["shrink"] is False, "盘前不判缩量/放量（前端走中性灰）",
           f"实测 shrink={pre['shrink']}")
+
+    print("[⑱] r 表剔除形状异常日（指数调仓 / 午后爆量）")
+
+    def _build(synth):
+        orig_fetch = E._fetch_minute_days
+        E._fetch_minute_days = lambda client, code: synth
+        try:
+            return E._build_ratio(None)
+        finally:
+            E._fetch_minute_days = orig_fetch
+
+    # ① 全同样的 7 天：MAD=0，绝对下限也挡得住 ⇒ 一个都不剔（解析解护栏）
+    t = _build({f"2026-01-{d:02d}": [1.0] * 240 for d in range(2, 9)})
+    check(t["samples"] == 7 and abs(t["bars"][119] - 0.5) < 1e-9,
+          "形状一致的样本不剔除（MAD=0 时不下手）",
+          f"实测 samples={t['samples']} r[119]={t['bars'][119]:.6f}")
+
+    # ② 8 天，末日把 80% 的量堆在下午（2026-11-27 的形态）：整日剔除
+    synth = {f"2026-02-{d:02d}": [1.0] * 240 for d in range(2, 10)}
+    synth["2026-02-09"] = [0.5] * 120 + [2.0] * 120
+    t = _build(synth)
+    check(t["samples"] == 7, "异常日整日剔除（8 → 7 天）",
+          f"实测 samples={t['samples']}")
+    check(t["trade_date"] == "2026-02-08",
+          "样本末日退回上一个正常日（异常日不得当样本末日）",
+          f"实测 {t['trade_date']}")
+    check(abs(t["bars"][119] - 0.5) < 1e-9,
+          "r(11:30) 不被异常日拖低（不剔除会掉到 0.4625）",
+          f"实测 {t['bars'][119]:.6f}")
+    check(abs(t["bars"][239] - 1.0) < 1e-9, "剔除后末根仍为 1（收盘预测不偏）",
+          f"实测 {t['bars'][239]:.6f}")
+
+    # ③ 偏差 5 个百分点 < 8pp 绝对下限：正常日不误杀
+    synth = {f"2026-03-{d:02d}": [1.0] * 240 for d in range(2, 8)}
+    synth["2026-03-07"] = [0.45] * 120 + [0.55] * 120
+    t = _build(synth)
+    check(t["samples"] == 6, "只差 5 个百分点的日子保留（不误杀）",
+          f"实测 samples={t['samples']}")
+
+    # ④ 剔除后不足 5 天：整批保留（宁带一个异常日，也不拿 4 天建表）
+    synth = {f"2026-04-{d:02d}": [1.0] * 240 for d in range(2, 7)}
+    synth["2026-04-06"] = [0.2] * 120 + [2.0] * 120
+    t = _build(synth)
+    check(t["samples"] == 5, "剔除后不足 5 天 ⇒ 不剔除（保底 5 天）",
+          f"实测 samples={t['samples']}")
 
 
 # ═══════════════════════════════════════════════════════════════════════
