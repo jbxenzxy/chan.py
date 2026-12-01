@@ -799,7 +799,7 @@ def test_energy_behavior():
     synth["2026-02-08"] = [0.01] * 10 + [1.0] * 230                 # 早盘无量
     t = _build(synth)
     check(t["samples"] == 7 and t["trade_date"] == "2026-02-08",
-          "早盘无量的日子仍入表（判据只看 11:30，samples 7 不掉）",
+          "爆量日与无水日都该入表（判据只看 11:30，samples 7 不掉）",
           f"实测 samples={t['samples']} trade_date={t['trade_date']}")
     check(abs(t["bars"][119] - 0.49290368) < 1e-6,
           "r(11:30)=0.492904：爆量日 0.4779、无水日 0.4785，各只偏 2.2pp 都入表",
