@@ -1207,6 +1207,20 @@ COMPONENTS = [
     #   以「回车路径在」为前提，拆开测就会漏掉"按钮没了、入口也没了"这种组合失效。
     ("header_topbar_layout",
      [sys.executable, os.path.join("Test", "test_header_topbar_layout.py")]),
+    # 减持徽标方向过滤（2026-12-02 牧原 002714「减持: √ 07-21~07-20」事故）：
+    #   F10 7615 的 N002 实测三种取值（拟减持 / 拟增持 / **承诺不减持**），原判定
+    #   用 `"减持" not in direction` 子串匹配，「承诺不减持」字面含「减持」二字被当成
+    #   抛压计划 —— 而它实为「增持 5 亿完毕后 12 个月不卖」的锁定承诺，方向正好相反；
+    #   配上一年期窗口（2026-07-21~2027-07-20）徽标从 7 月挂到次年 7 月，且前端只
+    #   输出 MM-DD 把年份吃掉，才显示成倒挂的「07-21~07-20」。用户定版口径：只显示
+    #   真减持区间，「承诺不减持」默认不显示。
+    #   判据（全程离线，桩掉 _fetch_plan_rows）：① 牧原真实两行 → active=False
+    #   （事故锚点）；② 真拟减持照常上报（正向锚点，防过滤过头）；③ 承诺期不得
+    #   拉长真实窗口；④ 拟增持仍不计入；⑤「不减持」类其它写法一并排除；
+    #   ⑥ 进度黑名单仍生效；⑦ 跨年窗口给出带年份 full 日期；⑧ 前端徽标按
+    #   start_full/end_full 判年份（防回退成纯 MM-DD 再倒挂）。
+    ("shareholder_reduction_direction",
+     [sys.executable, os.path.join("Test", "test_shareholder_reduction_direction.py")]),
     # ── 暂不注册（注册即恒红 / 无拦截力，注册了门禁形同虚设）──────────
     #   Test/repro_n4_cleanup_race.py          N4 未修，且脚本只有 return 0
     #                                          （恒通过、无拦截力，须先改成

@@ -3396,11 +3396,22 @@
             // 避免"鼠标在上面窗口时，下面窗口的最后一根K线数据覆盖上面窗口的 OHLC"
             if (!(window._isRenderingBottom && mouseX < 0)) {
                 // 「减持计划」徽标：命中窗口时显示「减持:√ 08-04~11-03」（多窗口取前 2 条）
+                // 跨年窗口必须带年份：后端 start/end 只有 MM-DD，一年期窗口会渲染成
+                // 「12-20~06-19」这种看着像已过期的倒挂区间（2026-12-02 牧原事故的
+                // 「07-21~07-20」即此形态）。同年仍走 MM-DD 紧凑形式，不改变既有观感。
                 let reductionBadge = "";
                 const reduction = chartData.meta.shareholder_reduction;
                 if (reduction && reduction.active) {
+                    const _winLabel = (w) => {
+                        if (!w || !w.start || !w.end) return null;
+                        const y1 = (w.start_full || "").slice(0, 4);
+                        const y2 = (w.end_full || "").slice(0, 4);
+                        return (y1 && y2 && y1 !== y2)
+                            ? w.start_full + "~" + w.end_full
+                            : w.start + "~" + w.end;
+                    };
                     const ws = (reduction.windows || []).slice(0, 2)
-                        .map(w => (w && w.start && w.end) ? w.start + "~" + w.end : null)
+                        .map(_winLabel)
                         .filter(Boolean).join(",");
                     reductionBadge = ` &nbsp; <span class="label" style="color:#e74c3c">减持:</span> <span class="label" style="color:#e74c3c">√${ws ? " " + ws : ""}</span>`;
                 }
