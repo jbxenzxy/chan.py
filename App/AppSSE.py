@@ -2678,8 +2678,11 @@ def _incremental_klines(prev_klines, kl_list, date_fmt):
     last_dt_str = last_klu.time.toFmtStr(date_fmt)
 
     out = list(prev_klines)
-    # 剥离预览bar（末尾条目日期 ≠ chan 最后一根确认K线日期）
-    if out and out[-1]["date"] != last_dt_str:
+    # 剥离预览bar：只弹「比 chan 末根更新」的条目。
+    # 不能写成 != —— 休市/空档期快照尾部是**真实确认根**（方案 A 下预览根要等
+    # 下一帧 tick 才补），用 != 会把这根真实确认根连同成交量一起弹掉，且增量
+    # 缓存复用不自愈 ⇒ 图上永久少一根（跨休市/批量跳根时可达）。
+    if out and out[-1]["date"] > last_dt_str:
         out.pop()
     if out and out[-1]["date"] == last_dt_str:
         # 尾部K线未变：仅更新 OHLC（合并场景）

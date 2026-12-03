@@ -256,6 +256,32 @@ def test_merge_preview_across_break(failures):
     print("[PASS] ⑦ 跨休市复市: 11:29 保留，13:30 合并修正（vol 0→2305）")
 
 
+def test_merge_no_preview_tail(failures):
+    """休市期尾部**没有预览根**（只剩真实确认根），chan 一次跳到 13:30。
+
+    方案 A 的新常态：休市时不追加预览根 ⇒ 快照末条是真实确认根。若剥离判据写成
+    「末条日期 ≠ chan 末根就弹掉」，会把这根真实确认根（此处 11:29，vol=518）
+    一起弹掉，增量缓存复用不自愈，图上永久少一根。
+    """
+    ex = [
+        _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
+        _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.0, 100.6, 99.8, 100.4, vol=518),
+    ]
+    kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
+        _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 101.0, 100.2, 100.9, 2305)]})]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    dates = [b["date"][-5:] for b in out]
+    ok = (len(out) == 3 and dates == ["11:28", "11:29", "13:30"]
+          and out[1]["vol"] == 518 and out[2]["vol"] == 2305 and idx == 2)
+    if not ok:
+        failures.append("⑧ 无预览根尾部：11:29 被当预览根弹掉 / 13:30 未追加")
+        print(f"[FAIL] ⑧ 无预览根尾部: len={len(out)} dates={dates} "
+              f"vols={[b.get('vol') for b in out]} idx={idx}")
+        return
+    print("[PASS] ⑧ 无预览根尾部: 11:29 保留（vol=518），13:30 追加（vol=2305）")
+
+
 def main():
     ap = argparse.ArgumentParser(description="边界预览根（假K线）守护用例")
     ap.add_argument("--update", action="store_true", help="兼容 run_all --update")
@@ -269,6 +295,7 @@ def main():
     test_15s_format(failures)
     test_no_arithmetic_preview(failures)
     test_merge_preview_across_break(failures)
+    test_merge_no_preview_tail(failures)
 
     print()
     if failures:
