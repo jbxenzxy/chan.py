@@ -3976,14 +3976,42 @@
             }
         }
 
+        // 「某个时间片起点」在本合约历史里是否真的开过盘。
+        // 用途：末根已收盘、行情源还没把下一根送过来时，区分两种沉默 ——
+        //   · 这一段时间没有成交（行情源要等该周期第一笔成交才生成新根，实测
+        //     DCE.i 1m 的空档 6~8 秒）；
+        //   · 已经休市（收盘 / 午休 / 小节休息）。
+        // 判据只看历史：该时刻（HH:MM 或 HH:MM:SS）是否作为某一根的起点出现过。
+        //   开过盘的时刻必然在历史里出现过；休市边界（15:00 / 11:30 / 10:15 …）
+        //   从不作为任何一根的起点出现，所以休市时不会凭空走表。
+        // 只倒查最近 3000 根：1m≈50 小时、15s≈12.5 小时，覆盖当日全部时段足够，
+        // 又避免在 1 万根序列上每秒做全表比较。
+        function _bucketStartTraded(klines, startDt, todLen) {
+            const pad2 = (n) => (n < 10 ? '0' + n : String(n));
+            let key = pad2(startDt.getHours()) + ':' + pad2(startDt.getMinutes());
+            if (todLen > 5) key += ':' + pad2(startDt.getSeconds());
+            const from = Math.max(0, klines.length - 3000);
+            for (let i = klines.length - 1; i >= from; i--) {
+                const d = klines[i] && klines[i].date;
+                if (typeof d === 'string' && d.length >= key.length
+                    && d.slice(d.length - key.length) === key) return true;
+            }
+            return false;
+        }
+
         function _calcCountdownState(freq, data) {
             // 返回倒计时计算状态，或 null（不显示）
             // freq/data 缺省时使用全局 currentFreq/chartData（上窗/单窗）
-            // 显示判据只有一个：**末根K线是否正在走**（末根区间覆盖「现在」，
-            // 见下方 klineEnd 判定）。不能用 realtimeStartTime（= 是否设了
-            // start）代替它：选点是改 L 不改 R（需求⑹），选点态 R 仍是最新、
-            // 末根就是当前正在走的K线，倒计时应当照常显示；只有复盘态末根
-            // 冻结在复盘点、末根已走完，才不显示。
+            // 显示判据 = **当前时间片是否在走**，两段：
+            //   ① 末根区间覆盖「现在」（末根正在走）→ 显示它；
+            //   ② 末根刚收盘、行情源还没送来下一根，但下一根的起点在本合约历史里
+            //      确实是开盘时刻 → 按该时间片继续走表（_bucketStartTraded）。
+            //      这一格是行情源的成交流决定的，不借它倒计时会在每个整分处断掉、
+            //      再出现在更小的读数上（用户 2026-12-03 反馈「00:57 变 00:53」）。
+            //   ③ 其余（复盘态末根冻结、休市、陈旧末根）→ 不显示。
+            // 不能用 realtimeStartTime（= 是否设了 start）代替「末根是否在走」：
+            // 选点是改 L 不改 R（需求⑹），选点态 R 仍是最新、末根就是当前正在走的
+            // K线，倒计时应当照常显示；只有复盘态末根冻结在复盘点才不显示。
             freq = freq || currentFreq;
             data = data || chartData;
             if (!isRealtimeMode) return null;
@@ -4002,11 +4030,17 @@
             const hh = parseInt(parts[3]), min = parseInt(parts[4]);
             const ss = parts.length >= 6 ? parseInt(parts[5]) : 0;
             const klineStart = new Date(yy, mm, dd, hh, min, ss);
-            const klineEnd = new Date(klineStart.getTime() + freqSec * 1000);
+            let klineEnd = new Date(klineStart.getTime() + freqSec * 1000);
             const now = new Date();
-            // 末根已走完（复盘态末根冻结在复盘点、或休市时最后一根已收盘）
-            // ⇒ 没有「正在走」的K线，不画倒计时。
-            if (now.getTime() >= klineEnd.getTime()) return null;
+            if (now.getTime() >= klineEnd.getTime()) {
+                // 末根已走完。可能只是「这一格还没成交」：行情源要等该周期第一笔
+                // 成交才把新根送过来，倒计时若就此收掉，每个整分都要断一次、再出现
+                // 在更小的读数上。只在「下一根起点确实是本合约的开盘时刻」时才借这一格。
+                if (!_bucketStartTraded(data.klines, klineEnd, parts.length >= 6 ? 8 : 5)) return null;
+                klineEnd = new Date(klineEnd.getTime() + freqSec * 1000);
+                // 双保险：只借一格。末根已陈旧（落后超过一个周期）⇒ 照旧不显示。
+                if (now.getTime() >= klineEnd.getTime()) return null;
+            }
             const remaining = Math.max(0, (klineEnd.getTime() - now.getTime()) / 1000);
 
             const remMin = Math.floor(remaining / 60);

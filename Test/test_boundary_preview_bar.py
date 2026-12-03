@@ -39,7 +39,7 @@ if not hasattr(typing, "Self"):
     except ImportError:
         pass
 
-from App.AppSSE import _sync_forming_bar
+from App.AppSSE import _sync_forming_bar, _incremental_klines
 
 FMT_1M = "%Y/%m/%d %H:%M"
 FMT_15S = "%Y/%m/%d %H:%M:%S"
@@ -219,6 +219,43 @@ def test_no_arithmetic_preview(failures):
     print("[PASS] ⑥ 结构棘轮: 无算术推算残留，4 处调用点齐全")
 
 
+# ── ⑦ 跨休市复市：确认时合并，不把上一时段已确认根弹掉 ────────────────
+def _ckl(date_str, ns, o, h, l, c, vol):
+    """最小 CKLine 桩：_incremental_klines 只用到 time / OHLC / trade_info。"""
+    tm = type("TM", (), {"ts": ns / 1e9, "toFmtStr": lambda self, fmt: date_str})()
+    ti = type("TI", (), {"metric": {"volume": vol, "turnover": 0}})()
+    return type("U", (), {"time": tm, "open": o, "high": h, "low": l,
+                          "close": c, "trade_info": ti})()
+
+
+def test_merge_preview_across_break(failures):
+    """午休 11:30–13:30：快照尾部是 [11:29 已确认, 13:30 预览]，chan 确认 13:30。
+
+    方案 A 下预览根补在上一时段末根之后，日期与 chan 末根相同 ⇒ 走「就地合并修正」，
+    11:29 必须留下（旧写法会在剥离预览根时把它一起弹掉，半小时的根凭空消失）。
+    """
+    ex = [
+        _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.0, 100.6, 99.8, 100.4, vol=518),
+        _bar("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 100.4, 100.4, 100.4, vol=0),
+    ]
+    kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
+        _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 101.0, 100.2, 100.9, 2305)]})]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    ok = (len(out) == 2
+          and out[0]["date"] == "2026/12/03 11:29"
+          and out[1]["date"] == "2026/12/03 13:30"
+          and out[1]["vol"] == 2305
+          and abs(out[1]["close"] - 100.9) < 1e-6
+          and idx == 1)
+    if not ok:
+        failures.append("⑦ 跨休市复市：11:29 被弹出 / 13:30 未合并修正")
+        print(f"[FAIL] ⑦ 跨休市合并: len={len(out)} dates={[b['date'] for b in out]} "
+              f"vol={out[-1].get('vol')} idx={idx}")
+        return
+    print("[PASS] ⑦ 跨休市复市: 11:29 保留，13:30 合并修正（vol 0→2305）")
+
+
 def main():
     ap = argparse.ArgumentParser(description="边界预览根（假K线）守护用例")
     ap.add_argument("--update", action="store_true", help="兼容 run_all --update")
@@ -231,6 +268,7 @@ def main():
     test_same_bar_refresh(failures)
     test_15s_format(failures)
     test_no_arithmetic_preview(failures)
+    test_merge_preview_across_break(failures)
 
     print()
     if failures:

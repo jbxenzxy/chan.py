@@ -24,6 +24,10 @@
   ⑦ 每秒定时器：实时态重绘；复盘态零空转；末根刚走完那一秒重绘一次（擦除）
   ⑧ drawCountdownBar（真实实现）：状态为 null 时把边界归 null
   ⑨ 判别力自证：把判据改回旧写法（realtimeStartTime 短路）→ ② 必须转红
+  ⑬ 末根已收盘、行情源还没送来新根（2026-12-03 用户反馈「00:57 变 00:53」）：
+     该时间片确实开过盘（历史里有该时刻）→ 借一格继续走表；休市（历史里没有
+     该时刻）/ 末根陈旧超过一格 → 不显示
+  ⑭ 判别力自证：抽掉「该时刻开过盘」守卫 → ⑬b 必须转红（休市也走表）
 
 抽取靠「签名锚点 + 花括号配对」；锚点消失/花括号不配对即判失败（防漂移）。
 node 不在位 → 整体 SKIP（返回 0，不假装通过）。
@@ -43,6 +47,7 @@ APP_JS = os.path.join(REPO_ROOT, "Frontend", "app.js")
 
 # 抽取锚点（改前端时这些签名就是契约）
 ANCHOR_CALC = "function _calcCountdownState("
+ANCHOR_TRADED = "function _bucketStartTraded("
 ANCHOR_DRAW = "function drawCountdownBar("
 ANCHOR_REDRAW = "function _redrawCountdown("
 ANCHOR_INIT = "function connectRealtimeInit("
@@ -54,6 +59,9 @@ JUDGE_NOW = "if (!isRealtimeMode) return null;"
 JUDGE_PRE_FIX = "if (!isRealtimeMode || realtimeStartTime) return null;"
 # 复盘挂起护条（判别力自证用）：抽掉它，⑩b 必须转红（复现「把剩余秒数走完」）
 JUDGE_PENDING = "if (replayPending) return null;"
+# 借格守卫（判别力自证用）：抽掉它，⑬b 必须转红（休市也会走表）
+JUDGE_TRADED = ("if (!_bucketStartTraded(data.klines, klineEnd, "
+                "parts.length >= 6 ? 8 : 5)) return null;")
 
 
 def _read(path):
@@ -145,6 +153,8 @@ function _drawToolbarDock(area) { dockCalls++; }
 
 
 // ── 被测源码（从 Frontend/app.js 抽取，逐字）──
+@@TRADED@@
+
 @@CALC@@
 
 @@DRAW@@
@@ -263,6 +273,41 @@ OUT.t_pending = renderCount;
 replayPending = false;
 OUT.c10_resumed = _shown(_calcCountdownState());
 
+// ⑬ 末根刚收盘、行情源还没送来新根（2026-12-03 用户反馈「00:57 变 00:53」）
+//   借一格继续走表，但只在「该时间片起点确实是本合约的开盘时刻」时借。
+//   构造：末根 = 上一分钟；历史里放一根「同 HH:MM」的旧根 = 该时刻开过盘
+function _fmtHMS(d) {
+    return _fmt(d) + ':' + String(d.getSeconds()).padStart(2, '0');
+}
+isRealtimeMode = true; realtimeStartTime = null; currentFreq = '1m'; replayPending = false;
+var _now = new Date();
+var _prevMin = new Date(_now.getTime() - 60 * 1000);
+var _sameTodLastDay = new Date(_now.getTime() - 24 * 3600 * 1000);
+//   ⑬a 开盘时刻已知 ⇒ 显示，剩余秒数 ≈ 本分钟剩余（54~60）
+chartData = {klines: [{date: _fmt(_sameTodLastDay)}, {date: _fmt(_prevMin)}]};
+var _st13a = _calcCountdownState();
+OUT.c13a = _shown(_st13a);
+OUT.c13a_rem = _st13a ? Math.round(_st13a.remaining) : -1;
+OUT.c13a_expect = 60 - _now.getSeconds();   // 借格后应等于「本分钟剩余」
+//   ⑬b 休市：历史里没有该时刻（用 2 小时前那个 HH:MM 顶替）⇒ 不显示
+var _otherTod = new Date(_now.getTime() - 2 * 3600 * 1000);
+chartData = {klines: [{date: _fmt(_otherTod)}, {date: _fmt(_prevMin)}]};
+OUT.c13b = _shown(_calcCountdownState());
+//   ⑬c 陈旧末根（3 分钟前）⇒ 只借一格，仍不显示
+var _oldBar = new Date(_now.getTime() - 180 * 1000);
+var _oldNext = new Date(_oldBar.getTime() + 60 * 1000);
+chartData = {klines: [{date: _fmt(_oldNext)}, {date: _fmt(_oldBar)}]};
+OUT.c13c = _shown(_calcCountdownState());
+//   ⑬d 15s 周期：区间起点按 HH:MM:SS 比对 —— 历史里有该秒 ⇒ 借格生效
+currentFreq = '15s';
+chartData = {klines: [{date: _fmtHMS(_sameTodLastDay)}, {date: _fmtHMS(new Date(_now.getTime() - 15 * 1000))}]};
+OUT.c13d = _shown(_calcCountdownState());
+//   ⑬e 15s：历史里没有该秒（用 7 秒前那根顶替）⇒ 不借
+chartData = {klines: [{date: _fmtHMS(new Date(_now.getTime() - 7 * 1000))},
+                      {date: _fmtHMS(new Date(_now.getTime() - 15 * 1000))}]};
+OUT.c13e = _shown(_calcCountdownState());
+currentFreq = '1m';
+
 console.log(JSON.stringify(OUT));
 """
 
@@ -270,6 +315,7 @@ console.log(JSON.stringify(OUT));
 def _collect(failures):
     js = _read(APP_JS)
     got = {
+        "traded": _extract(js, ANCHOR_TRADED),
         "calc": _extract(js, ANCHOR_CALC),
         "draw": _extract(js, ANCHOR_DRAW),
         "redraw": _extract(js, ANCHOR_REDRAW),
@@ -281,6 +327,7 @@ def _collect(failures):
 
 def _run(src, calc_src):
     harness = (HARNESS
+               .replace("@@TRADED@@", src["traded"])
                .replace("@@CALC@@", calc_src)
                .replace("@@DRAW@@", src["draw"])
                .replace("@@REDRAW@@", src["redraw"]))
@@ -334,6 +381,16 @@ def test_display_judgement(src, failures):
            res["c10_pending"], False)
     _check(failures, "[⑩c] 挂起期间每秒定时器零空转", res["t_pending"], 0)
     _check(failures, "[⑩d] 挂起解除（数据落地）→ 判据恢复", res["c10_resumed"], True)
+
+    print("-- 整分空档：末根收盘后借一格继续走表（2026-12-03 反馈「00:57 变 00:53」）--")
+    _check(failures, "[⑬a] 下一格的确是开盘时刻（历史有该时刻）→ 显示",
+           res["c13a"], True)
+    _check(failures, "[⑬a2] 借格后读数 = 本分钟剩余（与壁钟差 ≤2 秒）",
+           (abs(res["c13a_rem"] - res["c13a_expect"]) <= 2), True)
+    _check(failures, "[⑬b] 休市（历史里没有该时刻）→ 不显示", res["c13b"], False)
+    _check(failures, "[⑬c] 末根陈旧超过一格 → 只借一格，仍不显示", res["c13c"], False)
+    _check(failures, "[⑬d] 15s：区间起点按 HH:MM:SS 命中 → 显示", res["c13d"], True)
+    _check(failures, "[⑬e] 15s：该秒在历史里不存在 → 不显示", res["c13e"], False)
     return res
 
 
@@ -397,6 +454,20 @@ def test_discriminating_power(src, failures, real):
            res2["c10_pending"], True)
     _check(failures, "[⑫b] 变异版：挂起前后判据不受影响",
            (res2["c10_live"], res2["c10_resumed"]), (True, True))
+
+    # 第三处判别力自证：抽掉「该时刻确实开过盘」守卫 ⇒ ⑬b（休市）必须转红
+    if JUDGE_TRADED not in src["calc"]:
+        failures.append("[⑭ ] 未在抽取源码中找到借格守卫锚点")
+        print("[FAIL] 未找到借格守卫锚点，无法做变异自证")
+        return
+    mutant3 = src["calc"].replace(JUDGE_TRADED, "", 1)
+    res3, err3 = _run(src, mutant3)
+    if res3 is None or res3 is False:
+        failures.append("[⑭ ] 借格变异版本 node 执行失败")
+        print("[FAIL] 借格变异版本执行失败:\n" + str(err3)[:800])
+        return
+    _check(failures, "[⑭a] 变异版：休市也照样走表（复现无守卫原状）", res3["c13b"], True)
+    _check(failures, "[⑭b] 变异版：开盘时刻借格不受影响", res3["c13a"], True)
 
 
 def main():
