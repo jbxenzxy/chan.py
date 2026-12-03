@@ -1207,7 +1207,7 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
                     _bds = _bdt.strftime(_get_date_fmt(freq))
                     _ex = init_data.get('klines', [])
                     if not _ex or _ex[-1]['date'] != _bds:
-                        _ex.append({'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
+                        _ex.append({'_preview': True, 'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
                             'open': round(float(_lr.get('open', 0) or 0), 3),
                             'high': round(float(_lr.get('high', 0) or 0), 3),
                             'low': round(float(_lr.get('low', 0) or 0), 3),
@@ -1728,7 +1728,7 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
                 _bds = _bdt.strftime(_get_date_fmt(main_freq))
                 _ex = main_snapshot.get('klines', [])
                 if not _ex or _ex[-1]['date'] != _bds:
-                    _ex.append({'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
+                    _ex.append({'_preview': True, 'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
                         'open': round(float(_lr.get('open', 0) or 0), 3),
                         'high': round(float(_lr.get('high', 0) or 0), 3),
                         'low': round(float(_lr.get('low', 0) or 0), 3),
@@ -1745,7 +1745,7 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
                 _bds = _bdt.strftime(_get_date_fmt(sub_freq))
                 _ex = sub_snapshot.get('klines', [])
                 if not _ex or _ex[-1]['date'] != _bds:
-                    _ex.append({'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
+                    _ex.append({'_preview': True, 'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
                         'open': round(float(_lr.get('open', 0) or 0), 3),
                         'high': round(float(_lr.get('high', 0) or 0), 3),
                         'low': round(float(_lr.get('low', 0) or 0), 3),
@@ -2652,6 +2652,7 @@ def _sync_forming_bar(klines_list, src_row, date_fmt):
     if last_ds is not None and src_ds < last_ds:
         return False
     klines_list.append({
+        '_preview': True,
         'date': src_ds, 'timestamp': int(src_dt_ns // 1000000),
         'open': round(float(src_row.get("open", 0) or 0), 3),
         'high': round(float(src_row.get("high", 0) or 0), 3),
@@ -2666,8 +2667,9 @@ def _sync_forming_bar(klines_list, src_row, date_fmt):
 def _incremental_klines(prev_klines, kl_list, date_fmt):
     """增量更新 klines：复用缓存，仅追加新确认K线 / 修正尾部。
 
-    prev_klines 可含末尾预览bar（调用方追加，date 为下一根形成K线），
-    本函数剥离预览bar后返回纯确认K线，调用方再追加新预览bar。
+    prev_klines 可含末尾预览bar（带 _preview 标记，由 _sync_forming_bar 追加，
+    date 为下一根形成K线）。本函数剥离**全部**尾部预览bar后返回纯确认K线，
+    调用方再追加新预览bar。
 
     返回 (klines_out, changed_idx)：
       changed_idx = 需重算 MACD 的起始下标（新追加/合并修正的最后一根）。
@@ -2678,11 +2680,15 @@ def _incremental_klines(prev_klines, kl_list, date_fmt):
     last_dt_str = last_klu.time.toFmtStr(date_fmt)
 
     out = list(prev_klines)
-    # 剥离预览bar：只弹「比 chan 末根更新」的条目。
-    # 不能写成 != —— 休市/空档期快照尾部是**真实确认根**（方案 A 下预览根要等
-    # 下一帧 tick 才补），用 != 会把这根真实确认根连同成交量一起弹掉，且增量
-    # 缓存复用不自愈 ⇒ 图上永久少一根（跨休市/批量跳根时可达）。
+    # 1) 比 chan 末根更新的条目一定是预览根（确认根不会超前）⇒ 弹掉。
     if out and out[-1]["date"] > last_dt_str:
+        out.pop()
+    # 2) 比 chan 末根**更旧**的条目：只有带 _preview 标记的才是预览根，弹掉。
+    #    chan 一次跳 ≥2 根时，上一帧的预览根会落到 chan 末根之前；它只是预览态
+    #    （vol=0、OHLC 未落定），留着会冒充确认根，且缓存复用不自愈。
+    #    无标记的更旧条目是**真确认根**（休市/空档期尾部），必须保留 —— 这是
+    #    P1 的修法（旧判据 != 会把 11:29 vol=518 一起弹掉）。
+    while out and out[-1].get("_preview") and out[-1]["date"] < last_dt_str:
         out.pop()
     if out and out[-1]["date"] == last_dt_str:
         # 尾部K线未变：仅更新 OHLC（合并场景）
@@ -2694,6 +2700,8 @@ def _incremental_klines(prev_klines, kl_list, date_fmt):
             "vol": int(last_klu.trade_info.metric.get("volume", 0) or 0),
             "amount": round(last_klu.trade_info.metric.get("turnover", 0) or 0, 2),
         })
+        # 该根已拿到确认值 ⇒ 摘掉预览标记，否则下一帧会把它当预览根再弹一次
+        out[-1].pop("_preview", None)
         return out, len(out) - 1
     # 新确认K线：追加
     out.append({

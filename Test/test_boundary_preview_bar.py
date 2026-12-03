@@ -8,7 +8,8 @@
 自动下单路径同源消费这条快照，假K线会进交易引擎的 bar 流。
 
 修法（2026-12-03，方案 A）：预览根一律对齐数据源当前形成中的那根K线
-（`App.AppSSE._sync_forming_bar`），不再做算术推算。本用例锁定六条行为：
+（`App.AppSSE._sync_forming_bar`），不再做算术推算。预览根带 `_preview` 标记，
+增量快照按标记剥离（2026-12-03 17:xx 加固，见 ⑨~⑪）。本用例锁定十一条行为：
 
   ① 收盘边界不造根：数据源末根仍是 14:59 ⇒ 快照末根保持 14:59，不出现 15:00
   ② 复市补新根：数据源出现 10:30 ⇒ 末根追加为 10:30（真实 OHLC、vol=0、指标继承）
@@ -17,6 +18,11 @@
   ⑤ 15s 周期：日期串带秒，比较与追加同样成立
   ⑥ 结构棘轮：AppSSE 里不再出现「completed + 周期」的推算写法，且四处调用点齐全
      （单窗/双窗 各一处 tick 分支 + 一处K线完成分支），防止把算术推算改回来
+  ⑦ 跨休市复市：11:29 保留，13:30 就地合并修正（vol 0→2305），不新增根
+  ⑧ 无预览根尾部：休市期尾部只剩真确认根，chan 跳根不得把它弹掉
+  ⑨ 更旧预览根（多根尾部）：chan 跳 ≥2 根时 11:30 预览根必须按标记剥离
+  ⑩ 单根更旧预览根：同上，尾部只有一根预览态时也不得冒充确认根
+  ⑪ 合并后清标记：预览根拿到确认值后摘 `_preview`，避免下一帧重复弹/追加
 
 运行：python Test/test_boundary_preview_bar.py            # 校验（run_all 组件）
       python Test/test_boundary_preview_bar.py --update   # 兼容 run_all --update
@@ -55,11 +61,15 @@ def _src(ns, o, h, l, c):
     return {"datetime": ns, "open": o, "high": h, "low": l, "close": c}
 
 
-def _bar(date_str, ns, o, h, l, c, vol=0, dif=0, dea=0, macd=0, rsi=0):
-    return {"date": date_str, "timestamp": ns // 1000000,
-            "open": o, "high": h, "low": l, "close": c,
-            "vol": vol, "amount": 0,
-            "dif": dif, "dea": dea, "macd": macd, "rsi": rsi}
+def _bar(date_str, ns, o, h, l, c, vol=0, dif=0, dea=0, macd=0, rsi=0,
+         preview=False):
+    b = {"date": date_str, "timestamp": ns // 1000000,
+         "open": o, "high": h, "low": l, "close": c,
+         "vol": vol, "amount": 0,
+         "dif": dif, "dea": dea, "macd": macd, "rsi": rsi}
+    if preview:
+        b["_preview"] = True
+    return b
 
 
 # ── ① 收盘边界：数据源没有下一根 ⇒ 不造根 ──────────────────────────
@@ -282,6 +292,81 @@ def test_merge_no_preview_tail(failures):
     print("[PASS] ⑧ 无预览根尾部: 11:29 保留（vol=518），13:30 追加（vol=2305）")
 
 
+def test_stale_preview_tail_two_bars(failures):
+    """尾部预览根**比 chan 末根更旧**（chan 一次跳 ≥2 根）⇒ 必须按标记剥离。
+
+    chan 跳根时，上一帧的预览根会落在 chan 末根之前。若剥离只判「日期比 chan
+    末根新」，这根 vol=0 的预览态会被当成确认根留下，且缓存复用不自愈 —— 图上
+    多一根假K线直到重连，与方案 A 的目标冲突。
+    """
+    ex = [
+        _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
+        _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.0, 100.6, 99.8, 100.4, vol=518),
+        _bar("2026/12/03 11:30", _ns(2026, 12, 3, 11, 30), 100.4, 100.4, 100.4, 100.4,
+             vol=0, preview=True),
+    ]
+    kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
+        _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 101.0, 100.2, 100.9, 2305)]})]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    dates = [b["date"][-5:] for b in out]
+    ok = (len(out) == 3 and dates == ["11:28", "11:29", "13:30"]
+          and out[2]["vol"] == 2305 and idx == 2)
+    if not ok:
+        failures.append("⑨ 更旧预览根尾部：11:30 预览根未剥离 / 13:30 未追加")
+        print(f"[FAIL] ⑨ 更旧预览根尾部: len={len(out)} dates={dates} "
+              f"vols={[b.get('vol') for b in out]} idx={idx}")
+        return
+    print("[PASS] ⑨ 更旧预览根尾部: 11:30 预览根被剥离，11:29 真值保留，13:30 追加")
+
+
+def test_stale_preview_single_tail(failures):
+    """尾部是**单根预览根**且比 chan 末根旧 ⇒ 同样按标记剥离，不冒充确认根。"""
+    ex = [
+        _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
+        _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.3, 100.6, 100.1, 100.5,
+             vol=0, preview=True),
+    ]
+    kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
+        _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 101.0, 100.2, 100.9, 2305)]})]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    dates = [b["date"][-5:] for b in out]
+    ok = (len(out) == 2 and dates == ["11:28", "13:30"]
+          and out[1]["vol"] == 2305 and idx == 1)
+    if not ok:
+        failures.append("⑩ 单根更旧预览根：未剥离（预览态冒充确认根）")
+        print(f"[FAIL] ⑩ 单根更旧预览根: len={len(out)} dates={dates} "
+              f"vols={[b.get('vol') for b in out]} idx={idx}")
+        return
+    print("[PASS] ⑩ 单根更旧预览根: 11:29 预览态被剥离，13:30 追加")
+
+
+def test_preview_flag_cleared_after_merge(failures):
+    """预览根被确认为真值（同日期合并）后，必须摘掉 _preview 标记。
+
+    否则下一帧剥离循环会把这根**已确认**的根再弹一次，白跑一次 pop+append，
+    并让 changed_idx 在无变化时抖动、触发多余的 MACD 重算。
+    """
+    ex = [
+        _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
+        _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.3, 100.6, 100.1, 100.5,
+             vol=0, preview=True),
+    ]
+    kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
+        _ckl("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.0, 100.6, 99.8, 100.4, 518)]})]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    ok = (len(out) == 2 and out[1]["vol"] == 518
+          and not out[1].get("_preview") and idx == 1)
+    if not ok:
+        failures.append("⑪ 合并后未清预览标记：下一帧会把确认根再弹一次")
+        print(f"[FAIL] ⑪ 合并后清标记: len={len(out)} vol={out[1].get('vol')} "
+              f"_preview={out[1].get('_preview')} idx={idx}")
+        return
+    print("[PASS] ⑪ 合并后清标记: 11:29 落定为真值（vol=518）且 _preview 已摘")
+
+
 def main():
     ap = argparse.ArgumentParser(description="边界预览根（假K线）守护用例")
     ap.add_argument("--update", action="store_true", help="兼容 run_all --update")
@@ -296,6 +381,9 @@ def main():
     test_no_arithmetic_preview(failures)
     test_merge_preview_across_break(failures)
     test_merge_no_preview_tail(failures)
+    test_stale_preview_tail_two_bars(failures)
+    test_stale_preview_single_tail(failures)
+    test_preview_flag_cleared_after_merge(failures)
 
     print()
     if failures:

@@ -34,6 +34,7 @@
       "vol": 10
      },
      {
+      "_preview": true,
       "amount": 0,
       "dea": 0.05,
       "dif": 0.1,
@@ -83,6 +84,7 @@
       "vol": 10
      },
      {
+      "_preview": true,
       "amount": 0,
       "dea": 0.05,
       "dif": 0.1,
@@ -143,6 +145,7 @@
      "vol": 10
     },
     {
+     "_preview": true,
      "amount": 0,
      "dea": 0.05,
      "dif": 0.1,
