@@ -615,6 +615,16 @@ COMPONENTS = [
     ("p71_run_segments",
      [sys.executable, os.path.join("Trading", "Test",
                                    "test_p71_run_segments.py")]),
+    # SSE 帧 → 事件 时序守护（2026-12-03，边界假 K 线修复的引擎侧闭环）：
+    #   `SseSource._on_frame` 是「一帧快照 JSON → bar/signal 事件」的唯一入口，
+    #   改动前后**零直接覆盖**（全仓 `_on_frame` 仅命中实现自身）。喂的都是剥离后
+    #   的干净帧序列（klines 不带 _preview），钉住 ①confirmed 延迟一根（第 N 帧的
+    #   bar 要等第 N+1 帧才交付）②边界帧不产假根 ③新鲜度容差边界（边界帧上距离
+    #   1 根放行 / 2 根丢弃 —— P2-1 回测要覆盖的正是这一档）④帧内幂等 ⑤last 模式
+    #   立即交付。四组变异（去延迟 / >改>= / 关过滤 / 去幂等）必须转红。
+    ("sse_on_frame_sequence",
+     [sys.executable, os.path.join("Trading", "Test",
+                                   "test_sse_on_frame_sequence.py")]),
     # 盈亏比「文档不复述取值」护栏（2026-09-23，p63）：
     #   改某品种盈亏比时不该被迫同步改一堆注释 / README / 测试描述 —— 具体倍数只许写在
     #   档案条目上。判据 = 注释与字符串常量里「语境词（win_loss_ratio / 盈亏比 / L3）
