@@ -509,9 +509,9 @@ def calculate_rsi_stream(closes, period=RSI_CYCLE):
 def _inherit_metrics_for_preview_bar(klines_list):
     """让预览K线（列表最后一根）继承前一根已确认K线的指标值，避免跳变。
 
-    预览K线的close是假数据（壁钟触发时用冻结K线的close填充），
-    重算全序列指标反而引入误差，不如直接继承前一根的值，
-    等后续真实tick到来时再由tick路径用真实数据重算覆盖。
+    预览K线的 OHLC 取自数据源当前形成中的那根K线（见 AppSSE._sync_forming_bar），
+    指标则直接继承前一根已确认K线的值：重算全序列反而引入误差，等后续真实 tick
+    到来时再由 tick 路径用真实数据重算覆盖。
 
     继承字段 = SSE 下发给前端的全部指标（dif / dea / macd + rsi）。
     """

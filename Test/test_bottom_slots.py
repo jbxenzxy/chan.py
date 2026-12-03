@@ -416,8 +416,11 @@ def test_rsi_numeric():
         and sse.count("_apply_rsi_full(klines_out)") == 2,
         "def=%d call=%d" % (sse.count("def _apply_rsi_full("),
                             sse.count("_apply_rsi_full(klines_out)")))
-    rec("②", "AppSSE：5 处预览 bar 字典都补了 'rsi': 0",
-        sse.count("'rsi': 0") == 5, str(sse.count("'rsi': 0")))
+    # 预览 bar 字典处数：单窗 init / 双窗 init ×2 / _sync_forming_bar。
+    # 2026-12-03：单窗与双窗「K线完成」分支的字典收敛到 _sync_forming_bar（原 5 处），
+    # 该函数内的字典同样带 'rsi': 0 ⇒ 计数棘轮同步 5 → 4。
+    rec("②", "AppSSE：4 处预览 bar 字典都补了 'rsi': 0",
+        sse.count("'rsi': 0") == 4, str(sse.count("'rsi': 0")))
 
 
 # ══════════════════════════════════════════════════════════════════

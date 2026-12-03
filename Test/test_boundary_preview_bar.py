@@ -1,0 +1,246 @@
+# -*- coding: utf-8 -*-
+"""
+边界预览根（假K线）—— 行为回归守护用例
+=====================================================================
+背景：SSE 快照末根（预览根）原先由「completed + 周期秒数」算术推算。休市时段
+推算出来的那一刻交易所从不产生K线，于是图上多出一根不存在的假K线：它在整个
+休市期间驻留，复市后被新时段价格覆盖而时间戳仍停在边界时刻。`--source sse`
+自动下单路径同源消费这条快照，假K线会进交易引擎的 bar 流。
+
+修法（2026-12-03，方案 A）：预览根一律对齐数据源当前形成中的那根K线
+（`App.AppSSE._sync_forming_bar`），不再做算术推算。本用例锁定六条行为：
+
+  ① 收盘边界不造根：数据源末根仍是 14:59 ⇒ 快照末根保持 14:59，不出现 15:00
+  ② 复市补新根：数据源出现 10:30 ⇒ 末根追加为 10:30（真实 OHLC、vol=0、指标继承）
+  ③ 更旧不回退：数据源末根比快照末根旧 ⇒ 不追加、不改写（防御分支）
+  ④ 同根刷新：同一根的新价格 ⇒ 只改 OHLC，不动时间戳与根数
+  ⑤ 15s 周期：日期串带秒，比较与追加同样成立
+  ⑥ 结构棘轮：AppSSE 里不再出现「completed + 周期」的推算写法，且四处调用点齐全
+     （单窗/双窗 各一处 tick 分支 + 一处K线完成分支），防止把算术推算改回来
+
+运行：python Test/test_boundary_preview_bar.py            # 校验（run_all 组件）
+      python Test/test_boundary_preview_bar.py --update   # 兼容 run_all --update
+"""
+import argparse
+import ast
+import os
+import sys
+from datetime import datetime
+
+TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(TEST_DIR)
+sys.path.insert(0, REPO_ROOT)
+
+import typing
+if not hasattr(typing, "Self"):
+    try:
+        import typing_extensions
+        typing.Self = typing_extensions.Self
+    except ImportError:
+        pass
+
+from App.AppSSE import _sync_forming_bar
+
+FMT_1M = "%Y/%m/%d %H:%M"
+FMT_15S = "%Y/%m/%d %H:%M:%S"
+
+
+# ── 构造器：数据源行（tqsdk klines 行形状）与快照K线 ─────────────────
+def _ns(y, mo, d, h, mi, s=0):
+    """本地时间 → 纳秒时间戳（与 datetime.fromtimestamp 同一口径）。"""
+    return int(datetime(y, mo, d, h, mi, s).timestamp() * 1e9)
+
+
+def _src(ns, o, h, l, c):
+    return {"datetime": ns, "open": o, "high": h, "low": l, "close": c}
+
+
+def _bar(date_str, ns, o, h, l, c, vol=0, dif=0, dea=0, macd=0, rsi=0):
+    return {"date": date_str, "timestamp": ns // 1000000,
+            "open": o, "high": h, "low": l, "close": c,
+            "vol": vol, "amount": 0,
+            "dif": dif, "dea": dea, "macd": macd, "rsi": rsi}
+
+
+# ── ① 收盘边界：数据源没有下一根 ⇒ 不造根 ──────────────────────────
+def test_no_fake_bar_at_close(failures):
+    ns_1459 = _ns(2026, 12, 3, 14, 59)
+    ex = [
+        _bar("2026/12/03 14:58", _ns(2026, 12, 3, 14, 58), 100.0, 101.0, 99.5, 100.5, vol=120),
+        _bar("2026/12/03 14:59", ns_1459, 100.5, 101.2, 100.0, 100.8, vol=37),
+    ]
+    n_before = len(ex)
+    # 15:00:01 壁钟触发时，数据源末根仍是 14:59（交易所没有 15:00 这根）
+    changed = _sync_forming_bar(ex, _src(ns_1459, 100.5, 101.2, 100.0, 100.9), FMT_1M)
+    if not changed:
+        failures.append("① 同根刷新应返回 True（数据源有该根的更新价）")
+        print("[FAIL] ① 收盘边界: 同根刷新未生效")
+        return
+    if len(ex) != n_before:
+        failures.append(f"① 造出多余的根：{n_before} → {len(ex)}（末根={ex[-1]['date']}）")
+        print(f"[FAIL] ① 收盘边界: 根数 {n_before} → {len(ex)}，出现 {ex[-1]['date']}")
+        return
+    if ex[-1]["date"] != "2026/12/03 14:59":
+        failures.append(f"① 末根日期被改成 {ex[-1]['date']}（应保持 14:59）")
+        print(f"[FAIL] ① 收盘边界: 末根日期 {ex[-1]['date']}")
+        return
+    if any(k["date"].endswith("15:00") for k in ex):
+        failures.append("① 出现 15:00 假K线")
+        print("[FAIL] ① 收盘边界: 出现 15:00 假K线")
+        return
+    print("[PASS] ① 收盘边界: 数据源仍是 14:59 ⇒ 不造 15:00 根（仅刷新 OHLC）")
+
+
+# ── ② 复市：数据源出现新时段首根 ⇒ 追加为预览根 ────────────────────
+def test_append_on_reopen(failures):
+    ns_1014 = _ns(2026, 12, 3, 10, 14)
+    ns_1030 = _ns(2026, 12, 3, 10, 30)
+    ex = [
+        _bar("2026/12/03 10:13", _ns(2026, 12, 3, 10, 13), 671.0, 671.5, 670.5, 671.0,
+             vol=1933, dif=1.25, dea=0.75, macd=1.0, rsi=61.5),
+        _bar("2026/12/03 10:14", ns_1014, 671.5, 671.5, 671.0, 671.0, vol=1372,
+             dif=1.5, dea=1.1, macd=0.8, rsi=58.0),
+    ]
+    changed = _sync_forming_bar(ex, _src(ns_1030, 672.0, 672.5, 671.8, 672.2), FMT_1M)
+    if not changed:
+        failures.append("② 复市首帧应追加新根，实际未改动")
+        print("[FAIL] ② 复市: 未追加")
+        return
+    if len(ex) != 3 or ex[-1]["date"] != "2026/12/03 10:30":
+        failures.append(f"② 追加结果不对：len={len(ex)} 末根={ex[-1]['date']}")
+        print(f"[FAIL] ② 复市: len={len(ex)} 末根={ex[-1]['date']}")
+        return
+    last = ex[-1]
+    if (last["open"], last["high"], last["low"], last["close"]) != (672.0, 672.5, 671.8, 672.2):
+        failures.append(f"② 预览根 OHLC 未取数据源真实值：{last}")
+        print(f"[FAIL] ② 复市: OHLC={last['open']}/{last['high']}/{last['low']}/{last['close']}")
+        return
+    if last["timestamp"] != ns_1030 // 1000000:
+        failures.append(f"② timestamp 口径错：{last['timestamp']} != {ns_1030 // 1000000}")
+        print(f"[FAIL] ② 复市: timestamp {last['timestamp']}")
+        return
+    if last["vol"] != 0:
+        failures.append(f"② 预览根 vol 应为 0（成交量等新根确认才落定），实际 {last['vol']}")
+        print(f"[FAIL] ② 复市: vol={last['vol']}")
+        return
+    prev = ex[-2]
+    if (last["dif"], last["dea"], last["macd"], last["rsi"]) != \
+            (prev["dif"], prev["dea"], prev["macd"], prev["rsi"]):
+        failures.append("② 预览根指标未继承前一根")
+        print("[FAIL] ② 复市: 指标未继承")
+        return
+    print("[PASS] ② 复市: 追加 10:30 预览根（真实 OHLC / vol=0 / 指标继承 / timestamp 对齐）")
+
+
+# ── ③ 更旧不回退 ──────────────────────────────────────────────────
+def test_stale_source_does_not_rollback(failures):
+    ns_1500 = _ns(2026, 12, 2, 15, 0)
+    ns_1459 = _ns(2026, 12, 2, 14, 59)
+    ex = [_bar("2026/12/02 15:00", ns_1500, 100.0, 100.0, 100.0, 100.0)]
+    snapshot = [dict(k) for k in ex]
+    changed = _sync_forming_bar(ex, _src(ns_1459, 99.0, 99.9, 98.8, 99.5), FMT_1M)
+    if changed:
+        failures.append("③ 数据源更旧却改动了快照（会回退已确认末根）")
+        print("[FAIL] ③ 更旧不回退: 被改动")
+        return
+    if ex != snapshot:
+        failures.append(f"③ 数据源更旧却改写了末根：{snapshot[-1]} → {ex[-1]}")
+        print("[FAIL] ③ 更旧不回退: 末根被改写")
+        return
+    print("[PASS] ③ 更旧不回退: 数据源比快照旧 ⇒ 既不追加也不改写")
+
+
+# ── ④ 同根刷新：不动时间戳与根数 ───────────────────────────────────
+def test_same_bar_refresh(failures):
+    ns_1030 = _ns(2026, 12, 3, 10, 30)
+    ex = [_bar("2026/12/03 10:30", ns_1030, 671.0, 671.0, 671.0, 671.0)]
+    ts_before, date_before = ex[-1]["timestamp"], ex[-1]["date"]
+    changed = _sync_forming_bar(ex, _src(ns_1030, 671.5, 671.8, 671.2, 671.6), FMT_1M)
+    if not changed:
+        failures.append("④ 同根新价格应刷新 OHLC，实际未改动")
+        print("[FAIL] ④ 同根刷新: 未生效")
+        return
+    if len(ex) != 1 or ex[-1]["date"] != date_before or ex[-1]["timestamp"] != ts_before:
+        failures.append(f"④ 同根刷新改了根数/时间戳：len={len(ex)} date={ex[-1]['date']}")
+        print("[FAIL] ④ 同根刷新: 根数或时间戳被改")
+        return
+    if (ex[-1]["open"], ex[-1]["close"]) != (671.5, 671.6):
+        failures.append(f"④ OHLC 未刷新：{ex[-1]}")
+        print(f"[FAIL] ④ 同根刷新: OHLC={ex[-1]['open']}/{ex[-1]['close']}")
+        return
+    print("[PASS] ④ 同根刷新: 只改 OHLC，根数与时间戳不变")
+
+
+# ── ⑤ 15s 周期：带秒日期串的比较与追加 ─────────────────────────────
+def test_15s_format(failures):
+    ns_1014 = _ns(2026, 12, 3, 10, 14, 45)
+    ns_1030 = _ns(2026, 12, 3, 10, 30, 0)
+    ex = [_bar("2026/12/03 10:14:45", ns_1014, 671.0, 671.5, 670.8, 671.2)]
+    changed = _sync_forming_bar(ex, _src(ns_1030, 672.0, 672.2, 671.9, 672.1), FMT_15S)
+    if not changed or len(ex) != 2 or ex[-1]["date"] != "2026/12/03 10:30:00":
+        failures.append(f"⑤ 15s 追加失败：len={len(ex)} 末根={ex[-1]['date']}")
+        print(f"[FAIL] ⑤ 15s: len={len(ex)} 末根={ex[-1]['date']}")
+        return
+    # 同格式字符串比较必须与时间序一致（否则「更旧不回退」判据会在跨位进位时失效）
+    later = datetime(2026, 12, 3, 10, 30, 0).strftime(FMT_15S)
+    earlier = datetime(2026, 12, 3, 9, 59, 59).strftime(FMT_15S)
+    if not earlier < later:
+        failures.append(f"⑤ 日期串比较与时间序不一致：{earlier} < {later} 为假")
+        print("[FAIL] ⑤ 15s: 日期串比较方向错")
+        return
+    print("[PASS] ⑤ 15s 周期: 追加与日期串比较方向均正确")
+
+
+# ── ⑥ 结构棘轮：算术推算不得回潮 + 调用点齐全 ──────────────────────
+def test_no_arithmetic_preview(failures):
+    src_path = os.path.join(REPO_ROOT, "App", "AppSSE.py")
+    with open(src_path, "r", encoding="utf-8") as f:
+        source = f.read()
+
+    # 旧写法长这样：_next_dt = datetime.fromtimestamp(completed_dt_ns / 1e9 + freq_sec)
+    # 只钉这一个算式（`lag` 诊断里的 dt_ns / 1e9 + freq_sec 不算，别误伤）
+    if "completed_dt_ns / 1e9 + freq_sec" in source:
+        failures.append("⑥ AppSSE.py 又出现「completed + 周期秒数」的预览根推算写法")
+        print("[FAIL] ⑥ 结构棘轮: 发现 completed_dt_ns / 1e9 + freq_sec 推算")
+        return
+
+    tree = ast.parse(source)
+    calls = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = getattr(fn, "id", None) or getattr(fn, "attr", None)
+            if name == "_sync_forming_bar":
+                calls += 1
+    if calls != 4:
+        failures.append(f"⑥ _sync_forming_bar 调用点为 {calls} 处（应 4 处：单/双窗 × tick/完成）")
+        print(f"[FAIL] ⑥ 结构棘轮: 调用点 {calls} 处")
+        return
+    print("[PASS] ⑥ 结构棘轮: 无算术推算残留，4 处调用点齐全")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="边界预览根（假K线）守护用例")
+    ap.add_argument("--update", action="store_true", help="兼容 run_all --update")
+    ap.parse_args()
+
+    failures = []
+    test_no_fake_bar_at_close(failures)
+    test_append_on_reopen(failures)
+    test_stale_source_does_not_rollback(failures)
+    test_same_bar_refresh(failures)
+    test_15s_format(failures)
+    test_no_arithmetic_preview(failures)
+
+    print()
+    if failures:
+        print(f"===== 边界预览根: 失败 {len(failures)} 项 =====")
+        for x in failures:
+            print(" -", x)
+        return False
+    print("===== 边界预览根: 全部通过 =====")
+    return True
+
+
+if __name__ == "__main__":
+    sys.exit(0 if main() else 1)

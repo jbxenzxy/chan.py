@@ -1355,14 +1355,11 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
                         if cached_snapshot is not None:
                             ex = cached_snapshot.get('klines', [])
                             if ex:
-                                o = round(float(last_row.get('open', 0) or 0), 3)
-                                h = round(float(last_row.get('high', 0) or 0), 3)
-                                l = round(float(last_row.get('low', 0) or 0), 3)
-                                c = round(float(last_row.get('close', 0) or 0), 3)
-                                ex[-1]['open'] = o
-                                ex[-1]['high'] = h
-                                ex[-1]['low'] = l
-                                ex[-1]['close'] = c
+                                # 末根对齐数据源：同根 → 刷新 OHLC；数据源更新 → 追加该根
+                                # （复市首帧靠这里补上新时段的根）；更旧 → 不动。
+                                # 旧写法无条件改 ex[-1]，会用新时段价格盖掉上一时段已确认根。
+                                if _sync_forming_bar(ex, last_row, _get_date_fmt(freq_label)):
+                                    cached_snapshot['meta']['kline_count'] = len(ex)
                                 # ★ 实时续算末根（预览bar）的 MACD / RSI，避免前端跳变。
                                 #   tick 只改末根 OHLC ⇒ 只续算一根（O(1)），
                                 #   状态按窗口键隔离，见 _tick_update_metrics。
@@ -1437,16 +1434,11 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
                                                 prev_klines=(cached_snapshot or {}).get("klines"),
                                                 prev_ema_state=(cached_snapshot or {}).get("meta", {}).get("_ema_state"),
                                                 is_replay=_is_replay_eff)
-                # ★ 用 completed_time + freq_sec 计算下一根K线时间（不用klines[-1]，因为壁钟触发时klines未推进）
-                _next_dt = datetime.fromtimestamp(completed_dt_ns / 1e9 + freq_sec)
-                _next_ds = _next_dt.strftime(_get_date_fmt(freq_label))
+                # ★ 预览根对齐数据源当前形成中的那根K线，不再按 completed + freq_sec 推算：
+                #   休市时推算出的那一根交易所从不产生（壁钟触发时 klines[-1] 仍是 completed
+                #   那根 ⇒ 不追加）；复市后由 tick 分支补上新时段的根。
                 _ex = update_data.get('klines', [])
-                if not _ex or _ex[-1]['date'] != _next_ds:
-                    _next_c = round(cl, 3)
-                    _ex.append({'date': _next_ds, 'timestamp': int(_next_dt.timestamp() * 1000),
-                        'open': _next_c, 'high': _next_c, 'low': _next_c, 'close': _next_c,
-                        'vol': 0, 'amount': 0, 'dif': 0, 'dea': 0, 'macd': 0, 'rsi': 0})
-                    _inherit_metrics_for_preview_bar(_ex)
+                if _sync_forming_bar(_ex, klines.iloc[-1], _get_date_fmt(freq_label)):
                     update_data['meta']['kline_count'] = len(_ex)
                 # K线确认后，计算白色横虚线（不在tick推送路径计算）
                 _kl_list = chan[kl_type]
@@ -1909,12 +1901,10 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
                         try:
                             ex = cached_snapshot.get('klines', [])
                             if ex:
-                                o = round(float(last_row.get('open', 0) or 0), 3)
-                                h = round(float(last_row.get('high', 0) or 0), 3)
-                                l = round(float(last_row.get('low', 0) or 0), 3)
-                                c = round(float(last_row.get('close', 0) or 0), 3)
-                                ex[-1]['open'] = o; ex[-1]['high'] = h
-                                ex[-1]['low'] = l; ex[-1]['close'] = c
+                                # 末根对齐数据源：同根 → 刷新 OHLC；数据源更新 → 追加该根
+                                # （复市首帧靠这里补上新时段的根）；更旧 → 不动。
+                                if _sync_forming_bar(ex, last_row, _get_date_fmt(freq_label)):
+                                    cached_snapshot['meta']['kline_count'] = len(ex)
                                 # ★ 实时续算末根（预览bar）的 MACD / RSI（同单窗路径）。
                                 #   状态按窗口键隔离：本嵌套函数对上/下窗各调一次，
                                 #   共用一份状态会互相覆盖（根数恰相同时还会算错）。
@@ -1985,15 +1975,10 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
                                                            is_replay=_is_replay_eff)
                 if is_main:
                     _futures_red_range(snapshot, freq_sec, sub_freq_sec, sub_freq)
-                _next_dt = datetime.fromtimestamp(completed_dt_ns / 1e9 + freq_sec)
-                _next_ds = _next_dt.strftime(_get_date_fmt(freq_label))
+                # ★ 预览根对齐数据源当前形成中的那根K线（不用 completed + freq_sec 推算：
+                #   休市时推算出的那一根交易所从不产生）。
                 _ex = snapshot.get('klines', [])
-                if not _ex or _ex[-1]['date'] != _next_ds:
-                    _next_c = round(cl, 3)
-                    _ex.append({'date': _next_ds, 'timestamp': int(_next_dt.timestamp() * 1000),
-                        'open': _next_c, 'high': _next_c, 'low': _next_c, 'close': _next_c,
-                        'vol': 0, 'amount': 0, 'dif': 0, 'dea': 0, 'macd': 0, 'rsi': 0})
-                    _inherit_metrics_for_preview_bar(_ex)
+                if _sync_forming_bar(_ex, last_row, _get_date_fmt(freq_label)):
                     snapshot['meta']['kline_count'] = len(_ex)
                 if is_main:
                     _kl_list = chan[kl_type]
@@ -2634,6 +2619,48 @@ def _tick_update_metrics(ex, macd_states, rsi_states, key):
         rs = {"n": n - 1, "s": s.copy()}
         rsi_states[key] = rs
     ex[-1]["rsi"] = round(rs["s"].copy().feed(last_close), 4)
+
+
+def _sync_forming_bar(klines_list, src_row, date_fmt):
+    """把快照末根对齐到数据源当前形成中的那根K线（预览根）。
+
+    取代旧的「completed + freq_sec 算术推算下一根」：休市时段推算出来的那一刻，
+    交易所从不产生K线，图上会多一根不存在的假K线；复市后它还会被新时段的价格
+    覆盖、时间戳仍停在边界时刻（回归用例见 Test/test_boundary_preview_bar.py）。
+
+    判据只看两边的日期字符串（同一格式，可直接比较），不猜交易时段：
+      · 同日 → 用数据源 OHLC 刷新末根（复市后新价格立即生效，时间戳不变）；
+      · 更新 → 追加为末根（取数据源真实 OHLC；vol 仍置 0，成交量等新根确认时落定）；
+      · 更旧 → 不动（防御：绝不回退已确认末根）。
+
+    返回 True 表示 klines_list 被改动（调用方需同步 meta.kline_count）。
+    """
+    if not klines_list or src_row is None:
+        return False
+    src_dt_ns = src_row.get("datetime")
+    if src_dt_ns is None:
+        return False
+    src_ds = datetime.fromtimestamp(src_dt_ns / 1e9).strftime(date_fmt)
+    last = klines_list[-1]
+    last_ds = last.get("date")
+    if src_ds == last_ds:
+        last["open"] = round(float(src_row.get("open", 0) or 0), 3)
+        last["high"] = round(float(src_row.get("high", 0) or 0), 3)
+        last["low"] = round(float(src_row.get("low", 0) or 0), 3)
+        last["close"] = round(float(src_row.get("close", 0) or 0), 3)
+        return True
+    if last_ds is not None and src_ds < last_ds:
+        return False
+    klines_list.append({
+        'date': src_ds, 'timestamp': int(src_dt_ns // 1000000),
+        'open': round(float(src_row.get("open", 0) or 0), 3),
+        'high': round(float(src_row.get("high", 0) or 0), 3),
+        'low': round(float(src_row.get("low", 0) or 0), 3),
+        'close': round(float(src_row.get("close", 0) or 0), 3),
+        'vol': 0, 'amount': 0, 'dif': 0, 'dea': 0, 'macd': 0, 'rsi': 0,
+    })
+    _inherit_metrics_for_preview_bar(klines_list)
+    return True
 
 
 def _incremental_klines(prev_klines, kl_list, date_fmt):
