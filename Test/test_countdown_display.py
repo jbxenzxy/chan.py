@@ -30,7 +30,10 @@
   ⑭ 判别力自证：抽掉「该时刻开过盘」守卫 → ⑬b 必须转红（休市也走表）
 
 抽取靠「签名锚点 + 花括号配对」；锚点消失/花括号不配对即判失败（防漂移）。
-node 不在位 → 整体 SKIP（返回 0，不假装通过）。
+node 不在位 → 打 `[SKIPPED]` 哨兵 + exit 0：门禁 run_component 据此把本组件
+单列成 SKIP，不算覆盖（P3-2：0 覆盖不得冒充绿灯）。与 test_scan_panel_e2e.py
+同一约定——不带哨兵会被记成 PASS，node 缺位的机器上倒计时护栏整组空转
+还显示「0 跳过」（2026-12-03 假K线复审遗留观察，本轮补上）。
 
 运行：python Test/test_countdown_display.py
 """
@@ -342,7 +345,11 @@ def _run(src, calc_src):
 def test_display_judgement(src, failures):
     res, err = _run(src, src["calc"])
     if res is None:
-        print("  … node 不在位，跳过倒计时判据用例（{}）".format(err))
+        # [SKIPPED] 哨兵（行首）：run_component 的 P3-2 识别据 startswith("[SKIPPED]")
+        # 把本组件单列成 SKIP（exit 0 但不算覆盖）。没有哨兵 = 被记成 PASS，
+        # node 缺位的机器上倒计时护栏空转无人知晓（2026-12-03 复审遗留）。
+        print("[SKIPPED] 倒计时显示判据真执行：node 不在位（{}）".format(err))
+        print("[SKIPPED] 这不是通过，也不代表已覆盖——只是本机缺依赖。")
         return None
     if res is False:
         failures.append("[① ] node 执行失败")
