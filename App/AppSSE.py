@@ -1203,17 +1203,12 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
             if (not _is_replay_eff) and klines is not None and len(klines) > 0:
                 _lr = klines.iloc[-1]; _dns = _lr.get('datetime')
                 if _dns is not None:
-                    _bdt = datetime.fromtimestamp(_dns / 1e9)
-                    _bds = _bdt.strftime(_get_date_fmt(freq))
+                    # 预览根一律由 _sync_forming_bar 生产（与实时路径同一份判据/字段）。
+                    # 别在这儿手写字典：init 那份手写副本的 `_preview` 标记一旦漏改，
+                    # `_incremental_klines` 的剥离判据就整体失效（见 P1-1 护栏）。
                     _ex = init_data.get('klines', [])
-                    if not _ex or _ex[-1]['date'] != _bds:
-                        _ex.append({'_preview': True, 'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
-                            'open': round(float(_lr.get('open', 0) or 0), 3),
-                            'high': round(float(_lr.get('high', 0) or 0), 3),
-                            'low': round(float(_lr.get('low', 0) or 0), 3),
-                            'close': round(float(_lr.get('close', 0) or 0), 3),
-                            'vol': 0, 'amount': 0, 'dif': 0, 'dea': 0, 'macd': 0, 'rsi': 0})
-                        _inherit_metrics_for_preview_bar(_ex)
+                    if _sync_forming_bar(_ex, _src_row_from_serial(_lr, _dns),
+                                         _get_date_fmt(freq)):
                         init_data['meta']['kline_count'] = len(_ex)
             # 计算白色横虚线（初始快照，K线已确认状态）
             _kl_list = chan[kl_type]
@@ -1724,34 +1719,18 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
         if (not _is_replay_eff) and _main_klines_for_init is not None and len(_main_klines_for_init) > 0:
             _lr = _main_klines_for_init.iloc[-1]; _dns = _lr.get('datetime')
             if _dns is not None:
-                _bdt = datetime.fromtimestamp(_dns / 1e9)
-                _bds = _bdt.strftime(_get_date_fmt(main_freq))
                 _ex = main_snapshot.get('klines', [])
-                if not _ex or _ex[-1]['date'] != _bds:
-                    _ex.append({'_preview': True, 'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
-                        'open': round(float(_lr.get('open', 0) or 0), 3),
-                        'high': round(float(_lr.get('high', 0) or 0), 3),
-                        'low': round(float(_lr.get('low', 0) or 0), 3),
-                        'close': round(float(_lr.get('close', 0) or 0), 3),
-                        'vol': 0, 'amount': 0, 'dif': 0, 'dea': 0, 'macd': 0, 'rsi': 0})
-                    _inherit_metrics_for_preview_bar(_ex)
+                if _sync_forming_bar(_ex, _src_row_from_serial(_lr, _dns),
+                                     _get_date_fmt(main_freq)):
                     main_snapshot['meta']['kline_count'] = len(_ex)
         # 下窗
         # ⚠️ 复盘态（end_time 非空）不追加——同上窗（复盘末根冻结在复盘点）。
         if (not _is_replay_eff) and _sub_klines_for_init is not None and len(_sub_klines_for_init) > 0:
             _lr = _sub_klines_for_init.iloc[-1]; _dns = _lr.get('datetime')
             if _dns is not None:
-                _bdt = datetime.fromtimestamp(_dns / 1e9)
-                _bds = _bdt.strftime(_get_date_fmt(sub_freq))
                 _ex = sub_snapshot.get('klines', [])
-                if not _ex or _ex[-1]['date'] != _bds:
-                    _ex.append({'_preview': True, 'date': _bds, 'timestamp': int(_bdt.timestamp() * 1000),
-                        'open': round(float(_lr.get('open', 0) or 0), 3),
-                        'high': round(float(_lr.get('high', 0) or 0), 3),
-                        'low': round(float(_lr.get('low', 0) or 0), 3),
-                        'close': round(float(_lr.get('close', 0) or 0), 3),
-                        'vol': 0, 'amount': 0, 'dif': 0, 'dea': 0, 'macd': 0, 'rsi': 0})
-                    _inherit_metrics_for_preview_bar(_ex)
+                if _sync_forming_bar(_ex, _src_row_from_serial(_lr, _dns),
+                                     _get_date_fmt(sub_freq)):
                     sub_snapshot['meta']['kline_count'] = len(_ex)
         if _SSE_DEBUG:
             log.info(f"[{display_key}] 初始快照提取: {time.time()-t_snap:.3f}s")
@@ -2377,24 +2356,19 @@ def _extract_realtime_snapshot(chan, kl_type, symbol, name, freq_label, saved_se
 
     # ── klines：增量或全量 ──
     ema_state = None
-    if prev_klines is not None:
+    if prev_klines:
+        # 判据用真值而非 `is not None`：空列表按「无缓存」走全量重建。
+        # 增量分支此时 changed_idx=0，却仍拿 prev_ema_state 起算（_apply_macd_incremental），
+        # 而那份状态属于**上一次**窗口 —— 不是任何前序K线的 EMA 终点 ⇒ 整窗 dif/dea
+        # 从一个错误的种子外推。空缓存只在冷启动出现一次，走全量分支没有额外成本。
         klines_out, _changed_idx = _incremental_klines(prev_klines, kl_list, _date_fmt)
         ema_state = _apply_macd_incremental(klines_out, _changed_idx, prev_ema_state)
     else:
-        klines_out = []
-        for klc in kl_list.lst:  # type: ignore[union-attr]
-            for klu in klc.lst:  # type: ignore[union-attr]
-                t = klu.time
-                klines_out.append({
-                    "date": t.toFmtStr(_date_fmt),
-                    "timestamp": int(t.ts * 1000),
-                    "open": round(klu.open, 3),
-                    "high": round(klu.high, 3),
-                    "low": round(klu.low, 3),
-                    "close": round(klu.close, 3),
-                    "vol": int(klu.trade_info.metric.get("volume", 0) or 0),
-                    "amount": round(klu.trade_info.metric.get("turnover", 0) or 0, 2),
-                })
+        klines_out = [
+            _klu_to_kline(klu, _date_fmt)
+            for klc in kl_list.lst          # type: ignore[union-attr]
+            for klu in klc.lst              # type: ignore[union-attr]
+        ]
         ema_state = _apply_macd_full(klines_out)
 
     # RSI：**快照**路径两条分支（klines 全量 / 增量）都全量重算（见 _apply_rsi_full 的说明）。
@@ -2621,6 +2595,22 @@ def _tick_update_metrics(ex, macd_states, rsi_states, key):
     ex[-1]["rsi"] = round(rs["s"].copy().feed(last_close), 4)
 
 
+def _src_row_from_serial(row, dt_ns):
+    """tqsdk `kline_serial` 行 → `_sync_forming_bar` 的 src_row（OHLC 四字段）。
+
+    init 路径与实时路径共用同一个「数据源行」形状，避免 init 再手写一份字典
+    （历史上前者手写、后者走函数，判据 `!=` 与 `<` 各一套，漏改一处就多一根
+    没有 `_preview` 标记的根）。
+    """
+    return {
+        "datetime": dt_ns,
+        "open": float(row.get("open", 0) or 0),
+        "high": float(row.get("high", 0) or 0),
+        "low": float(row.get("low", 0) or 0),
+        "close": float(row.get("close", 0) or 0),
+    }
+
+
 def _sync_forming_bar(klines_list, src_row, date_fmt):
     """把快照末根对齐到数据源当前形成中的那根K线（预览根）。
 
@@ -2631,19 +2621,20 @@ def _sync_forming_bar(klines_list, src_row, date_fmt):
     判据只看两边的日期字符串（同一格式，可直接比较），不猜交易时段：
       · 同日 → 用数据源 OHLC 刷新末根（复市后新价格立即生效，时间戳不变）；
       · 更新 → 追加为末根（取数据源真实 OHLC；vol 仍置 0，成交量等新根确认时落定）；
-      · 更旧 → 不动（防御：绝不回退已确认末根）。
+      · 更旧 → 不动（防御：绝不回退已确认末根）；
+      · 空列表 → 直接作为首根追加（init 冷启动）。
 
     返回 True 表示 klines_list 被改动（调用方需同步 meta.kline_count）。
     """
-    if not klines_list or src_row is None:
+    if src_row is None:
         return False
     src_dt_ns = src_row.get("datetime")
     if src_dt_ns is None:
         return False
     src_ds = datetime.fromtimestamp(src_dt_ns / 1e9).strftime(date_fmt)
-    last = klines_list[-1]
-    last_ds = last.get("date")
-    if src_ds == last_ds:
+    last = klines_list[-1] if klines_list else None
+    last_ds = last.get("date") if last is not None else None
+    if last is not None and src_ds == last_ds:
         last["open"] = round(float(src_row.get("open", 0) or 0), 3)
         last["high"] = round(float(src_row.get("high", 0) or 0), 3)
         last["low"] = round(float(src_row.get("low", 0) or 0), 3)
@@ -2664,6 +2655,24 @@ def _sync_forming_bar(klines_list, src_row, date_fmt):
     return True
 
 
+def _klu_to_kline(klu, date_fmt):
+    """chan KLU → 快照确认K线的字段口径（**唯一实现**）。
+
+    增量追加、整窗重建、同根合并三处都调它：字段名 / 取整位数 / vol·amount
+    来源只写一次，避免「改一处漏两处」导致同一根在两帧里数值不同。
+    """
+    return {
+        "date": klu.time.toFmtStr(date_fmt),
+        "timestamp": int(klu.time.ts * 1000),
+        "open": round(klu.open, 3),
+        "high": round(klu.high, 3),
+        "low": round(klu.low, 3),
+        "close": round(klu.close, 3),
+        "vol": int(klu.trade_info.metric.get("volume", 0) or 0),
+        "amount": round(klu.trade_info.metric.get("turnover", 0) or 0, 2),
+    }
+
+
 def _incremental_klines(prev_klines, kl_list, date_fmt):
     """增量更新 klines：复用缓存，仅追加新确认K线 / 修正尾部。
 
@@ -2680,8 +2689,10 @@ def _incremental_klines(prev_klines, kl_list, date_fmt):
     last_dt_str = last_klu.time.toFmtStr(date_fmt)
 
     out = list(prev_klines)
-    # 1) 比 chan 末根更新的条目一定是预览根（确认根不会超前）⇒ 弹掉。
-    if out and out[-1]["date"] > last_dt_str:
+    # 1) 比 chan 末根更新的条目一定是预览根（确认根不会超前）⇒ 全部弹掉。
+    #    用 while 而非 if：与第 2 步对称，尾部同时存在多根更旧/更新的预览态时
+    #    不会残留一根夹在中间（单帧只追加一根时两者等价，改 while 成本为零）。
+    while out and out[-1]["date"] > last_dt_str:
         out.pop()
     # 2) 比 chan 末根**更旧**的条目：只有带 _preview 标记的才是预览根，弹掉。
     #    chan 一次跳 ≥2 根时，上一帧的预览根会落到 chan 末根之前；它只是预览态
@@ -2692,29 +2703,29 @@ def _incremental_klines(prev_klines, kl_list, date_fmt):
         out.pop()
     if out and out[-1]["date"] == last_dt_str:
         # 尾部K线未变：仅更新 OHLC（合并场景）
-        out[-1].update({
-            "open": round(last_klu.open, 3),
-            "high": round(last_klu.high, 3),
-            "low": round(last_klu.low, 3),
-            "close": round(last_klu.close, 3),
-            "vol": int(last_klu.trade_info.metric.get("volume", 0) or 0),
-            "amount": round(last_klu.trade_info.metric.get("turnover", 0) or 0, 2),
-        })
+        _bar = _klu_to_kline(last_klu, date_fmt)
+        _bar.pop("date", None)
+        _bar.pop("timestamp", None)
+        out[-1].update(_bar)
         # 该根已拿到确认值 ⇒ 摘掉预览标记，否则下一帧会把它当预览根再弹一次
         out[-1].pop("_preview", None)
         return out, len(out) - 1
-    # 新确认K线：追加
-    out.append({
-        "date": last_dt_str,
-        "timestamp": int(last_klu.time.ts * 1000),
-        "open": round(last_klu.open, 3),
-        "high": round(last_klu.high, 3),
-        "low": round(last_klu.low, 3),
-        "close": round(last_klu.close, 3),
-        "vol": int(last_klu.trade_info.metric.get("volume", 0) or 0),
-        "amount": round(last_klu.trade_info.metric.get("turnover", 0) or 0, 2),
-    })
-    return out, len(out) - 1
+    # 新确认K线：追加。chan 一次可能跳 ≥2 根（冷门合约补根 / 断线重连补偿），
+    #   只取 lst[-1] 会把中间根永久丢掉 ⇒ 从尾部回溯到已覆盖处，逐根补齐。
+    #   回溯而非正扫：常态每帧只新增 1 根，回溯是 O(新增根数)，正扫是 O(窗口根数)。
+    floor_ds = out[-1]["date"] if out else None
+    pending = []
+    for klu in reversed(kl_list.lst[-1].lst):
+        if floor_ds is not None and klu.time.toFmtStr(date_fmt) <= floor_ds:
+            break
+        pending.append(klu)
+    pending.reverse()
+    if not pending:            # 防御：上面已判过 == / <，正常不可达
+        return out, len(out) - 1
+    start = len(out)
+    for klu in pending:
+        out.append(_klu_to_kline(klu, date_fmt))
+    return out, start
 
 
 # ═══════════════════════════════════════════════════════════════════════

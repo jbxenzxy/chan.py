@@ -1235,6 +1235,17 @@ COMPONENTS = [
     #   start_full/end_full 判年份（防回退成纯 MM-DD 再倒挂）。
     ("shareholder_reduction_direction",
      [sys.executable, os.path.join("Test", "test_shareholder_reduction_direction.py")]),
+    # P2-1 交付时点回放（2026-12-04 注册，此前是「跑不进任何入口」的死文件）：
+    #   修前「壁钟造假根 ⇒ 确认 bar 提前交付」vs 修后「延迟一根」的 A/B 对照，
+    #   顺带量化休市边界根的交付时差。默认吃 Test/p21_klines_1m.sample.json
+    #   （合成 303 根，约 3s）；把真实 1m 放到 Test/p21_klines_1m.json 即自动优先
+    #   （约 1~3 分钟，文档 §12.4「上线前必做」的真实回测仍走那条）。
+    #   --assert 钉三条不变式：① B 交付的根 ⊆ 数据源真实根（假根回潮即红）
+    #   ② B 的交付时间戳严格递增 ③ A 仍产出名义根（A/B 对照的判别力自证）。
+    #   两个 fixture 都不在 ⇒ 打印 [SKIPPED] 并 exit 0，按「缺依赖未验」统计。
+    ("p21_delivery_timing",
+     [sys.executable, os.path.join("Test", "test_replay_p21_delivery_timing.py"),
+      "--assert"]),
     # ── 暂不注册（注册即恒红 / 无拦截力，注册了门禁形同虚设）──────────
     #   Test/repro_n4_cleanup_race.py          N4 未修，且脚本只有 return 0
     #                                          （恒通过、无拦截力，须先改成

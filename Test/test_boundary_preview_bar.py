@@ -16,13 +16,21 @@
   ③ 更旧不回退：数据源末根比快照末根旧 ⇒ 不追加、不改写（防御分支）
   ④ 同根刷新：同一根的新价格 ⇒ 只改 OHLC，不动时间戳与根数
   ⑤ 15s 周期：日期串带秒，比较与追加同样成立
-  ⑥ 结构棘轮：AppSSE 里不再出现「completed + 周期」的推算写法，且四处调用点齐全
-     （单窗/双窗 各一处 tick 分支 + 一处K线完成分支），防止把算术推算改回来
+  ⑥ 结构棘轮：AppSSE 里不再出现「completed + 周期」的推算写法，且七处调用点齐全
+     （单窗 init/tick/完成 3 + 双窗 init(上/下)/tick/完成 4），防止把算术推算改回来，
+     也防止哪条路径又退回手写预览根字典
   ⑦ 跨休市复市：11:29 保留，13:30 就地合并修正（vol 0→2305），不新增根
   ⑧ 无预览根尾部：休市期尾部只剩真确认根，chan 跳根不得把它弹掉
   ⑨ 更旧预览根（多根尾部）：chan 跳 ≥2 根时 11:30 预览根必须按标记剥离
   ⑩ 单根更旧预览根：同上，尾部只有一根预览态时也不得冒充确认根
   ⑪ 合并后清标记：预览根拿到确认值后摘 `_preview`，避免下一帧重复弹/追加
+  ⑫ 一次跳多根：chan 连推 ≥2 根时，中间的确认根必须逐根补齐（不许只追加末根）
+  ⑬ 双侧对称剥离：尾部两根都比 chan 末根新时全部弹掉（第 1 步必须 `while`）
+
+> ⑦⑨⑩⑪ 的预览根**一律由 `_sync_forming_bar` 现场生成**，不许在用例里手工塞
+> `_preview` 标记：该标记是剥离判据的唯一输入，手工构造会让「生产端忘了打标记」
+> 这种失效完全测不到（删掉 `_sync_forming_bar` 里的标记仍然全绿）。⑨ 另有一条
+> 显式断言钉住标记本身。
 
 运行：python Test/test_boundary_preview_bar.py            # 校验（run_all 组件）
       python Test/test_boundary_preview_bar.py --update   # 兼容 run_all --update
@@ -61,15 +69,14 @@ def _src(ns, o, h, l, c):
     return {"datetime": ns, "open": o, "high": h, "low": l, "close": c}
 
 
-def _bar(date_str, ns, o, h, l, c, vol=0, dif=0, dea=0, macd=0, rsi=0,
-         preview=False):
-    b = {"date": date_str, "timestamp": ns // 1000000,
-         "open": o, "high": h, "low": l, "close": c,
-         "vol": vol, "amount": 0,
-         "dif": dif, "dea": dea, "macd": macd, "rsi": rsi}
-    if preview:
-        b["_preview"] = True
-    return b
+def _bar(date_str, ns, o, h, l, c, vol=0, dif=0, dea=0, macd=0, rsi=0):
+    """快照K线构造器。**故意不提供 `_preview` 参数**：预览根必须由生产端
+    `_sync_forming_bar` 现场生成，手工打标记会让「生产端忘打标记」测不到
+    （见模块 docstring 末段）。"""
+    return {"date": date_str, "timestamp": ns // 1000000,
+            "open": o, "high": h, "low": l, "close": c,
+            "vol": vol, "amount": 0,
+            "dif": dif, "dea": dea, "macd": macd, "rsi": rsi}
 
 
 # ── ① 收盘边界：数据源没有下一根 ⇒ 不造根 ──────────────────────────
@@ -222,11 +229,12 @@ def test_no_arithmetic_preview(failures):
             name = getattr(fn, "id", None) or getattr(fn, "attr", None)
             if name == "_sync_forming_bar":
                 calls += 1
-    if calls != 4:
-        failures.append(f"⑥ _sync_forming_bar 调用点为 {calls} 处（应 4 处：单/双窗 × tick/完成）")
+    if calls != 7:
+        failures.append(f"⑥ _sync_forming_bar 调用点为 {calls} 处（应 7 处："
+                        "单窗 init/tick/完成 3 + 双窗 init(上/下)/tick/完成 4）")
         print(f"[FAIL] ⑥ 结构棘轮: 调用点 {calls} 处")
         return
-    print("[PASS] ⑥ 结构棘轮: 无算术推算残留，4 处调用点齐全")
+    print("[PASS] ⑥ 结构棘轮: 无算术推算残留，7 处调用点齐全（单窗 init/tick/完成 3 + 双窗 init 上/下 + tick + 完成 4）")
 
 
 # ── ⑦ 跨休市复市：确认时合并，不把上一时段已确认根弹掉 ────────────────
@@ -246,8 +254,18 @@ def test_merge_preview_across_break(failures):
     """
     ex = [
         _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.0, 100.6, 99.8, 100.4, vol=518),
-        _bar("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 100.4, 100.4, 100.4, vol=0),
     ]
+    # 预览根由生产端生成（13:30 是数据源当前形成中的那根，vol=0、指标继承 11:29）
+    if not _sync_forming_bar(ex, _src(_ns(2026, 12, 3, 13, 30), 100.4, 100.4, 100.4, 100.4),
+                             FMT_1M):
+        failures.append("⑦ 复市首帧未追加预览根")
+        print("[FAIL] ⑦ 跨休市合并: 预览根未生成")
+        return
+    if len(ex) != 2 or ex[-1]["date"] != "2026/12/03 13:30" or ex[-1]["vol"] != 0:
+        failures.append(f"⑦ 预览根构造异常：len={len(ex)} 末根={ex[-1]['date']} "
+                        f"vol={ex[-1]['vol']}")
+        print("[FAIL] ⑦ 跨休市合并: 预览根构造异常")
+        return
     kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
         _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 101.0, 100.2, 100.9, 2305)]})]})()
     out, idx = _incremental_klines(ex, kl, FMT_1M)
@@ -302,9 +320,20 @@ def test_stale_preview_tail_two_bars(failures):
     ex = [
         _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
         _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.0, 100.6, 99.8, 100.4, vol=518),
-        _bar("2026/12/03 11:30", _ns(2026, 12, 3, 11, 30), 100.4, 100.4, 100.4, 100.4,
-             vol=0, preview=True),
     ]
+    # 11:30 是上一帧的预览根：必须由生产端生成，本用例才咬得住「生产端忘打标记」
+    if not _sync_forming_bar(ex, _src(_ns(2026, 12, 3, 11, 30), 100.4, 100.4, 100.4, 100.4),
+                             FMT_1M):
+        failures.append("⑨ 数据源推进到 11:30 时应追加预览根")
+        print("[FAIL] ⑨ 更旧预览根尾部: 预览根未生成")
+        return
+    if ex[-1].get("_preview") is not True:
+        failures.append(
+            "⑨ _sync_forming_bar 未给预览根打 _preview 标记 ⇒ `_incremental_klines` "
+            "的剥离判据整体失效（预览态会冒充确认根，缓存复用不自愈）")
+        print("[FAIL] ⑨ 生产端预览标记缺失: _preview="
+              f"{ex[-1].get('_preview')}")
+        return
     kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
         _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 101.0, 100.2, 100.9, 2305)]})]})()
     out, idx = _incremental_klines(ex, kl, FMT_1M)
@@ -324,9 +353,12 @@ def test_stale_preview_single_tail(failures):
     """尾部是**单根预览根**且比 chan 末根旧 ⇒ 同样按标记剥离，不冒充确认根。"""
     ex = [
         _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
-        _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.3, 100.6, 100.1, 100.5,
-             vol=0, preview=True),
     ]
+    _sync_forming_bar(ex, _src(_ns(2026, 12, 3, 11, 29), 100.3, 100.6, 100.1, 100.5), FMT_1M)
+    if len(ex) != 2 or ex[-1].get("_preview") is not True:
+        failures.append("⑩ 预览根未由生产端生成（缺 _preview 标记）")
+        print("[FAIL] ⑩ 单根更旧预览根: 预览根构造异常")
+        return
     kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
         _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.4, 101.0, 100.2, 100.9, 2305)]})]})()
     out, idx = _incremental_klines(ex, kl, FMT_1M)
@@ -350,9 +382,12 @@ def test_preview_flag_cleared_after_merge(failures):
     """
     ex = [
         _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
-        _bar("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.3, 100.6, 100.1, 100.5,
-             vol=0, preview=True),
     ]
+    _sync_forming_bar(ex, _src(_ns(2026, 12, 3, 11, 29), 100.3, 100.6, 100.1, 100.5), FMT_1M)
+    if len(ex) != 2 or ex[-1].get("_preview") is not True:
+        failures.append("⑪ 预览根未由生产端生成（缺 _preview 标记）")
+        print("[FAIL] ⑪ 合并后清标记: 预览根构造异常")
+        return
     kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
         _ckl("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.0, 100.6, 99.8, 100.4, 518)]})]})()
     out, idx = _incremental_klines(ex, kl, FMT_1M)
@@ -365,6 +400,61 @@ def test_preview_flag_cleared_after_merge(failures):
               f"_preview={out[1].get('_preview')} idx={idx}")
         return
     print("[PASS] ⑪ 合并后清标记: 11:29 落定为真值（vol=518）且 _preview 已摘")
+
+
+def test_multi_jump_fills_intermediate(failures):
+    """chan 一次推进 ≥2 根（冷门合约补根 / 断线重连补偿）⇒ 中间确认根逐根补齐。
+
+    只 append `lst[-1]` 会让中间根**永久缺失**（增量缓存复用不自愈）：11:28 之后
+    直接出现 13:30，11:29 / 11:30 两根真确认根凭空消失 —— 图上少两根，MACD/RSI
+    也漏喂。修法是从 klc 尾部回溯到已覆盖处逐根 append（见 `_incremental_klines`）。
+    """
+    ex = [
+        _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
+    ]
+    kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
+        _ckl("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.2, 100.6, 100.0, 100.5, 518),
+        _ckl("2026/12/03 11:30", _ns(2026, 12, 3, 11, 30), 100.5, 100.7, 100.3, 100.6, 407),
+        _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.6, 101.0, 100.2, 100.9, 2305)]})]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    dates = [b["date"][-5:] for b in out]
+    vols = [b.get("vol") for b in out]
+    ok = (dates == ["11:28", "11:29", "11:30", "13:30"]
+          and vols == [300, 518, 407, 2305] and idx == 1)
+    if not ok:
+        failures.append("⑫ 一次跳多根：中间确认根未补齐（增量缓存永久缺失）")
+        print(f"[FAIL] ⑫ 多根补齐: dates={dates} vols={vols} idx={idx}")
+        return
+    print("[PASS] ⑫ 一次跳多根: 中间确认根 11:29/11:30 补齐（vol 逐根取自 chan）")
+
+
+def test_two_newer_preview_entries(failures):
+    """尾部同时有两根比 chan 末根**更新**的条目 ⇒ 必须全部弹掉（第 1 步的 while）。
+
+    现状每帧最多追加一根预览根，因此该形态**不可达**；但第 1 步若退回单次 `if`，
+    这里会残留 11:30（vol=0 的预览态），与第 2 步的 `while` 不对称 —— 用例锁的是
+    「对称剥离」这条不变量，而不是可达性。
+    """
+    ex = [
+        _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
+    ]
+    _sync_forming_bar(ex, _src(_ns(2026, 12, 3, 11, 29), 100.2, 100.6, 100.0, 100.5), FMT_1M)
+    ex.append({"date": "2026/12/03 11:30", "timestamp": _ns(2026, 12, 3, 11, 30) // 1000000,
+               "open": 100.5, "high": 100.5, "low": 100.5, "close": 100.5,
+               "vol": 0, "amount": 0, "dif": 0, "dea": 0, "macd": 0, "rsi": 0,
+               "_preview": True})
+    kl = type("KL", (), {"lst": [type("LV", (), {"lst": [
+        _ckl("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, 300)]})]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    dates = [b["date"][-5:] for b in out]
+    ok = dates == ["11:28"] and out[0]["vol"] == 300 and idx == 0
+    if not ok:
+        failures.append("⑬ 两根更新预览态：第 1 步未弹净（残留预览根冒充确认根）")
+        print(f"[FAIL] ⑬ 双侧对称剥离: dates={dates} idx={idx}")
+        return
+    print("[PASS] ⑬ 双侧对称剥离: 11:29/11:30 两根更新预览态全部弹掉，只留 11:28")
 
 
 def main():
@@ -384,6 +474,8 @@ def main():
     test_stale_preview_tail_two_bars(failures)
     test_stale_preview_single_tail(failures)
     test_preview_flag_cleared_after_merge(failures)
+    test_multi_jump_fills_intermediate(failures)
+    test_two_newer_preview_entries(failures)
 
     print()
     if failures:

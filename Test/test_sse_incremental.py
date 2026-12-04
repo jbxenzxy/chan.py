@@ -24,6 +24,9 @@
      f. tick 后**整窗** ≡ `_apply_macd_full` 整窗（含 25/26 边界，逐位 ==）：
         曾经只断言末根，于是「快照把前 n-1 根置 0 而末根已有值」的整窗不一致
         被漏掉（窗口恰好 26 根时表现为一条孤立点）
+  ⑥ 空缓存回退全量（2026-12-04 新加）：prev_klines=[] 时必须按全量重建 ——
+     调用方判据是 `if prev_klines:` 真值；退回 `is not None` 会让空缓存进增量分支，
+     拿**上一次**窗口的 EMA 状态当种子，整窗 dif/dea/macd 从错误终点外推
 
 运行：python Test/test_sse_incremental.py            # 校验（run_all 组件）
       python Test/test_sse_incremental.py --update   # 兼容 run_all --update
@@ -263,6 +266,51 @@ def test_snapshot_incremental_consistency(failures):
         print("[FAIL] ③ 快照同构: kline_count 不一致")
         return
     print("[PASS] ③ 快照同构: 增量路径与全量路径 klines/MACD/kline_count 逐位一致")
+
+
+def test_empty_cache_falls_back_to_full(failures):
+    """⑥ 空 klines 缓存：prev_klines=[] 必须按全量重建，不许拿上次窗口的 EMA 状态起算
+
+    调用方判据是 `if prev_klines:`（真值）而非 `is not None`。改成 `is not None` 后，
+    空缓存会进增量分支：changed_idx=0 却仍以 prev_ema_state 为种子
+    （`_apply_macd_incremental`），而那份状态属于**上一次**窗口 ⇒ 整窗 dif/dea/macd
+    从一个错误终点外推。本用例喂一份明显异常的过期状态，只要判据退回 `is not None`
+    就会与全量路径逐位不等。
+    """
+    from datetime import datetime
+    base = datetime(2025, 6, 2, 9, 30, 0).timestamp()
+    klus = [_klu(base + 15 * i, c=100.0 + i * 0.3, vol=10) for i in range(40)]
+    kl_list = MockKlList(klus)
+
+    class MockChan(dict):
+        def __init__(self):
+            super().__init__()
+            self._kl = kl_list
+
+        def __getitem__(self, key):
+            return self._kl
+
+    chan = MockChan()
+    kl_type = ("kl",)
+    full = _extract_realtime_snapshot(chan, kl_type, "SYM", "名称", "15s")
+    # 缓存 klines 被清空、但 meta 里还留着属于另一段K线的 EMA 状态
+    stale = {"ema12": 999.0, "ema26": 999.0, "dea": 999.0}
+    inc = _extract_realtime_snapshot(chan, kl_type, "SYM", "名称", "15s",
+                                     prev_klines=[], prev_ema_state=stale)
+
+    if len(full["klines"]) != len(inc["klines"]):
+        failures.append(f"⑥ 空缓存 klines 数量: 全量={len(full['klines'])} 空缓存={len(inc['klines'])}")
+        print(f"[FAIL] ⑥ 空缓存: klines 数量 {len(full['klines'])} != {len(inc['klines'])}")
+        return
+    for i in range(len(full["klines"])):
+        for key in ("date", "open", "high", "low", "close", "vol", "dif", "dea", "macd"):
+            if full["klines"][i].get(key) != inc["klines"][i].get(key):
+                failures.append(
+                    f"⑥ 空缓存第{i}根 {key}: 全量={full['klines'][i].get(key)} "
+                    f"空缓存={inc['klines'][i].get(key)}（过期 EMA 状态被当作种子）")
+                print(f"[FAIL] ⑥ 空缓存: 第{i}根 {key} 与全量不一致（疑似走了增量分支）")
+                return
+    print("[PASS] ⑥ 空缓存: prev_klines=[] 走全量重建，MACD 未被过期 EMA 状态污染")
 
 
 def _src(*parts):
@@ -690,6 +738,7 @@ def main():
     test_macd_incremental_equals_full(failures)
     test_macd_state_missing_fallback(failures)
     test_snapshot_incremental_consistency(failures)
+    test_empty_cache_falls_back_to_full(failures)
     test_macd_stream_equals_full(failures)
     test_tick_metrics_equals_snapshot(failures)
     test_tick_state_isolated_by_key(failures)

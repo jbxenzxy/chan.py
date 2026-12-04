@@ -138,6 +138,12 @@ class SseSource(Source):
             last = klines[-1]
             ts = int(last.get("timestamp") or 0)
             bar = Bar.from_dict(last)
+            # 注：快照末根可能带 `_preview` 标记（AppSSE 的「形成中」预览根：
+            #   vol=0、OHLC 尚未落定、date 是**下一根**的名义周期）。引擎**不读**
+            #   该字段 —— 确认与否只由 timestamp 是否推进判定（见下方
+            #   `ts != self._last_ts`）：last 模式下预览根就是「当前未闭合根」；
+            #   confirmed 模式下它要等真根到达才被顶出去（延迟一根）。
+            #   这条分工是有意的：标记属展示层，交付节拍属引擎层，两者不耦合。
             if self.bar_mode == "last":
                 yield ("bar", bar)
             else:

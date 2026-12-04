@@ -416,11 +416,27 @@ def test_rsi_numeric():
         and sse.count("_apply_rsi_full(klines_out)") == 2,
         "def=%d call=%d" % (sse.count("def _apply_rsi_full("),
                             sse.count("_apply_rsi_full(klines_out)")))
-    # 预览 bar 字典处数：单窗 init / 双窗 init ×2 / _sync_forming_bar。
-    # 2026-12-03：单窗与双窗「K线完成」分支的字典收敛到 _sync_forming_bar（原 5 处），
-    # 该函数内的字典同样带 'rsi': 0 ⇒ 计数棘轮同步 5 → 4。
-    rec("②", "AppSSE：4 处预览 bar 字典都补了 'rsi': 0",
-        sse.count("'rsi': 0") == 4, str(sse.count("'rsi': 0")))
+    # 预览 bar 字典**单点生产**：init 三条路径（单窗 1 + 双窗 2）与实时路径都走
+    # `_sync_forming_bar` ⇒ `'_preview': True` 只允许 1 处。多一处即说明有人又手写了
+    # 副本（历史上 init 手写副本漏改标记 ⇒ 剥离判据整体失效，见 P1-1）。
+    # 2026-12-03 起计数棘轮 5 → 4 → **1**，同时补一条语义断言（不再只数出现次数）。
+    rec("②", "AppSSE：预览 bar 字典单点生产（'_preview': True 恰 1 处）",
+        sse.count("'_preview': True") == 1, str(sse.count("'_preview': True")))
+    from App.AppSSE import _sync_forming_bar
+    from datetime import datetime as _dt
+    _ns = int(_dt(2026, 12, 3, 11, 28).timestamp() * 1e9)
+    _ex = [{"date": "2026/12/03 11:28", "timestamp": _ns // 1000000,
+            "open": 100.0, "high": 100.5, "low": 99.9, "close": 100.2,
+            "vol": 300, "amount": 0, "dif": 1.0, "dea": 0.5, "macd": 1.0, "rsi": 55.0}]
+    _sync_forming_bar(_ex, {"datetime": _ns + 60 * 10 ** 9, "open": 100.2,
+                            "high": 100.6, "low": 100.1, "close": 100.5},
+                      "%Y/%m/%d %H:%M")
+    _pb = _ex[-1]
+    rec("②", "预览 bar 字段齐备：dif/dea/macd/rsi 继承前一根、vol=0、带 _preview",
+        _pb.get("_preview") is True and _pb.get("vol") == 0
+        and (_pb.get("dif"), _pb.get("dea"), _pb.get("macd"), _pb.get("rsi"))
+        == (1.0, 0.5, 1.0, 55.0),
+        str({k: _pb.get(k) for k in ("_preview", "vol", "dif", "dea", "macd", "rsi")}))
 
 
 # ══════════════════════════════════════════════════════════════════
