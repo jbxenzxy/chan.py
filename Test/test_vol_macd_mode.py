@@ -21,8 +21,10 @@
   ③ 数值对齐（真跑）：把 app.js 里 VOL_MACD_CORE 标记区间的**真实代码**
      抽到 node 执行，用真实快照（股票 amount / 期货 vol）与后端
      App/AppUtils.calculate_macd 逐点比对——不是"看起来像 MACD"，是逐值相同。
-     附：尾部占位K线（未形成预览bar，量恒为 0）必须**不参与 EMA**（否则末根
-     出现假的深坑），与后端 _inherit_macd_for_preview_bar 同口径继承。
+     附：尾部预览根（后端 `_sync_forming_bar` 打 `_preview` 标记）必须**不参与 EMA**
+     （否则末根出现假的深坑），与后端 _inherit_macd_for_preview_bar 同口径继承；
+     判据是**标记**而非「量=0」—— 两侧各有一条反向断言钉住（标了标记但量>0 仍排除 /
+     量为 0 的确认根仍参与），否则退回「用量猜」也全绿。
   ④ 真渲染对照（无头 Chrome，浏览器不在位时降级 SKIP）：起本地静态服务 +
      路由打桩喂真实快照 → 点槽 0 的 chip 循环到 成交额/量 → 逐项量像素：
         · 柱状图模式：底部无 DIF 白线 / DEA 橙线（≈0），有红/青柱
@@ -213,10 +215,22 @@ function series(list, fut) {
 const out = {};
 out.full = series(klines, isFutures);
 
-// 尾部 3 根改成占位预览bar（量/额=0，仅 OHLC 被填入，后端就是这种形态）
+// 尾部 3 根改成占位预览bar（后端 `_sync_forming_bar` 的形态：带 _preview 标记，量/额=0）
 const tail = klines.map(k => Object.assign({}, k));
-for (let i = tail.length - 3; i < tail.length; i++) { tail[i].vol = 0; tail[i].amount = 0; }
+for (let i = tail.length - 3; i < tail.length; i++) {
+  tail[i].vol = 0; tail[i].amount = 0; tail[i]._preview = true;
+}
 out.withTail = series(tail, isFutures);
+
+// 预览根的**真实形态**还包括「盘中已经有量」：只有 _preview 是判据，不是量=0
+const pv = klines.map(k => Object.assign({}, k));
+pv[pv.length - 1]._preview = true;
+out.withPreviewTagged = series(pv, isFutures);
+
+// 反向：真实成交量为 0 的**确认**根（无 _preview，冷门合约整分钟无成交）必须参与 EMA
+const zv = klines.map(k => Object.assign({}, k));
+zv[zv.length - 1].vol = 0; zv[zv.length - 1].amount = 0;
+out.withTailConfirmedZero = series(zv, isFutures);
 
 // 样本不足 26 根 → 与后端同规则：全 0
 out.short = series(klines.slice(0, 25).map(k => Object.assign({}, k)), isFutures);
@@ -283,7 +297,7 @@ def test_numeric_alignment(failures):
               f"{name}: {len(full)} 根 dif/dea/macd 逐点 ≡ calculate_macd",
               f"最大偏差 {worst:.3e}")
 
-    # 预览bar：尾部 3 根量=0 → 不参与 EMA，末根继承前一根已算出的结果
+    # 预览bar：判据是后端 `_preview` 标记（不是量=0）—— 尾部 3 根标记后不参与 EMA
     full, tail = got["full"], got["withTail"]
     n = len(full)
     head_ok = all(abs(a - b) < 1e-9
@@ -291,9 +305,27 @@ def test_numeric_alignment(failures):
     inherit_ok = all(abs(tail[i][j] - full[n - 4][j]) < 1e-9
                      for i in range(n - 3, n) for j in range(3))
     check(failures, head_ok,
-          "尾部预览bar（量=0）不影响此前任何一根的结果（EMA 未被 0 拉低）")
+          "尾部预览根（带 _preview）不影响此前任何一根的结果（EMA 未被 0 拉低）")
     check(failures, inherit_ok,
-          "末根（预览bar）继承前一根结果，与后端 _inherit_macd_for_preview_bar 同口径")
+          "末根（预览根）继承前一根结果，与后端 _inherit_macd_for_preview_bar 同口径")
+    # 判据口径两条（互相反向，缺一条都测不出「用 vol<=0 猜」的回潮）：
+    #   ① 带标记但**有量**的末根仍须排除 —— 旧判据（量<=0）会把它当确认根算进 EMA；
+    #   ② 无标记但**量为 0** 的确认根必须参与 —— 旧判据会把它当预览根白少一根。
+    tagged, zero = got["withPreviewTagged"], got["withTailConfirmedZero"]
+    check(failures, all(abs(a - b) < 1e-9 for a, b in zip(tagged[n - 2], full[n - 2]))
+          and all(abs(tagged[n - 1][j] - full[n - 2][j]) < 1e-9 for j in range(3)),
+          "预览根判据 = `_preview` 标记：末根标了标记但量>0 仍不入 EMA（继承前一根）",
+          "末根 %s vs 前一根 %s" % (tagged[n - 1], full[n - 2]))
+    # 「0 真的进了 EMA」要两头发力，单独一条都测不准：
+    #   · 未继承 —— 末根结果 ≠ 前一根结果（旧判据会把它剥离后继承，两条完全相等）；
+    #   · 方向对 —— 追加 0 把 DIF 拉向 0 侧（实测期货 25.26 → -32.97、股票 5407 → -5873），
+    #     不是「数值恰好变了」这种弱断言。
+    _not_inherit = any(abs(zero[n - 1][j] - full[n - 2][j]) > 1e-9 for j in range(3))
+    _pulled_down = zero[n - 1][0] < full[n - 1][0] - 1e-9
+    check(failures, _not_inherit and _pulled_down,
+          "成交量为 0 的**确认**根（无 _preview）照常参与 EMA（不被误判成预览根）",
+          "末根 %s vs 全量 %s vs 前一根 %s"
+          % (zero[n - 1], full[n - 1], full[n - 2]))
     check(failures, all(abs(x) < 1e-12 for tri in got["short"] for x in tri),
           "样本不足 26 根 → 全 0（与后端 _apply_macd_full 同规则）")
     check(failures, abs(got["emaSeed"][0] - 5) < 1e-12,

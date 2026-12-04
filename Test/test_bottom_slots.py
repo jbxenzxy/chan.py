@@ -63,6 +63,7 @@
 
 零网络、零浏览器、秒级。跑法：python Test/test_bottom_slots.py
 """
+import ast
 import io
 import json
 import os
@@ -358,6 +359,50 @@ def _cases():
     ]
 
 
+def _preview_producers(source):
+    """AST：找出「字典里 `_preview` 键 = 真值」的全部构造点，返回 [(行号, 函数名)]。
+
+    文本计数（`source.count("'_preview': True")`）撑不住三种正常改法：
+      · 常量间接 —— 写成 `_PREVIEW_FLAG = True` 再 `'_preview': _PREVIEW_FLAG`（数量变 0 ⇒ 误报）；
+      · 引号风格（`"_preview": True`）、冒号后空格、换行排布；
+      · 末尾多打一个不相干的字符串字面量。
+    这里先做一层**模块级常量折叠**，再按字典字面量的键值判 —— 写法怎么变都不影响结论，
+    而「真有人手写第二份预览 bar」一定被数出来。
+    """
+    tree = ast.parse(source)
+    consts = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            try:
+                consts[node.targets[0].id] = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError, TypeError):
+                continue
+
+    def is_true(node):
+        if isinstance(node, ast.Constant):
+            return node.value is True
+        if isinstance(node, ast.Name):
+            return consts.get(node.id) is True
+        return False
+
+    hits = []
+
+    def walk(node, fn_name):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(child, child.name)
+                continue
+            if isinstance(child, ast.Dict):
+                for k, v in zip(child.keys, child.values):
+                    if isinstance(k, ast.Constant) and k.value == "_preview" and is_true(v):
+                        hits.append((child.lineno, fn_name))
+            walk(child, fn_name)
+
+    walk(tree, "<module>")
+    return hits
+
+
 def test_rsi_numeric():
     print("\n② RSI 数值对齐：App/AppUtils.calculate_rsi ≡ Math/RSI.RSI（逐点）")
     from App.AppUtils import calculate_rsi, _inherit_metrics_for_preview_bar
@@ -417,11 +462,15 @@ def test_rsi_numeric():
         "def=%d call=%d" % (sse.count("def _apply_rsi_full("),
                             sse.count("_apply_rsi_full(klines_out)")))
     # 预览 bar 字典**单点生产**：init 三条路径（单窗 1 + 双窗 2）与实时路径都走
-    # `_sync_forming_bar` ⇒ `'_preview': True` 只允许 1 处。多一处即说明有人又手写了
+    # `_sync_forming_bar` ⇒ `_preview: True` 只允许 1 处。多一处即说明有人又手写了
     # 副本（历史上 init 手写副本漏改标记 ⇒ 剥离判据整体失效，见 P1-1）。
     # 2026-12-03 起计数棘轮 5 → 4 → **1**，同时补一条语义断言（不再只数出现次数）。
-    rec("②", "AppSSE：预览 bar 字典单点生产（'_preview': True 恰 1 处）",
-        sse.count("'_preview': True") == 1, str(sse.count("'_preview': True")))
+    # 2026-12-04：文本计数换 **AST** 判定 —— 文本计数改成 `_PREVIEW_FLAG = True` 再引用、
+    #   或引号/空格/换行一调就误报为 0；顺带**钉死生产者**：唯一那处必须在
+    #   `_sync_forming_bar` 体内，而不只是「全仓恰好 1 处」。
+    _prods = _preview_producers(sse)
+    rec("②", "AppSSE：预览 bar 字典单点生产（`_preview`=True 恰 1 处，且在生产函数体内）",
+        len(_prods) == 1 and _prods[0][1] == "_sync_forming_bar", str(_prods))
     from App.AppSSE import _sync_forming_bar
     from datetime import datetime as _dt
     _ns = int(_dt(2026, 12, 3, 11, 28).timestamp() * 1e9)

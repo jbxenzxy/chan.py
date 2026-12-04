@@ -18,7 +18,8 @@
   ⑤ 15s 周期：日期串带秒，比较与追加同样成立
   ⑥ 结构棘轮：AppSSE 里不再出现「completed + 周期」的推算写法，且七处调用点齐全
      （单窗 init/tick/完成 3 + 双窗 init(上/下)/tick/完成 4），防止把算术推算改回来，
-     也防止哪条路径又退回手写预览根字典
+     也防止哪条路径又退回手写预览根字典。判据是 **AST 结构**（`Add` 且子树含 `x / 1e9`）
+     + 按函数的预算台账，不是字符串匹配（2026-12-04 换；旧写法已被括号形态绕过）
   ⑦ 跨休市复市：11:29 保留，13:30 就地合并修正（vol 0→2305），不新增根
   ⑧ 无预览根尾部：休市期尾部只剩真确认根，chan 跳根不得把它弹掉
   ⑨ 更旧预览根（多根尾部）：chan 跳 ≥2 根时 11:30 预览根必须按标记剥离
@@ -211,16 +212,97 @@ def test_15s_format(failures):
 
 
 # ── ⑥ 结构棘轮：算术推算不得回潮 + 调用点齐全 ──────────────────────
+# 「纳秒时间戳折成秒再往上加数」这种写法**只允许出现在下面登记的诊断位置**。
+# 这些位置的消费方式是「与 now 比较」或写日志（lag / bar_end_ts / bar_expected_end），
+# 都不产出 K 线时间戳；预览根的时间戳只能来自数据源（`_sync_forming_bar`）。
+# 旧实现用 `completed_dt_ns / 1e9 + freq_sec` 推算下一根 —— 休市时推出 11:31 / 15:01
+# 两根交易所从不产生的假根，这是本文件整套用例的起因。
+#
+# 为什么不能用字符串匹配（2026-12-04 换掉的原写法）：
+#   · 旧断言 `"completed_dt_ns / 1e9 + freq_sec" in source` 在 1203 之后**已经被就地绕过**了
+#     —— 存活的写法是 `(completed_dt_ns / 1e9) + freq_sec`（多了括号），字面量匹配不到；
+#   · 换个变量名（`comp_ns / 1e9 + fs`）或改个空格即可绕过。
+# 现判据按 AST 结构：`BinOp(Add)` 且子树里含 `x / 1e9`，命中即计数（不往下递归，
+# 所以 `a + b + c` 只算 1 处），再按**所在函数**对预算。
+#
+# 预算**只许减不许增**（棘轮）：当前 3/3 是 1203 的 4/4 收敛后的值（各少了
+# 「completed + 周期」那一处）。新增一处必须先在评审里说清「为什么它不是预览根」，
+# 再同步此表 —— 否则就是悄悄把病根请回来。
+_SEC_ADD_BUDGET = {
+    "_sse_single_gen": 3,      # lag / bar_end_ts(+BAR_COMPLETION_BUFFER) / bar_expected_end
+    "_process_one_window": 3,  # 同上，双窗路径各一份
+}
+
+
+def _sec_add_sites(source):
+    """AST：统计「秒级时间戳 + 偏移」的加法分布，返回 {所在函数: 次数}。"""
+    tree = ast.parse(source)
+
+    def div_by_1e9(node):
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Div):
+                rhs = sub.right
+                if isinstance(rhs, ast.Constant) and isinstance(rhs.value, (int, float)) \
+                        and float(rhs.value) == 1e9:
+                    return True
+        return False
+
+    counts = {}
+
+    def walk(node, fn_name):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(child, fn_name=child.name)
+            elif isinstance(child, ast.BinOp) and isinstance(child.op, ast.Add) \
+                    and div_by_1e9(child):
+                counts[fn_name] = counts.get(fn_name, 0) + 1   # 命中即剪枝：嵌套只算 1 处
+            else:
+                walk(child, fn_name)
+
+    walk(tree, "<module>")
+    return counts
+
+
+def _fromtimestamp_adds(source):
+    """AST：`datetime.fromtimestamp(… + …)` —— 时间戳在转换时被加过偏移的行号。
+
+    预览根的时间戳必须原样来自数据源；任何一个「先折秒再加周期」的 fromtimestamp
+    都是旧病根的直接形态，容忍度为 0（当前代码里一处也没有）。
+    """
+    hits = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if (getattr(fn, "id", None) or getattr(fn, "attr", None)) != "fromtimestamp":
+            continue
+        for arg in node.args:
+            if any(isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add)
+                   for x in ast.walk(arg)):
+                hits.append(node.lineno)
+                break
+    return hits
+
+
 def test_no_arithmetic_preview(failures):
     src_path = os.path.join(REPO_ROOT, "App", "AppSSE.py")
     with open(src_path, "r", encoding="utf-8") as f:
         source = f.read()
 
-    # 旧写法长这样：_next_dt = datetime.fromtimestamp(completed_dt_ns / 1e9 + freq_sec)
-    # 只钉这一个算式（`lag` 诊断里的 dt_ns / 1e9 + freq_sec 不算，别误伤）
-    if "completed_dt_ns / 1e9 + freq_sec" in source:
-        failures.append("⑥ AppSSE.py 又出现「completed + 周期秒数」的预览根推算写法")
-        print("[FAIL] ⑥ 结构棘轮: 发现 completed_dt_ns / 1e9 + freq_sec 推算")
+    bad_ft = _fromtimestamp_adds(source)
+    if bad_ft:
+        failures.append("⑥ AppSSE.py 里 fromtimestamp(...) 又被喂了「时间戳 + 周期」的算式"
+                        "（行 %s）" % bad_ft)
+        print("[FAIL] ⑥ 结构棘轮: fromtimestamp 参数里做加法 @ 行 %s" % bad_ft)
+        return
+
+    sites = _sec_add_sites(source)
+    over = {k: v for k, v in sorted(sites.items()) if v > _SEC_ADD_BUDGET.get(k, 0)}
+    if over:
+        failures.append("⑥ 「秒级时间戳 + 周期」算式超出预算：%s（预算 %s）"
+                        % (over, _SEC_ADD_BUDGET))
+        print("[FAIL] ⑥ 结构棘轮: 算式超预算 %s（实测全部 %s；预算 %s）"
+              % (over, sites, _SEC_ADD_BUDGET))
         return
 
     tree = ast.parse(source)
@@ -236,7 +318,9 @@ def test_no_arithmetic_preview(failures):
                         "单窗 init/tick/完成 3 + 双窗 init(上/下)/tick/完成 4）")
         print(f"[FAIL] ⑥ 结构棘轮: 调用点 {calls} 处")
         return
-    print("[PASS] ⑥ 结构棘轮: 无算术推算残留，7 处调用点齐全（单窗 init/tick/完成 3 + 双窗 init 上/下 + tick + 完成 4）")
+    print("[PASS] ⑥ 结构棘轮: 无算术推算残留（算式台账 %s / 预算 %s），7 处调用点齐全"
+          "（单窗 init/tick/完成 3 + 双窗 init 上/下 + tick + 完成 4）"
+          % (sites, _SEC_ADD_BUDGET))
 
 
 # ── ⑦ 跨休市复市：确认时合并，不把上一时段已确认根弹掉 ────────────────
