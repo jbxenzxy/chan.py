@@ -2712,13 +2712,21 @@ def _incremental_klines(prev_klines, kl_list, date_fmt):
         return out, len(out) - 1
     # 新确认K线：追加。chan 一次可能跳 ≥2 根（冷门合约补根 / 断线重连补偿），
     #   只取 lst[-1] 会把中间根永久丢掉 ⇒ 从尾部回溯到已覆盖处，逐根补齐。
+    #   **必须逐层跨 CKLine 回溯**：新增的几根常横跨合并K线边界（`kl_list.lst` 是
+    #   CKLine 列表，每根 CKLine 内含多个 KLU），只看 `lst[-1]` 会漏掉前一个 CKLine
+    #   里的新根（实测跳 2 根即漏）。判据与全量重建分支的双层遍历同一口径。
     #   回溯而非正扫：常态每帧只新增 1 根，回溯是 O(新增根数)，正扫是 O(窗口根数)。
     floor_ds = out[-1]["date"] if out else None
     pending = []
-    for klu in reversed(kl_list.lst[-1].lst):
-        if floor_ds is not None and klu.time.toFmtStr(date_fmt) <= floor_ds:
+    reached = False
+    for _klc in reversed(kl_list.lst):
+        for klu in reversed(_klc.lst):
+            if floor_ds is not None and klu.time.toFmtStr(date_fmt) <= floor_ds:
+                reached = True
+                break
+            pending.append(klu)
+        if reached:                 # 已回溯到缓存覆盖处：更早的 CKLine 全是旧根
             break
-        pending.append(klu)
     pending.reverse()
     if not pending:            # 防御：上面已判过 == / <，正常不可达
         return out, len(out) - 1

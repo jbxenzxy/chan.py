@@ -26,6 +26,8 @@
   ⑪ 合并后清标记：预览根拿到确认值后摘 `_preview`，避免下一帧重复弹/追加
   ⑫ 一次跳多根：chan 连推 ≥2 根时，中间的确认根必须逐根补齐（不许只追加末根）
   ⑬ 双侧对称剥离：尾部两根都比 chan 末根新时全部弹掉（第 1 步必须 `while`）
+  ⑭ 跨合并K线补齐：一次推进的K线分属 ≥2 个 CKLine 时，**每个** CKLine 里的新根都要补
+     （只回溯 `lst[-1]` 会漏掉前一 CKLine 的新根；⑫ 的桩全塞在一个 CKLine 里，抓不到）
 
 > ⑦⑨⑩⑪ 的预览根**一律由 `_sync_forming_bar` 现场生成**，不许在用例里手工塞
 > `_preview` 标记：该标记是剥离判据的唯一输入，手工构造会让「生产端忘了打标记」
@@ -429,6 +431,38 @@ def test_multi_jump_fills_intermediate(failures):
     print("[PASS] ⑫ 一次跳多根: 中间确认根 11:29/11:30 补齐（vol 逐根取自 chan）")
 
 
+def test_multi_jump_across_cklines(failures):
+    """⑭ chan 跳根横跨合并K线边界：每个 CKLine 里的新根都要补。
+
+    `kl_list.lst` 是 **CKLine** 列表，一根 CKLine 内含多个 KLU。补齐循环若只回溯
+    `lst[-1]`（最后一根合并K线），前一 CKLine 里的新根会被整段漏掉 —— 跳 2 根就漏，
+    且缓存复用不自愈（图上缺根、MACD/RSI 漏喂、changed_idx 错位）。本用例的桩刻意
+    让 11:29 单独占一根 CKLine、11:30 / 13:30 落在下一根；⑫ 的桩三根同在一个
+    CKLine 里，所以它咬不到这种「只补最后一个 CKLine」的半修状态。
+    """
+    ex = [
+        _bar("2026/12/03 11:28", _ns(2026, 12, 3, 11, 28), 100.0, 100.5, 99.9, 100.2, vol=300),
+    ]
+    kl = type("KL", (), {"lst": [
+        type("LV", (), {"lst": [
+            _ckl("2026/12/03 11:29", _ns(2026, 12, 3, 11, 29), 100.2, 100.6, 100.0, 100.5, 518)]})(),
+        type("LV", (), {"lst": [
+            _ckl("2026/12/03 11:30", _ns(2026, 12, 3, 11, 30), 100.5, 100.7, 100.3, 100.6, 407),
+            _ckl("2026/12/03 13:30", _ns(2026, 12, 3, 13, 30), 100.6, 101.0, 100.2, 100.9, 2305)]})(),
+    ]})()
+    out, idx = _incremental_klines(ex, kl, FMT_1M)
+
+    dates = [b["date"][-5:] for b in out]
+    vols = [b.get("vol") for b in out]
+    ok = (dates == ["11:28", "11:29", "11:30", "13:30"]
+          and vols == [300, 518, 407, 2305] and idx == 1)
+    if not ok:
+        failures.append("⑭ 跨合并K线补齐：前一 CKLine 里的新根被漏掉")
+        print(f"[FAIL] ⑭ 跨 CKLine 补齐: dates={dates} vols={vols} idx={idx}")
+        return
+    print("[PASS] ⑭ 跨 CKLine 补齐: 11:29（独立 CKLine）+ 11:30/13:30（下一 CKLine）全部补齐")
+
+
 def test_two_newer_preview_entries(failures):
     """尾部同时有两根比 chan 末根**更新**的条目 ⇒ 必须全部弹掉（第 1 步的 while）。
 
@@ -475,6 +509,7 @@ def main():
     test_stale_preview_single_tail(failures)
     test_preview_flag_cleared_after_merge(failures)
     test_multi_jump_fills_intermediate(failures)
+    test_multi_jump_across_cklines(failures)
     test_two_newer_preview_entries(failures)
 
     print()

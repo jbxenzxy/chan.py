@@ -2,6 +2,13 @@
 """P2-1 回放：确认 bar 交付时点后移 + 信号新鲜度过滤档位 —— 真实数据回放验证
 =====================================================================
 
+**范围声明（2026-12-04 二轮补）**：本组件是「交付节拍口径」的**模型推演** —— A/B 两版
+帧由本文件的 `EARLY_DELAY_MS` / `LATE_DELAY_MS` 常量建模生成，只把 payload 喂给引擎侧
+`SseSource._on_frame`，**不调用** AppSSE 的 `_sync_forming_bar` / `_incremental_klines`。
+因此它能验「confirmed 延迟一根」「signal 新鲜度过滤」的口径差异，**不能**验预览根的
+生产是否正确（后者由 `Test/test_boundary_preview_bar.py` ⑥/⑭ 与 `Test/test_bottom_slots.py`
+② 守）。把它记成「修复已被验证」会高估覆盖 —— 撤掉 AppSSE 的预览根修复，本组件仍全绿。
+
 验证目标（文档 §12.4「上线前必做（非代码）：P2-1 回测（含信号新鲜度过滤）」）：
 
   口径 A（修复前 AppSSE 行为）：

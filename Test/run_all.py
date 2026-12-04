@@ -1243,6 +1243,9 @@ COMPONENTS = [
     #   --assert 钉三条不变式：① B 交付的根 ⊆ 数据源真实根（假根回潮即红）
     #   ② B 的交付时间戳严格递增 ③ A 仍产出名义根（A/B 对照的判别力自证）。
     #   两个 fixture 都不在 ⇒ 打印 [SKIPPED] 并 exit 0，按「缺依赖未验」统计。
+    #   **覆盖边界**：A/B 帧由脚本常量建模，只用引擎侧 `SseSource._on_frame` 消费，
+    #   不调用 AppSSE 的预览根生产 ⇒ 撤掉 AppSSE 修复本组件仍绿。生产侧回潮由
+    #   boundary_preview_bar ⑥/⑭ 与 bottom_slots ② 守；本组件只算「口径推演」。
     ("p21_delivery_timing",
      [sys.executable, os.path.join("Test", "test_replay_p21_delivery_timing.py"),
       "--assert"]),
