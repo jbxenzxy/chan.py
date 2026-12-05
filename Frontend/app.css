@@ -772,10 +772,16 @@
         }
         .pepb-tab:hover { color: #a8b2d1; }
         .pepb-tab.active { background: #0f3460; color: #64ffda; font-weight: 600; }
+        /* 窗口切换（5Y / 10Y）紧贴标题右侧：不吃 auto 外边距，只留 8px 间隙；
+           右边的 PE/PB 组继续用 margin-left:auto 把它顶到面板右端。 */
+        .pepb-window-switch { margin-left: 8px; margin-right: 0; }
+        .pepb-window-switch .pepb-tab { padding: 3px 7px; font-size: 11px; }
         .pepb-note {
             margin-top: 8px; color: #6b7a99; font-size: 10px; line-height: 1.5;
             border-top: 1px dashed #0f3460; padding-top: 6px;
         }
+        /* 剔除亏损/无价天数：红色 — 这是图上出现断点的唯一说明，必须显眼 */
+        .pepb-drop { color: #e94560; font-weight: 600; }
         /* 预测量能面板（左下角浮层）
            版式照「开盘红」App 截图 1:1 复刻：白底 / 蓝色标签条 / 绿色缩量 /
            0 轴蓝线 + 蓝色「昨日总量能」图例 / 绿色 y 轴刻度 / 底部注释。

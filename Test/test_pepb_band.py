@@ -21,13 +21,17 @@ PE-TTM/PB-MRQ 日频 + 7709 日线不复权收盘）：
      默认窗口 10Y 且白名单恰为 1Y/3Y/5Y/10Y；
      价格取数处必须显式 adjust=None（不复权）；
      模块 docstring 必须声明「TTM，不是盈利预测」
-  ⑨ 前端契约：按钮 id / 面板 id / PE-PB 两个 tab / 两个 window 函数；
+  ⑨ 前端契约：按钮 id / 面板 id / PE-PB 两个 tab / 5Y-10Y 两个窗口 tab /
+     三个 window 函数（togglePepbPanel / switchPepbKind / switchPepbWindow）；
      按钮 DOM 位置在「股票扫描」**之前**（2026-12-05 用户口径）；
-     切换签文案为 PE(TTM) / PB(MRQ) 而非常识性的 PE / PB
+     切换签文案为 PE(TTM) / PB(MRQ) 而非常识性的 PE / PB；
+     默认窗口 10Y，且请求参数与缓存键都必须带上 window
   ⑩ 路由注册：/api/pepb/read 存在于 FrontAPI router
   ⑪ 无落盘：模块源码不含任何 open(...,"w"/"a") 写文件调用
   ⑫ canvas 真渲染（node 抽真函数跑）：6 条曲线 + 左轴 5 档**价格刻度** +
-     统计栏 + 口径注按 PE/PB 分叉（PB 的图注不得出现 TTM）+ 空态零绘制
+     统计栏 + 口径注按 PE/PB 分叉（PB 的图注不得出现 TTM）+
+     剔除提示独占 .pepb-drop 红色元素（dropped=0 时必须收起）+ 空态零绘制
+  ⑬ 倍率标签避让：带线末端几乎重合时 5 个 ×标签仍两两分开 ≥11px 且不出绘图区
 
 测试数据全部由内存打桩提供（不联网、不写任何生产数据文件）：
   交易日 = 2024-01-02 / 01-03 / 01-04(亏损) / 01-05 / 01-08 / 01-09(无收盘)
@@ -249,14 +253,37 @@ def test_caliber_pins():
 def test_frontend_contract():
     html_path = os.path.join(REPO_ROOT, "Frontend", "app.html")
     js_path = os.path.join(REPO_ROOT, "Frontend", "app.js")
+    css_path = os.path.join(REPO_ROOT, "Frontend", "app.css")
     with io.open(html_path, encoding="utf-8") as f:
         html = f.read()
     with io.open(js_path, encoding="utf-8") as f:
         js = f.read()
+    with io.open(css_path, encoding="utf-8") as f:
+        css = f.read()
 
     for token in ('id="btn-pepb"', 'id="pepb-panel"', 'id="pepb-tab-pe"',
-                  'id="pepb-tab-pb"', 'id="pepb-chart"', 'id="pepb-empty"'):
+                  'id="pepb-tab-pb"', 'id="pepb-win-5y"', 'id="pepb-win-10y"',
+                  'id="pepb-chart"', 'id="pepb-empty"',
+                  'id="pepb-note"', 'id="pepb-note-main"', 'id="pepb-note-drop"'):
         _check(token in html, f"⑨ app.html 缺少 {token}")
+
+    # 窗口切换签：5Y / 10Y 两个，默认 10Y（active 必须在 10Y 上）
+    _check(">5Y<" in html and ">10Y<" in html,
+           "⑨ 窗口切换签文案应为 5Y / 10Y")
+    _check('class="pepb-tab active" id="pepb-win-10y"' in html,
+           "⑨ 默认窗口必须是 10Y（10Y 签应带 active，5Y 不带）")
+    _check('class="pepb-tab active" id="pepb-win-5y"' not in html,
+           "⑨ 5Y 签不应是默认态")
+
+    # 位置：窗口签必须在标题**之后**、PE/PB 签**之前**（用户口径：放左上角标题右边，
+    # 而 PE(TTM)/PB(MRQ) 仍在面板右端）。写成 DOM 顺序断言，改回去会立刻判红。
+    i_title = html.find('id="pepb-title"')
+    i_win = html.find('id="pepb-win-5y"')
+    i_kind = html.find('id="pepb-tab-pe"')
+    _check(0 <= i_title < i_win < i_kind,
+           f"⑨ 5Y/10Y 应紧跟标题、排在 PE/PB 之前（title={i_title} win={i_win} kind={i_kind}）")
+    _check(".pepb-window-switch { margin-left: 8px" in css,
+           "⑨ 窗口签须紧贴标题（margin-left 8px），不能再用 auto 顶到右边")
 
     # 按钮必须排在「股票扫描」**之前**（2026-12-05 用户第二次改口，原先在扫描之后）
     i_scan = html.find('id="btn-scan"')
@@ -269,9 +296,18 @@ def test_frontend_contract():
            "⑨ 切换签文案应为 PE(TTM) / PB(MRQ)，不是 PE / PB")
 
     for token in ("window.togglePepbPanel", "window.closePepbPanel",
-                  "window.switchPepbKind", "renderPepbChart",
+                  "window.switchPepbKind", "window.switchPepbWindow",
+                  "renderPepbChart",
                   "av.pepb", "/api/pepb/read"):
         _check(token in js, f"⑨ app.js 缺少 {token}")
+
+    # 窗口参数必须真的发出去，且缓存键要带 window —— 否则 5Y 的结果会被当成
+    # 10Y 复用（两套区间 min~max 不同，画出来是错的通道）。
+    _check('var _pepbWindow = "10Y"' in js, "⑨ 前端默认窗口应为 10Y")
+    _check('"&window=" + encodeURIComponent(_pepbWindow)' in js,
+           "⑨ 请求窗口必须用 _pepbWindow 拼参，不能写死 10Y")
+    _check('_pepbKind + "|" + _pepbWindow' in js,
+           "⑨ 缓存键必须含 window（symbol|kind|window）")
 
     _check("meta.is_index" in js,
            "⑨ 灰化判据必须走 meta.is_index（页面级 SSOT），不得自建正则")
@@ -318,14 +354,14 @@ def test_no_persistence():
 
 # ── ⑫ canvas 真渲染（node harness，喂真数据跑真函数）─────────────────
 _PEPB_RENDER_HARNESS = r"""
-var calls = {beginPath: 0, stroke: 0, fill: 0, arc: 0, moveTo: 0, lineTo: 0, texts: []};
+var calls = {beginPath: 0, stroke: 0, fill: 0, arc: 0, moveTo: 0, lineTo: 0, texts: [], xy: []};
 var els = {};
 function mkEl(id) {
     els[id] = {textContent: "", style: {}, _id: id};
     return els[id];
 }
 ["pepb-current", "pepb-min", "pepb-max", "pepb-pct", "pepb-l-current",
- "pepb-note", "pepb-empty"].forEach(mkEl);
+ "pepb-note", "pepb-note-main", "pepb-note-drop", "pepb-empty"].forEach(mkEl);
 var ctx = {
     clearRect: function() {},
     beginPath: function() { calls.beginPath++; },
@@ -334,7 +370,7 @@ var ctx = {
     stroke: function() { calls.stroke++; },
     fill: function() { calls.fill++; },
     arc: function() { calls.arc++; },
-    fillText: function(t) { calls.texts.push(String(t)); },
+    fillText: function(t, x, y) { calls.texts.push(String(t)); calls.xy.push([String(t), Math.round(x), Math.round(y)]); },
     createLinearGradient: function() { return {addColorStop: function() {}}; }
 };
 var canvasEl = mkEl("pepb-chart");
@@ -343,6 +379,7 @@ canvasEl.getContext = function() { return ctx; };
 var document = {getElementById: function(id) { return els[id] || null; }};
 function fmtAxisDate(d) { return (d && d.length >= 10) ? d.slice(2) : d; }
 var _PEPB_BAND_COLORS = ["#e94560", "#e8a33d", "#8892b0", "#4a9eff", "#64ffda"];
+var _pepbWindow = "10Y";   // renderPepbChart 会把它写进口径注
 %FUNCS%
 var DATA = %DATA%;
 renderPepbChart(DATA);
@@ -354,9 +391,15 @@ console.log(JSON.stringify({
         max: els["pepb-max"].textContent,
         pct: els["pepb-pct"].textContent
     },
-    note: els["pepb-note"].textContent,
+    // 口径注拆成两段：正文（灰）+ 剔除提示（红）。这里拼起来供文本断言，
+    // 同时把两段各自单独暴露，才能验证「剔除项确实被拆到了独立元素」。
+    note: els["pepb-note-main"].textContent + els["pepb-note-drop"].textContent,
+    noteMain: els["pepb-note-main"].textContent,
+    noteDrop: els["pepb-note-drop"].textContent,
+    noteDropDisplay: els["pepb-note-drop"].style.display,
     emptyDisplay: els["pepb-empty"].style.display,
-    texts: calls.texts
+    texts: calls.texts,
+    xy: calls.xy
 }));
 """
 
@@ -453,11 +496,15 @@ def test_real_render():
     _check(calls["beginPath"] == 12,
            f"⑫ beginPath 次数应为 12（网格5+带线5+价格1+末点1），实际 {calls['beginPath']}")
     _check(calls["arc"] == 1, f"⑫ 末点标记应画 1 个，实际 {calls['arc']}")
-    # 5 个倍率标签 + 价格值 + 3 个日期
+    # 5 个倍率标签 + 价格值 + 3 个日期。
+    # 绘制顺序按「y 升序」推挤避让（见 _LAB_GAP），因此画布上自上而下就是
+    # 高倍数 → 低倍数，与屏幕阅读方向一致：labels[0] 是最大倍数。
     labels = [t for t in res["texts"] if t.startswith("×")]
     _check(len(labels) == 5, f"⑫ 倍率标签应为 5 个，实际 {labels}")
-    _check(labels[0] == "×20.00" and labels[-1] == "×40.00",
-           f"⑫ 倍率标签数值不对: {labels}")
+    _check(labels[0] == "×40.00" and labels[-1] == "×20.00",
+           f"⑫ 倍率标签应按 y 从高到低排列（×40.00 … ×20.00）: {labels}")
+    _check(labels == ["×40.00", "×35.00", "×30.00", "×25.00", "×20.00"],
+           f"⑫ 倍率标签集合不对: {labels}")
     _check("200.00" in res["texts"], f"⑫ 末点价格未标注: {res['texts']}")
 
     st = res["stats"]
@@ -471,6 +518,26 @@ def test_real_render():
            f"⑫ 口径注必须写明 TTM 与不复权: {note[:80]}")
     _check("EPS(TTM)" in note, f"⑫ PE 的隐含分母标签应为 EPS(TTM): {note[:80]}")
     _check("剔除亏损/无价 2 天" in note, f"⑫ 剔除留痕未上图注: {note[:120]}")
+
+    # 剔除提示必须单独成一个元素（红色），不能混在灰色正文里 ——
+    # 它是「图上为什么有个洞」的唯一解释，埋在灰字里会被跳过。
+    _check("剔除" not in res["noteMain"],
+           "⑫ 剔除提示不应留在灰色正文段: " + res["noteMain"][:120])
+    _check(res["noteDrop"].startswith(" · 剔除亏损/无价"),
+           f"⑫ 剔除提示应独占 .pepb-drop: {res['noteDrop']!r}")
+    _check(res["noteDropDisplay"] == "",
+           "⑫ 有剔除天数时红字段必须可见（display 应为空串/非 none）")
+
+    # 没有剔除天数时红字段必须收起，否则面板底部会挂一个空的红色占位
+    nodrop = dict(_SAMPLE_RENDER)
+    nodrop["stats"] = dict(_SAMPLE_RENDER["stats"])
+    nodrop["stats"]["dropped"] = 0
+    res_nd, err_nd = _run_render(nodrop)
+    if res_nd is None:
+        _check(False, f"⑫ dropped=0 渲染失败: {err_nd}")
+    else:
+        _check(res_nd["noteDropDisplay"] == "none" and res_nd["noteDrop"] == "",
+               f"⑫ 无剔除时红字段应隐藏: display={res_nd['noteDropDisplay']!r}")
 
     # 纵坐标：5 档价格刻度（Wind.NET / 东财 Choice 的 PE-Band、PB-Band 左轴都挂价格）
     # 样例 yMax = max(close 200, 带线 40×5) * 1.06 = 207.2，yMin = 80*0.94 = 72.8，
@@ -515,13 +582,58 @@ def test_real_render():
     print("[PASS] ⑫ canvas 真渲染")
 
 
+# ── ⑬ 倍率标签避让 ────────────────────────────────────────────────────
+def test_label_avoidance():
+    """右端 5 个 ×倍率标签：带线末端极度接近时必须被推开，不能糊成一团。
+
+    构造一个「末端几乎重合」的场景：价格从 1000 一路跌到 10，PE 从 10 升到 100，
+    隐含分母 100 → 0.1，于是五条带线末端只有 2/2.5/3/3.5/4 —— 而 y 轴上限被历史
+    价格 4000 撑到 4000+，5 个标签原始 y 只差 0.13px。不加避让就会叠成一坨
+    （601127 实测末端只差 10px，就是这样糊掉的）。
+    """
+    n = 20
+    closes = [1000.0 - i * (990.0 / (n - 1)) for i in range(n)]
+    pes = [10.0 + i * (90.0 / (n - 1)) for i in range(n)]
+    denoms = [c / p for c, p in zip(closes, pes)]
+    data = {
+        "kind": "pe", "indicator": "PE(TTM)", "window": "10Y",
+        "dates": ["2024/01/%02d" % (i + 1) for i in range(n)],
+        "close": closes, "value": pes, "denom": denoms,
+        "mults": [20.0, 25.0, 30.0, 35.0, 40.0],
+        "stats": {"current_value": pes[-1], "current_close": closes[-1],
+                  "current_denom": denoms[-1], "min": 10.0, "max": 100.0,
+                  "median": 55.0, "pct": 100.0, "days": n,
+                  "start_date": "2024/01/01", "end_date": "2024/01/20",
+                  "dropped": 0},
+    }
+    res, err = _run_render(data)
+    if res is None:
+        if err and err.startswith("SKIP"):
+            print(f"[SKIP] ⑬ 倍率标签避让（{err}）")
+            return
+        _check(False, f"⑬ 渲染失败: {err}")
+        return
+    labs = [p for p in res["xy"] if p[0].startswith("×")]
+    _check(len(labs) == 5, f"⑬ 倍率标签应为 5 个: {labs}")
+    ys = sorted(p[2] for p in labs)
+    gaps = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+    _check(all(g >= 11 for g in gaps),
+           f"⑬ 倍率标签必须两两分开 ≥11px（实测间距 {gaps}：避让逻辑被删了？）")
+    # 避让也不能把标签推出绘图区。_lab.y 的合法区间是 [padT+8, padT+plotH-2]
+    # = [20, 272]（padT=12、plotH=262），而 fillText 传的是 _lab.y + 3 作为文字
+    # 基线 → 绘制坐标落在 [23, 275]。
+    _check(ys[0] >= 23 and ys[-1] <= 275,
+           f"⑬ 倍率标签越出绘图区: {ys[0]} ~ {ys[-1]}")
+    print(f"[PASS] ⑬ 倍率标签避让（末端间距 {gaps}）")
+
+
 def main():
     print("===== PE/PB Band 行为护栏（eltdx 估值序列口径）=====")
     for fn in (test_norm_date, test_band_mults,
                test_payload_alignment_and_denom, test_cache_hits_and_clear,
                test_reject_paths, test_caliber_pins,
                test_frontend_contract, test_route_registered,
-               test_no_persistence, test_real_render):
+               test_no_persistence, test_real_render, test_label_avoidance):
         fn()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:

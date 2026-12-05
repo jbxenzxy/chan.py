@@ -5834,13 +5834,13 @@
                 margin.title = av.panels ? "两融余额（全A股沪深北三市）"
                                          : "两融余额（仅股票日K可用）";
             }
-            // 「PE/PB BAND」的可用性与 panels **不同源**：它吃的是固定 10Y 日频
-            // 估值序列，与当前周期无关，所以只要求「A股个股」（指数页灰化；
-            // 数据源只有指数当日估值快照，没有日频历史序列）。
+            // 「PE/PB BAND」的可用性与 panels **不同源**：它吃的是日频估值序列
+            // （面板内可选 5Y / 10Y，默认 10Y），与当前 K 线周期无关，所以只要求
+            // 「A股个股」（指数页灰化；数据源只有指数当日估值快照，没有日频历史序列）。
             var pepb = document.getElementById("btn-pepb");
             if (pepb) {
                 pepb.disabled = !av.pepb;
-                pepb.title = av.pepb ? "PE/PB Band（个股 · 10年日频）"
+                pepb.title = av.pepb ? "PE/PB Band（个股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"
                                      : "PE/PB Band（仅 A 股个股可用，指数不支持）";
             }
             // 不可用即关面板：否则切到指数 / 期货后，面板会留着上一只个股的曲线
@@ -10409,9 +10409,12 @@
         // 口径要点（写在渲染旁边是因为图上会看到台阶与断点，必须能追溯）：
         //   · 带线 = 倍数 × 隐含分母；倍数取窗口内估值的 min~max 五等分
         //     （0/25/50/75/100% 水位，即 Wind.NET 默认的极值等距口径）；
-        //   · 台阶：隐含分母只在**财报披露日**跳变（PE 的 TTM 净利润每季滚动一次、
-        //     PB 的 MRQ 净资产同样按报告期换），这是真实口径 —— 不在这里平滑。
-        //     平滑会造出一条任何软件都对不上的线；
+        //   · 台阶：隐含分母只在**报告期期末**跳变（实测 600519 十年 2429 个交易日
+        //     里分母只变 38 次，全部落在季末/年末那一个交易日：数据源按报告期切换，
+        //     不是按财报实际披露日）。这是**数据源口径**，不在这里平滑 —— 平滑会造出
+        //     一条任何软件都对不上的线。注意它带来一个已知的「前视偏差」：报告期末
+        //     到实际披露日之间（中报约 1 个月、年报约 4 个月），图上用到了当时市场
+        //     不可能知道的分母；
         //   · 断点：PE ≤ 0（亏损期）的交易日后端已剔除，图上直接跨过去。
         // 「只能看个股」的判据走后端下发的 meta.is_index（页面级 SSOT =
         // App.AppUtils.is_index），前端**不复制**判定规则。
@@ -10421,7 +10424,8 @@
 // ══════════════════════════════════════════════════════════════════
 
         var _pepbKind = "pe";          // 当前展示的指标：'pe' | 'pb'
-        var _pepbCache = {};           // "sh600519|pe" -> 后端返回体（会话内，最多 12 条）
+        var _pepbWindow = "10Y";       // 当前统计窗口：'5Y' | '10Y'（默认 10Y）
+        var _pepbCache = {};           // "sh600519|pe|10Y" -> 后端返回体（会话内，最多 12 条）
         var _PEB_CACHE_MAX = 12;
 
         // 带线颜色：从「历史高位」到「历史低位」由暖到冷，与站内红涨绿跌不冲突
@@ -10465,6 +10469,19 @@
             loadPepbData();   // 命中前端缓存则只重绘，零延迟
         };
 
+        // 切统计窗口（5Y / 10Y）。窗口只改「取多长历史」，不改估值口径；
+        // 缓存键带 window，所以 10Y → 5Y → 10Y 的来回切换第二次起都是本地命中。
+        window.switchPepbWindow = function(win) {
+            if (win !== "5Y" && win !== "10Y") return;
+            if (win === _pepbWindow) return;
+            _pepbWindow = win;
+            var b5 = document.getElementById("pepb-win-5y");
+            var b10 = document.getElementById("pepb-win-10y");
+            if (b5) b5.classList.toggle("active", win === "5Y");
+            if (b10) b10.classList.toggle("active", win === "10Y");
+            loadPepbData();
+        };
+
         // 点击面板之外 → 关闭（与两融面板同款；按钮本身不关，避免与 toggle 抢）
         document.addEventListener("mousedown", function(e) {
             var panel = document.getElementById("pepb-panel");
@@ -10506,7 +10523,9 @@
                 pepbShowEmpty("无法解析当前标的代码");
                 return;
             }
-            var key = symbol + "|" + _pepbKind;
+            // 缓存键带 window：5Y 与 10Y 是两套不同的序列（min~max 与点数都不同），
+            // 只按 symbol|kind 存会把 5Y 的结果当成 10Y 用。
+            var key = symbol + "|" + _pepbKind + "|" + _pepbWindow;
             var cached = _pepbCache[key];
             if (cached) {
                 renderPepbChart(cached);
@@ -10517,7 +10536,7 @@
             var url = "/api/pepb/read?market=" + encodeURIComponent(market)
                 + "&code=" + encodeURIComponent(code)
                 + "&kind=" + encodeURIComponent(_pepbKind)
-                + "&window=10Y";
+                + "&window=" + encodeURIComponent(_pepbWindow);
             fetch(url)
                 .then(function(resp) {
                     if (!resp.ok) {
@@ -10531,8 +10550,9 @@
                     // 缓存键带 kind：PE/PB 是两套序列，切回来直接命中
                     if (Object.keys(_pepbCache).length >= _PEB_CACHE_MAX) _pepbCache = {};
                     _pepbCache[key] = data;
-                    // 请求期间用户可能已切图 / 切 tab：只渲染「仍然对得上」的结果
-                    if (key !== ((chartData && chartData.meta && chartData.meta.symbol) || "") + "|" + _pepbKind) return;
+                    // 请求期间用户可能已切图 / 切 tab / 切窗口：只渲染「仍然对得上」的结果
+                    if (key !== ((chartData && chartData.meta && chartData.meta.symbol) || "")
+                                + "|" + _pepbKind + "|" + _pepbWindow) return;
                     renderPepbChart(data);
                 })
                 .catch(function(err) {
@@ -10640,6 +10660,7 @@
 
             // ── 5 条估值带线（先画带线、后画价格，价格压在上面）──
             ctx.lineJoin = "round";
+            var _lab = [];   // 右端倍率标签：先收集、统一避让、最后画
             for (var bi = 0; bi < bands.length; bi++) {
                 // 颜色数组是「高水位→低水位」，bands 由 mults 升序给出，故反向下标取色
                 ctx.strokeStyle = _PEPB_BAND_COLORS[bands.length - 1 - bi] || "#8892b0";
@@ -10651,15 +10672,36 @@
                     if (p === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
                 }
                 ctx.stroke();
-                // 右端标签：倍数（含 2 位小数的带线值 = 倍数 × 当前隐含分母）
-                ctx.globalAlpha = 1;
-                ctx.fillStyle = _PEPB_BAND_COLORS[bands.length - 1 - bi] || "#8892b0";
-                ctx.font = "10px sans-serif";
-                ctx.textAlign = "left";
-                ctx.fillText("×" + mults[bi].toFixed(2), padL + plotW + 4,
-                             y(bands[bi][bands[bi].length - 1]) + 3);
+                // 右端标签：倍数（带线 = 倍数 × 当日隐含分母，故倍数即估值刻度）
+                _lab.push({
+                    y: y(bands[bi][bands[bi].length - 1]),
+                    color: _PEPB_BAND_COLORS[bands.length - 1 - bi] || "#8892b0",
+                    text: "×" + mults[bi].toFixed(2)
+                });
             }
             ctx.globalAlpha = 1;
+
+            // 倍率标签避让：带线末端跨度小的时候（低价股、或 band 相对价格轴很窄，
+            // 如 601127 五条末端只差 10px）5 个标签会糊成一团。按 y 升序强制最小
+            // 间距向上推开、再从下界压回，保证 5 个都读得出来。位置可能略微偏离
+            // 带线末端，但颜色与带线一一对应，不会误读；两侧不重复标估值刻度。
+            _lab.sort(function(a, b) { return a.y - b.y; });
+            var _LAB_GAP = 11;
+            for (var li = 0; li < _lab.length; li++) {
+                var _minY = (li === 0) ? padT + 8 : _lab[li - 1].y + _LAB_GAP;
+                if (_lab[li].y < _minY) _lab[li].y = _minY;
+            }
+            for (var lj = _lab.length - 1; lj >= 0; lj--) {
+                var _maxY = (lj === _lab.length - 1) ? padT + plotH - 2
+                                                     : _lab[lj + 1].y - _LAB_GAP;
+                if (_lab[lj].y > _maxY) _lab[lj].y = _maxY;
+            }
+            ctx.font = "10px sans-serif";
+            ctx.textAlign = "left";
+            for (var lk = 0; lk < _lab.length; lk++) {
+                ctx.fillStyle = _lab[lk].color;
+                ctx.fillText(_lab[lk].text, padL + plotW + 4, _lab[lk].y + 3);
+            }
 
             // ── 价格线（不复权收盘，压在最上层）──
             ctx.beginPath();
@@ -10702,12 +10744,25 @@
                 var caliber = isPe ? "Wind 财务匹配规则 = TTM，非盈利预测"
                                    : "分母 = 最新报告期净资产 MRQ，非盈利预测";
                 var txt = "口径：" + (data.indicator || (isPe ? "PE(TTM)" : "PB(MRQ)"))
-                    + "（" + caliber + "）· 日频 " + stats.days + " 点（"
+                    + "（" + caliber + "）· " + (_pepbWindow) + " 日频 " + stats.days + " 点（"
                     + stats.start_date + " ~ " + stats.end_date + "）· 价格 = 不复权收盘"
                     + " · 带线 = 隐含" + denomLabel + "(" + fmtV(stats.current_denom) + ") × 窗口内估值的 0/25/50/75/100% 水位"
-                    + " · 台阶来自财报披露日换分母（真实口径，未平滑）";
-                if (stats.dropped) txt += " · 剔除亏损/无价 " + stats.dropped + " 天";
-                note.textContent = txt;
+                    + " · 台阶来自报告期期末切换分母（数据源口径，非披露日；未平滑）";
+                // 剔除项单独渲染成红色：它是「图上为什么有个洞」的唯一解释，
+                // 混在灰色正文里会被跳过。两段都用 textContent（不用 innerHTML），
+                // 内容只有后端算出的整数天数，不存在注入面。
+                var main = document.getElementById("pepb-note-main");
+                var drop = document.getElementById("pepb-note-drop");
+                if (main) main.textContent = txt;
+                if (drop) {
+                    if (stats.dropped) {
+                        drop.textContent = " · 剔除亏损/无价 " + stats.dropped + " 天";
+                        drop.style.display = "";
+                    } else {
+                        drop.textContent = "";
+                        drop.style.display = "none";
+                    }
+                }
             }
         }
 
