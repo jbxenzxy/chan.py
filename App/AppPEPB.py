@@ -37,14 +37,19 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股）
   1. 隐含分母 ``denom_t = close_t / value_t``（PE 反算 EPS，PB 反算 BPS）。
      因为 value 是「当日实际价 ÷ 当期已披露分母」算出来的，反算回去得到的就是
      **当天那套财报口径下的分母**，与价格同口径、可乘回价格轴。
-  2. 倍数档位取**区间内 value 的 min~max 五等分**（``min + i*(max-min)/4``，
-     i=0..4），即业界「极值等距」口径（Wind.NET / 巨灵默认），与「均值±kσ」
-     和「分位 5/25/50/75/95」并列的三种主流画法之一；本模块选它是因为它与
-     Wind 默认一致、且档位可解释为「历史 PE 的 0/25/50/75/100% 水位」。
-  3. **不做平滑**：个股的隐含分母只在**财报披露日**跳变（TTM 分母每季换一次），
-     带线随之为台阶 —— 这是真实口径，Wind 图上也一样。此前指数版做过「台阶
-     转 6 周斜坡」，那是因为原取数是 13 个年频稀锚点（采样不足），与这里
-     「日频估值 + 真实台阶」是两回事，不要混用。
+  2. 倍数档位按 **Wind 的 PE-Band 画法**：``E = 区间最低``、``C = 区间中位数``、
+     ``step = (C-E)/2``，五档 ``E / E+step / C / C+step / 2C-E`` 等距。
+     顶线因此**不等于历史最高估值**，实际价格线可以冲出上轨（Wind 图里就有
+     这种情形），但永远不会跌破下轨（下轨即历史最低估值）—— 这两点正是
+     「A = 2C-E」区别于「A = max」的可观测特征。
+     不取「极值等距（min~max 五等分，A=max）」的原因：个股估值右偏严重
+     （600519 10Y 的中位数只落在 min~max 的 26.1% 处，601127 只有 6.1%），
+     A=max 时 47%~81% 的样本挤在底下一档，中间三档几乎没有信息量。
+  3. **不做平滑**：个股的隐含分母只在**报告期期末**切换（数据源口径，不是
+     披露日；TTM 分母每季换一次，10Y 实测 41 段台阶），带线随之为台阶 ——
+     这是真实口径，Wind 图上也一样。此前指数版做过「台阶转 6 周斜坡」，那是
+     因为原取数是 13 个年频稀锚点（采样不足），与这里「日频估值 + 真实台阶」
+     是两回事，不要混用。
   4. PE ≤ 0（亏损期）的交易日**剔除**：负 PE 无法定义价格轴上的带线，留着
      只会把 min 拉到负数、把整条带压扁。剔除点在返回里用 ``dropped`` 计数
      留痕，前端图注说明「亏损期不参与」。
@@ -98,7 +103,7 @@ _WINDOWS = ("1Y", "3Y", "5Y", "10Y")
 _PAGE_SIZE = 1000
 _MAX_PAGES = 12
 
-# 带线条数（价格线之外）：5 档 = 区间 value 的 min / 25% / 50% / 75% / max
+# 带线条数（价格线之外）：5 档 = 最低 / 下中 / 中位 / 上中 / 顶（五档等距）
 _BAND_COUNT = 5
 
 _RETRIES = 1
@@ -211,14 +216,30 @@ def _fetch_close_map(symbol: str):
     return close_map
 
 
-def _band_mults(value_min: float, value_max: float):
-    """区间估值 → 5 档极值等距倍数（min / 25% / 50% / 75% / max）。"""
+def _band_mults(values):
+    """窗口估值 → 5 档倍数（Wind PE-Band 口径：E=区间最低、C=区间中位数、五档等距）。
+
+    ``E = min(values)``、``C = median(values)``、``step = (C-E)/2``，
+    五档为 ``E / E+step / C / C+step / 2C-E``。
+    顶线 ``2C-E`` 不等于历史最高估值 —— 这是 Wind 图「价格线可以冲出上轨、
+    但不会跌破下轨」的成因，也是与「min~max 五等分」唯一的实质差别。
+
+    中线取**中位数**而非均值：个股估值右偏（长尾），均值被少数极值拉高会让
+    中线偏高；中位数才是「一半时间比它便宜」的分界，与图注的水位口径一致。
+    """
+    if not values:
+        raise DataFetchError("估值序列为空，无法分档")
+    value_min = min(values)
+    value_max = max(values)
     if not (math.isfinite(value_min) and math.isfinite(value_max)):
         raise DataFetchError("估值区间非法")
     if value_max <= value_min:
         # 常数序列（极端：全程同一估值）：五档合并为一档，避免除零
         return [round(value_min, 4)] * _BAND_COUNT
-    step = (value_max - value_min) / (_BAND_COUNT - 1)
+    ordered = sorted(values)
+    n = len(ordered)
+    center = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+    step = (center - value_min) / 2.0
     return [round(value_min + i * step, 4) for i in range(_BAND_COUNT)]
 
 
@@ -254,7 +275,7 @@ def _build_payload(market: str, code: str, kind: str, window: str):
 
     value_min = min(values)
     value_max = max(values)
-    mults = _band_mults(value_min, value_max)
+    mults = _band_mults(values)
 
     ordered = sorted(values)
     n = len(ordered)
@@ -284,6 +305,7 @@ def _build_payload(market: str, code: str, kind: str, window: str):
             "min": round(value_min, 4),
             "max": round(value_max, 4),
             "median": round(median, 4),
+            "mean": round(math.fsum(values) / n, 4),
             # 当前估值在历史区间的水位（0%=最便宜，100%=最贵）
             "pct": round((current_value - value_min) / span * 100.0, 2) if span > 0 else None,
             "days": n,

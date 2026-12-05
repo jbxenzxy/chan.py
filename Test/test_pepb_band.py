@@ -6,7 +6,8 @@ PE/PB Band（App/AppPEPB.py）行为护栏
 PE-TTM/PB-MRQ 日频 + 7709 日线不复权收盘）：
 
   ① 日期归一：服务端 YYYYMMDD → 内部 YYYY-MM-DD → 对外斜杠 %Y/%m/%d
-  ② 带线倍数：窗口估值 min~max 五等分（0/25/50/75/100% 水位）；
+  ② 带线倍数：Wind PE-Band 口径（E=区间最低、C=区间中位数、五档等距、A=2C−E，
+     顶线不等于历史最高估值）；
      常数序列合并为 5 个同值档位（防除零）
   ③ 对齐与剔除：估值日无对应收盘价 → 丢并计数；估值 ≤ 0（亏损期）→ 丢并计数
   ④ 隐含分母：denom = close / value（PE→EPS(TTM) / PB→BPS(MRQ)）
@@ -125,9 +126,16 @@ def test_norm_date():
 
 # ── ② 带线倍数 ────────────────────────────────────────────────────────
 def test_band_mults():
-    _check(AppPEPB._band_mults(20.0, 40.0) == [20.0, 25.0, 30.0, 35.0, 40.0],
-           "② 极值五等分结果不对")
-    flat = AppPEPB._band_mults(7.0, 7.0)
+    # Wind 口径：E = 区间最低(20)、C = 区间中位数(27.5)、step = (C-E)/2 = 3.75
+    m = AppPEPB._band_mults([20.0, 25.0, 30.0, 40.0])
+    _check(m == [20.0, 23.75, 27.5, 31.25, 35.0], f"② Wind 分档结果不对: {m}")
+    _check(m[4] == 2 * m[2] - m[0],
+           f"② 顶线应等于 2C−E（不是区间最高值 40）: A={m[4]}")
+    gaps = [round(m[i + 1] - m[i], 6) for i in range(4)]
+    _check(len(set(gaps)) == 1, f"② 五档未等距: {gaps}")
+    # A=max 的旧口径会让顶线恰好等于区间最高值 —— 钉死这个差别，防止回退
+    _check(m[4] != 40.0, "② 顶线又变回极值等距（A=max）了")
+    flat = AppPEPB._band_mults([7.0, 7.0])
     _check(flat == [7.0] * AppPEPB._BAND_COUNT,
            "② 常数序列未合并为同值档位（除零风险）")
     _check(len(flat) == 5, "② 档位数不是 5")
@@ -153,7 +161,8 @@ def test_payload_alignment_and_denom():
            f"③④ 估值序列不对: {data['value']}")
     _check(data["denom"] == [5.0, 4.0, 4.0, 5.0],
            f"④ 隐含分母不是 close/value: {data['denom']}")
-    _check(data["mults"] == [20.0, 25.0, 30.0, 35.0, 40.0],
+    # 同一份样本经完整链路算出的档位：E=20、C=中位数 27.5、A=2C−E=35
+    _check(data["mults"] == [20.0, 23.75, 27.5, 31.25, 35.0],
            f"② 倍数档位不对: {data['mults']}")
 
     s = data["stats"]
