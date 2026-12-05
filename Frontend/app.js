@@ -3455,7 +3455,12 @@
                     // 冲击强度其实超过一条 10% 的股本解禁，不能只按股本给橙色。
                     const topFlow = Math.max.apply(null, evs.map(e => (e.float_pct == null ? 0 : e.float_pct)));
                     const color = riskColor(topPct, topFlow);
-                    unlockBadge = ` &nbsp; <span class="label" style="color:${color}">${lbl}</span> <span class="label" style="color:${color};font-weight:bold">${txt}</span>`;
+                    // 字重不在这里改（用户 2026-12-05：解禁数字比减持数字粗）。
+                    // 整行 crosshair-info 只有一种字重（.crosshair-info 默认 400），
+                    // 曾给解禁数值段加 font-weight:bold，同屏 OHLC 与减持都是常规、
+                    // 只有这一截是粗体，看着像"数字没对齐"。风险等级已由 RISK_* 色板
+                    // 承载，不靠字重二次强调——两个徽标都不写行内 font-weight。
+                    unlockBadge = ` &nbsp; <span class="label" style="color:${color}">${lbl}</span> <span class="label" style="color:${color}">${txt}</span>`;
                 }
                 // 「减持计划」徽标：命中窗口时显示「减持:√ 08-04~11-03」（多窗口取前 2 条）
                 // 跨年窗口必须带年份：后端 start/end 只有 MM-DD，一年期窗口会渲染成

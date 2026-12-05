@@ -40,9 +40,13 @@ T003 解禁日、T004 解禁数量（万股）、T010 总股本（万股）、T0
   ⑱ 减持也按体量分档：max_pct ≥1% 红、0.1~1% 橙、<0.1% 灰（与解禁同尺度）
   ⑲ 缓存命中时风险徽标重判：_refresh_risk_flags 只换 meta（浅拷贝）、
      不动缓存本体；include_extra=False（扫描）时原样返回，不多打网关
+  ⑳ 同屏字重一致：两个徽标的行内 font-weight 声明必须相同（都无 or 都有），
+     且 .crosshair-info 规则块内不得出现 font-weight —— 曾只有解禁数值段加粗，
+     同一行 OHLC / 减持都是常规，看着像"数字没对齐"（用户 2026-12-05 反馈）
 运行：python Test/test_restricted_unlock_flag.py
 """
 import os
+import re
 import sys
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -371,6 +375,36 @@ def test_refresh_risk_flags_on_cache_hit():
         engine._get_unlock_flag = saved_u
 
 
+def _badge_assign_stmt(js, marker):
+    """取 `marker` 起始的那条赋值语句（到行尾），只用于字重比对。
+
+    必须按行截断：徽标上方注释里出现过 `font-weight:bold` 字样，
+    整段切片会把注释一起算进来，判据就永远红。
+    """
+    idx = js.find(marker)
+    assert idx > 0, "找不到 %r 的赋值语句（前端结构变了，需同步本判据）" % (marker,)
+    eol = js.find("\n", idx)
+    return js[idx: eol if eol > 0 else idx + 600]
+
+
+def test_risk_badges_share_same_font_weight():
+    """⑳ 同屏字重一致：解禁与减持徽标的行内 font-weight 声明必须相同"""
+    js = open(os.path.join(REPO_ROOT, "Frontend", "app.js"), encoding="utf-8").read()
+    pat = re.compile(r"font-weight\s*:\s*([A-Za-z0-9]+)")
+    w_unlock = pat.findall(_badge_assign_stmt(js, "unlockBadge = `"))
+    w_reduce = pat.findall(_badge_assign_stmt(js, "reductionBadge = `"))
+    assert w_unlock == w_reduce, (
+        "解禁徽标字重 %r 与减持徽标字重 %r 不一致——同一行里两种字重会被看成"
+        "「数字没对齐」（用户 2026-12-05 反馈）" % (w_unlock, w_reduce))
+
+    # 反向哨兵：CSS 侧不得给这一行整体加字重，否则行内 style 与规则块两处口径
+    css = open(os.path.join(REPO_ROOT, "Frontend", "app.css"), encoding="utf-8").read()
+    m = re.search(r"\.crosshair-info\s*\{[^}]*\}", css)
+    assert m, ".crosshair-info 规则块缺失（样式锚点变了，需同步本判据）"
+    assert "font-weight" not in m.group(0), \
+        ".crosshair-info 规则块里写了 font-weight，与行内 style 形成两处口径"
+
+
 def main():
     test_moore_threads_unlock_is_reported()
     print("[PASS] ① 摩尔线程 12-07 解禁 39.55% 被识别（事故锚点）")
@@ -418,6 +452,8 @@ def main():
     print("[PASS] ⑱ 减持按体量分档（不再恒红）")
     test_refresh_risk_flags_on_cache_hit()
     print("[PASS] ⑲ 命中缓存时风险徽标重判（不污染缓存）")
+    test_risk_badges_share_same_font_weight()
+    print("[PASS] ⑳ 解禁/减持徽标同屏字重一致")
     print("ALL 限售解禁徽标 TESTS PASS")
 
 
