@@ -22,9 +22,12 @@ PE-TTM/PB-MRQ 日频 + 7709 日线不复权收盘）：
      价格取数处必须显式 adjust=None（不复权）；
      模块 docstring 必须声明「TTM，不是盈利预测」
   ⑨ 前端契约：按钮 id / 面板 id / PE-PB 两个 tab / 两个 window 函数；
-     按钮 DOM 位置在「股票扫描」之后
+     按钮 DOM 位置在「股票扫描」**之前**（2026-12-05 用户口径）；
+     切换签文案为 PE(TTM) / PB(MRQ) 而非常识性的 PE / PB
   ⑩ 路由注册：/api/pepb/read 存在于 FrontAPI router
   ⑪ 无落盘：模块源码不含任何 open(...,"w"/"a") 写文件调用
+  ⑫ canvas 真渲染（node 抽真函数跑）：6 条曲线 + 左轴 5 档**价格刻度** +
+     统计栏 + 口径注按 PE/PB 分叉（PB 的图注不得出现 TTM）+ 空态零绘制
 
 测试数据全部由内存打桩提供（不联网、不写任何生产数据文件）：
   交易日 = 2024-01-02 / 01-03 / 01-04(亏损) / 01-05 / 01-08 / 01-09(无收盘)
@@ -255,10 +258,15 @@ def test_frontend_contract():
                   'id="pepb-tab-pb"', 'id="pepb-chart"', 'id="pepb-empty"'):
         _check(token in html, f"⑨ app.html 缺少 {token}")
 
-    # 按钮必须排在「股票扫描」之后（用户指定位置：页面右上角扫描按钮后）
+    # 按钮必须排在「股票扫描」**之前**（2026-12-05 用户第二次改口，原先在扫描之后）
     i_scan = html.find('id="btn-scan"')
     i_pepb = html.find('id="btn-pepb"')
-    _check(0 < i_scan < i_pepb, "⑨ PE/PB BAND 按钮不在「股票扫描」之后")
+    _check(0 <= i_pepb < i_scan, "⑨ PE/PB BAND 按钮不在「股票扫描」之前")
+
+    # 右上角切换签直接写口径。改回干巴巴的 "PE"/"PB"，PE(TTM) 与 PB(MRQ) 的
+    # 分母口径差异就在 UI 上消失了 —— 用户明确要求写全。
+    _check(">PE(TTM)<" in html and ">PB(MRQ)<" in html,
+           "⑨ 切换签文案应为 PE(TTM) / PB(MRQ)，不是 PE / PB")
 
     for token in ("window.togglePepbPanel", "window.closePepbPanel",
                   "window.switchPepbKind", "renderPepbChart",
@@ -463,7 +471,34 @@ def test_real_render():
            f"⑫ 口径注必须写明 TTM 与不复权: {note[:80]}")
     _check("EPS(TTM)" in note, f"⑫ PE 的隐含分母标签应为 EPS(TTM): {note[:80]}")
     _check("剔除亏损/无价 2 天" in note, f"⑫ 剔除留痕未上图注: {note[:120]}")
+
+    # 纵坐标：5 档价格刻度（Wind.NET / 东财 Choice 的 PE-Band、PB-Band 左轴都挂价格）
+    # 样例 yMax = max(close 200, 带线 40×5) * 1.06 = 207.2，yMin = 80*0.94 = 72.8，
+    # 五等分后逐档下移 33.6。刻度必须是纯数字串（日期是 24/01/02 这种带斜杠的）。
+    ticks = [t for t in res["texts"] if re.match(r"^\d+(\.\d+)?$", t)]
+    _check(ticks[:5] == ["207.2", "173.6", "140.0", "106.4", "72.8"],
+           f"⑫ 纵轴刻度应为 5 档价格（自上而下）: {ticks[:5]}")
+    _check(len(ticks) == 6 and ticks[5] == "200.00",
+           f"⑫ 纵轴刻度之外只应多出末点价格标签: {ticks[5:]}")
     _check(res["emptyDisplay"] == "none", "⑫ 有数据时空态应隐藏")
+
+    # 口径注必须按 PE / PB 分叉：TTM 是流量（滚动 12 个月净利润）、MRQ 是时点存量
+    # （最新报告期净资产）。一句话套两个指标就会写出「PB(MRQ)（= TTM）」这种自相
+    # 矛盾的图注 —— 2026-12-05 用户指出的正是这一句。
+    pb = dict(_SAMPLE_RENDER)
+    pb["kind"] = "pb"
+    pb["indicator"] = "PB(MRQ)"
+    res_pb, err_pb = _run_render(pb)
+    if res_pb is None:
+        _check(False, f"⑫ PB 口径渲染失败: {err_pb}")
+    else:
+        pb_note = res_pb["note"]
+        _check("PB(MRQ)" in pb_note, f"⑫ PB 图注指标名应为 PB(MRQ): {pb_note[:80]}")
+        _check("MRQ" in pb_note and "TTM" not in pb_note,
+               "⑫ PB 图注不得出现 TTM（TTM=流量、MRQ=存量，混写即笔误）: "
+               + pb_note[:120])
+        _check("BPS(MRQ)" in pb_note,
+               f"⑫ PB 的隐含分母标签应为 BPS(MRQ): {pb_note[:120]}")
 
     # 空数据 → 走空态分支，不抛错
     empty = dict(_SAMPLE_RENDER)

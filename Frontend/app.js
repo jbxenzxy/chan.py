@@ -10409,8 +10409,9 @@
         // 口径要点（写在渲染旁边是因为图上会看到台阶与断点，必须能追溯）：
         //   · 带线 = 倍数 × 隐含分母；倍数取窗口内估值的 min~max 五等分
         //     （0/25/50/75/100% 水位，即 Wind.NET 默认的极值等距口径）；
-        //   · 台阶：隐含分母只在**财报披露日**跳变（TTM 分母每季换一次），
-        //     这是真实口径 —— 不在这里平滑。平滑会造出一条任何软件都对不上的线；
+        //   · 台阶：隐含分母只在**财报披露日**跳变（PE 的 TTM 净利润每季滚动一次、
+        //     PB 的 MRQ 净资产同样按报告期换），这是真实口径 —— 不在这里平滑。
+        //     平滑会造出一条任何软件都对不上的线；
         //   · 断点：PE ≤ 0（亏损期）的交易日后端已剔除，图上直接跨过去。
         // 「只能看个股」的判据走后端下发的 meta.is_index（页面级 SSOT =
         // App.AppUtils.is_index），前端**不复制**判定规则。
@@ -10600,7 +10601,8 @@
             }
 
             var W = canvas.width, H = canvas.height;
-            var padL = 8, padR = 76, padT = 12, padB = 26;   // 右侧留 76px 放带线倍数标签
+            // 左 46px 放纵坐标（价格）刻度，右 76px 放带线倍率标签
+            var padL = 46, padR = 76, padT = 12, padB = 26;
             var plotW = W - padL - padR;
             var plotH = H - padT - padB;
             var padY = (hi - lo) * 0.06;
@@ -10611,15 +10613,29 @@
             function x(i) { return padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW); }
             function y(v) { return padT + (1 - (v - yMin) / yRange) * plotH; }
 
-            // ── 网格 ──
+            // 纵轴刻度文案：小数位按**整轴量级**统一（不是逐值判断），这样 5 档刻度
+            // 位数一致、左边缘对齐；几元的低价股给 2 位，千元股给 0 位以免撑破左边距
+            function yLabel(v) {
+                var digits = yMax >= 1000 ? 0 : (yMax >= 100 ? 1 : 2);
+                return v.toFixed(digits);
+            }
+
+            // ── 网格 + 纵坐标刻度 ──
+            // 纵轴是**价格**（与 Wind.NET / 东财 Choice 的 PE-Band、PB-Band 一致：
+            // 左轴挂价格刻度，带线是「倍数 × 隐含分母」换算回价格的结果）。
+            // 右轴的 ×NN.NN 倍率标签已经起到「估值刻度」的作用，两侧不重复标。
             ctx.strokeStyle = "rgba(15,52,96,0.4)";
             ctx.lineWidth = 1;
+            ctx.fillStyle = "#8892b0";
+            ctx.font = "10px sans-serif";
+            ctx.textAlign = "right";
             for (var g = 0; g <= 4; g++) {
                 var gy = padT + (g / 4) * plotH;
                 ctx.beginPath();
                 ctx.moveTo(padL, gy);
                 ctx.lineTo(padL + plotW, gy);
                 ctx.stroke();
+                ctx.fillText(yLabel(yMax - (g / 4) * yRange), padL - 6, gy + 3.5);
             }
 
             // ── 5 条估值带线（先画带线、后画价格，价格压在上面）──
@@ -10679,8 +10695,14 @@
             // ── 底部口径注：图上的台阶/断点必须能追溯 ──
             if (note) {
                 var denomLabel = isPe ? "EPS(TTM)" : "BPS(MRQ)";
+                // 括号里也必须按 PE / PB 分口径，不能一句话套两个指标：
+                //   PE 对应 Wind「财务匹配规则」下拉的 TTM 档（滚动 12 个月净利润）；
+                //   PB 的分母是**最新报告期净资产（MRQ）**—— 把 PB 写成「= TTM」是
+                //   错的：TTM 是流量、MRQ 是时点存量，两者不是同一件事（曾写错过）。
+                var caliber = isPe ? "Wind 财务匹配规则 = TTM，非盈利预测"
+                                   : "分母 = 最新报告期净资产 MRQ，非盈利预测";
                 var txt = "口径：" + (data.indicator || (isPe ? "PE(TTM)" : "PB(MRQ)"))
-                    + "（Wind 财务匹配规则 = TTM，非盈利预测）· 日频 " + stats.days + " 点（"
+                    + "（" + caliber + "）· 日频 " + stats.days + " 点（"
                     + stats.start_date + " ~ " + stats.end_date + "）· 价格 = 不复权收盘"
                     + " · 带线 = 隐含" + denomLabel + "(" + fmtV(stats.current_denom) + ") × 窗口内估值的 0/25/50/75/100% 水位"
                     + " · 台阶来自财报披露日换分母（真实口径，未平滑）";
