@@ -12,6 +12,9 @@ eltdx 数据源适配器（通达信网络行情客户端封装）。
   5. 板块文件下载 / 刷新——0x06B9 通用文件读取；
   6. 指数成分股——7615 F10/TQLEX HTTP 网关 index_members（Entry=
      CWServ.skef10_zs_cfgsj_cfgjcsj），按指数分页拉全。
+  7. 限售解禁时间表——7615 F10/TQLEX HTTP 网关 capital_structure 的
+     restricted 分区（Entry=CWServ.tdxf10_gg_gbjg，section xslt），
+     按代码查询「某一日解禁多少股 / 占总股本几成」，供 K 线页解禁徽标使用。
 PE 单位：倍；流通市值单位：亿元。「按市场 / 标的类型选源」是业务编排规则，
 收口在 App 层（App/AppEngine.py 的 _fetch_pe_ttm_live），不在 DataAPI 层。
 
@@ -915,20 +918,23 @@ def fetch_float_mc(stock_list):
 #     不能只看有没有「减持」二字——见 get_shareholder_reduction_flag。）
 #   N005 拟减持股数  N006 占总股本%  N007/N008 拟增持股数(下限/上限)
 #   N009 变动起始日期  N010 变动截止日期  N011 进度(完成/进行中/未实施)
-_REDUCTION_CACHE = {}          # mkt+code -> (epoch, [plans])
+_REDUCTION_CACHE = {}          # mkt+code -> (epoch, [原始行])
 _REDUCTION_CACHE_TTL = 24 * 3600
-_REDUCTION_LOCK = threading.Lock()
-# 7615 F10 网关 HTTP 超时。eltdx 3.2.0 起 F10 默认 IPv4-first（直连实测
-# 113~133ms），3s 余量已很大；走代理的环境约 310~360ms 也在余量内。
-_REDUCTION_TIMEOUT = 3.0
+# 7615 F10 网关**共用**的传输层参数与熔断器：股东增减持、限售解禁都打同一个
+# HTTP 网关（只是 Entry/section 不同），故超时/重试/熔断全局只有一套 ——
+# 按数据源各设一套的话，网关整体不可达时会「每个数据源各白等一遍」
+# （K 线页两只数据源 = 6 次超时，扫描 1000 只直接拖爆）。
+# HTTP 超时：eltdx 3.2.0 起 F10 默认 IPv4-first（直连实测 113~133ms），
+# 3s 余量已很大；走代理的环境约 310~360ms 也在余量内。
+_F10_TIMEOUT = 3.0
 # 瞬时抖动重试：单请求超时后再试 1 次（成功即返回），扫描逐票调用时可扛住偶发抖动。
-_REDUCTION_RETRIES = 1
-# 熔断器：连续失败达阈值（网关整体不可达）后冷却期内直接返回 []，
-# 防止扫描 1000 只股票时每只都白等 超时×(1+重试) 把扫描拖爆。
-_REDUCTION_CB_THRESHOLD = 3      # 连续失败次数阈值
-_REDUCTION_CB_COOLDOWN = 600     # 熔断冷却 10 分钟
-_REDUCTION_CB_FAILS = 0          # 连续失败计数（受 _REDUCTION_LOCK 保护）
-_REDUCTION_CB_OPEN_UNTIL = 0.0   # 熔断解除时刻（epoch）；0=未熔断
+_F10_RETRIES = 1
+# 熔断器：连续失败达阈值（网关整体不可达）后冷却期内直接返回 []。
+_F10_CB_THRESHOLD = 3      # 连续失败次数阈值
+_F10_CB_COOLDOWN = 600     # 熔断冷却 10 分钟
+_F10_CB_FAILS = 0          # 连续失败计数（受 _F10_LOCK 保护）
+_F10_CB_OPEN_UNTIL = 0.0   # 熔断解除时刻（epoch）；0=未熔断
+_F10_LOCK = threading.Lock()
 
 
 def _fetch_plan_rows(code):
@@ -941,10 +947,59 @@ def _fetch_plan_rows(code):
     取数失败抛异常，由调用方的重试/熔断处理。
     """
     from eltdx.f10 import F10Client
-    resp = F10Client(timeout=_REDUCTION_TIMEOUT).shareholder_change_plans(code)
+    resp = F10Client(timeout=_F10_TIMEOUT).shareholder_change_plans(code)
     if not getattr(resp, "ok", False):
         raise RuntimeError("网关返回 ok=False")
     return list(getattr(resp, "rows", ()) or ())
+
+
+def _f10_cached_fetch(tag, key, fetch, cache):
+    """7615 F10 通用取数壳：进程缓存 → 熔断 → 重试 1 次 → 原始行。
+
+    tag   : 日志前缀（'股东增减持' / '限售解禁'）
+    key   : 缓存键（mkt+code）
+    fetch : () -> list[dict-like]，失败以抛异常表示
+    cache : 调用方持有的 {key: (epoch, rows)}（各数据源独立，TTL 见调用方）
+
+    失败一律返回 []（不抛）：这些是**展示性**数据（K 线页徽标），拿不到就不显示，
+    不能把主分析路径拖垮。熔断状态是网关级的（_F10_CB_*），两个数据源共用。
+    """
+    global _F10_CB_FAILS, _F10_CB_OPEN_UNTIL
+    now = time.time()
+    with _F10_LOCK:
+        cached = cache.get(key)
+        if cached and now - cached[0] < _REDUCTION_CACHE_TTL:
+            return cached[1]
+        cb_open = now < _F10_CB_OPEN_UNTIL
+    if cb_open:
+        # 熔断中：网关刚被判定整体不可达，直接放弃本次（不占扫描耗时）。
+        # 静默返回——冷却期结束后的第一次失败会再打一条汇总日志。
+        return []
+    last_err = None
+    rows = None
+    for _ in range(1 + _F10_RETRIES):
+        try:
+            rows = fetch()
+            last_err = None
+            break
+        except Exception as _e:      # noqa: BLE001 —— 网关异常类型不统一，统一兜底
+            last_err = _e
+    if last_err is not None:
+        with _F10_LOCK:
+            _F10_CB_FAILS += 1
+            if _F10_CB_FAILS >= _F10_CB_THRESHOLD:
+                _F10_CB_OPEN_UNTIL = time.time() + _F10_CB_COOLDOWN
+                log.warning("[%s] 连续 %d 次取数失败（末次: %s），熔断 %d 分钟内跳过 F10 数据源",
+                            tag, _F10_CB_FAILS, last_err, _F10_CB_COOLDOWN // 60)
+            else:
+                log.warning("[%s] 取数失败(%s): %s", tag, key, last_err)
+        return []
+    with _F10_LOCK:
+        _F10_CB_FAILS = 0
+        _F10_CB_OPEN_UNTIL = 0.0
+    with _F10_LOCK:
+        cache[key] = (now, rows)
+    return rows
 
 
 def get_shareholder_reduction_plans(market, code):
@@ -969,42 +1024,8 @@ def get_shareholder_reduction_plans(market, code):
     from DataAPI.TdxAPI import is_shareholder_reduction_target as _is_target
     if not _is_target(market, code):
         return []
-    global _REDUCTION_CB_FAILS, _REDUCTION_CB_OPEN_UNTIL
-    key = market.lower() + code
-    now = time.time()
-    with _REDUCTION_LOCK:
-        cached = _REDUCTION_CACHE.get(key)
-        if cached and now - cached[0] < _REDUCTION_CACHE_TTL:
-            return cached[1]
-        cb_open = now < _REDUCTION_CB_OPEN_UNTIL
-    if cb_open:
-        # 熔断中：网关刚被判定整体不可达，直接放弃本次（不占扫描耗时）。
-        # 静默返回——冷却期结束后的第一次失败会再打一条汇总日志。
-        return []
-    last_err = None
-    rows = None
-    for attempt in range(1 + _REDUCTION_RETRIES):
-        try:
-            rows = _fetch_plan_rows(code)
-            last_err = None
-            break
-        except Exception as _e:
-            last_err = _e
-    if last_err is not None:
-        with _REDUCTION_LOCK:
-            _REDUCTION_CB_FAILS += 1
-            if _REDUCTION_CB_FAILS >= _REDUCTION_CB_THRESHOLD:
-                _REDUCTION_CB_OPEN_UNTIL = time.time() + _REDUCTION_CB_COOLDOWN
-                log.warning("[股东增减持] 连续 %d 次取数失败（末次: %s%s: %s），"
-                            "熔断 %d 分钟内跳过该数据源",
-                            _REDUCTION_CB_FAILS, market, code, last_err,
-                            _REDUCTION_CB_COOLDOWN // 60)
-            else:
-                log.warning("[股东增减持] 取数失败(%s%s): %s", market, code, last_err)
-        return []
-    with _REDUCTION_LOCK:
-        _REDUCTION_CB_FAILS = 0
-        _REDUCTION_CB_OPEN_UNTIL = 0.0
+    rows = _f10_cached_fetch("股东增减持", market.lower() + code,
+                             lambda: _fetch_plan_rows(code), _REDUCTION_CACHE)
     plans = []
     for item in rows:
         plans.append({
@@ -1018,8 +1039,6 @@ def get_shareholder_reduction_plans(market, code):
             "end": item.get("N010"),
             "progress": item.get("N011"),
         })
-    with _REDUCTION_LOCK:
-        _REDUCTION_CACHE[key] = (now, plans)
     return plans
 
 
@@ -1161,6 +1180,160 @@ def get_shareholder_reduction_flag(market, code, today):
         "holders": all_holders,
         # 兼容旧字段（首个被命中窗口 = 区间截止日）—— 前端徽标默认取第一个
         "end": windows[0]["end_full"],
+    }
+
+
+# ============================================================
+# 限售解禁：未来解禁时间表（7615 F10 股本结构 restricted 分区，按代码查询）
+# ============================================================
+# 数据源：eltdx.f10.F10Client.capital_structure(code, "restricted")
+#   （Entry=CWServ.tdxf10_gg_gbjg，Params ["<code>","xslt"]）。
+# 与「股东增减持」（Entry=CWServ.tdxf10_gg_gdyj / gdzjcjh）是两个 Entry，
+# 但打同一个 7615 HTTP 网关，故共用 _F10_* 超时 / 重试 / 熔断。
+#
+# 为什么需要它（2026-12-05 用户提出）：减持徽标只看「已公告的减持计划窗口」，
+# 是**事后**信号；限售解禁是**事前**信号——股份还没人能卖，卖压已经排在门口。
+# 摩尔线程 688795：2026-12-07 解禁 18590.6 万股（占总股本 39.55%），而该股
+# 当时没有任何减持计划 ⇒ 旧版徽标一片空白，用户可能在解禁前买入。
+#
+# 字段（**以实测为准**：eltdx docs/methods/F10-股本结构.md 的对照表把 T004/T014
+# 写反了 —— 实测 T004 才是万股数量、T014 是相关价格）：
+#   T003 解禁日（int YYYYMMDD）   T004 解禁数量（**万股**）
+#   T010 总股本（**万股**）       T012 状态（实施 / 预估）
+#   T006 股份来源（首发、公开增发网下配售股份 / 非公开发行限售 …）
+#   T011 公告日                   T014 相关价格（元/股）
+# 实测校验（2026-12-05，三只票对上交易所公告/总股本）：
+#   688795 2026-12-07：18590.6357 / 47002.8217 = 39.55%
+#     ↔ 公司 2026-11-30 公告「185,906,357 股、占总股本 39.55%」逐位吻合；
+#       restricted_detail 同日 47 名股东 T004 合计 18590.64 万股，与聚合行一致。
+#   002714 2024-06-24：15011.2584 / 546535.2559 = 2.75%（非公开发行限售）。
+#   600000 2020-09-04：124831.6498 / 2935213.1712 = 4.25%。
+#
+# 状态语义：`实施` = 已有解禁公告、日期确定（公告日 T011 有值）；
+#           `预估` = 按招股书 / 承诺期推算的远期批次（T011 常为上市日）。
+#           两者都保留，展示层对「预估」加标记，避免把推算日期当既成事实。
+_UNLOCK_CACHE = {}             # mkt+code -> (epoch, [原始行])
+# 提示口径（全部按**自然日**算，与 K 线交易日无关）：
+_UNLOCK_AHEAD_DAYS = 30        # 常规提示：未来 30 天内解禁且占总股本 ≥ 1%
+_UNLOCK_MIN_PCT = 1.0          # 常规提示的占比门槛（占总股本 %）——低于它属噪声
+_UNLOCK_BIG_PCT = 10.0         # 大额解禁：占比 ≥ 10% 的，提前 _UNLOCK_BIG_AHEAD_DAYS 天就提示
+_UNLOCK_BIG_AHEAD_DAYS = 90
+_UNLOCK_LOOKBACK_DAYS = 5      # 刚解禁的回看窗口：卖压还在消化，仍标注（state=past）
+
+
+def _fetch_unlock_rows(code):
+    """取「限售解禁」原始行（list[dict-like]，键 T003/T004/T010/T012/T006/T011）。
+
+    失败抛异常，由 _f10_cached_fetch 的重试 / 熔断处理。
+    """
+    from eltdx.f10 import F10Client
+    resp = F10Client(timeout=_F10_TIMEOUT).capital_structure(code, "restricted")
+    if not getattr(resp, "ok", False):
+        raise RuntimeError("网关返回 ok=False")
+    return list(getattr(resp, "rows", ()) or ())
+
+
+def _f10_wan(v):
+    """F10 数值字段 → float（万股）；None / 空串 / 非数字 / ≤0 → None。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 else None
+
+
+def get_restricted_unlock_flag(market, code, today):
+    """判断「当前交易日 today」附近是否存在需要提示的限售股解禁事件。
+
+    today: 'YYYY-MM-DD' / 'YYYY/MM/DD' / 'YYYYMMDD'（建议传 K 线最新一根日期）。
+
+    提示口径（三条同时成立才进 events）：
+      ① 时间窗：解禁日在 [today - _UNLOCK_LOOKBACK_DAYS, today + _UNLOCK_AHEAD_DAYS]
+         内（常规）；占比 ≥ _UNLOCK_BIG_PCT 的大额解禁放宽到 today + 90 天；
+      ② 占比门槛：解禁数量 / 总股本 ≥ _UNLOCK_MIN_PCT（占总股本 %），
+         过去事件同门槛——刚解禁的小额批次不值得占一行；
+      ③ 同日多行（首发限售 + 定增限售等）先按解禁日**合并**再判，避免拆成两条。
+
+    返回：
+      {'active': False, 'events': []}  无提示
+      {'active': True,
+       'events': [{date_full, date, days, state, pct, shares, status, source}, ...],
+       'max_pct': float|None}
+      events 排序 = 先「未解禁」按日近→远，再「已解禁」按日近→远（前端取前 2）。
+      state: 'ahead' 未解禁 / 'past' 刚解禁（卖压消化中）。
+
+    与减持徽标的分工：减持 = 已公告的减持计划窗口（股东已获准卖）；
+    解禁 = 限售股转为可流通（股东**刚取得**卖的权利）。两者可以都不存在，
+    也可能先后出现，故是两个独立标记，不互相替代。
+    """
+    if market.lower() not in ('sh', 'sz', 'bj'):
+        return {"active": False, "events": []}
+    # 解禁只对 A 股个股有意义（指数无股本、ETF/债券/B股 不该走这条）。
+    from DataAPI.TdxAPI import is_shareholder_reduction_target as _is_target
+    if not _is_target(market, code):
+        return {"active": False, "events": []}
+    today_d = _parse_plan_date(today)
+    if today_d is None:
+        return {"active": False, "events": []}
+    rows = _f10_cached_fetch("限售解禁", market.lower() + code,
+                             lambda: _fetch_unlock_rows(code), _UNLOCK_CACHE)
+    buckets = {}          # date -> {wan, total, status, sources}
+    for item in rows:
+        d = _parse_plan_date(item.get("T003"))
+        if d is None:
+            continue
+        days = (d - today_d).days
+        if days < -_UNLOCK_LOOKBACK_DAYS or days > _UNLOCK_BIG_AHEAD_DAYS:
+            continue
+        b = buckets.setdefault(d, {"wan": 0.0, "total": None, "status": "", "sources": []})
+        wan = _f10_wan(item.get("T004"))
+        if wan:
+            b["wan"] += wan
+        total = _f10_wan(item.get("T010"))
+        if total:
+            b["total"] = total
+        status = str(item.get("T012") or "").strip()
+        # 「实施」优先：同一天既有已公告批次又有推算批次时，日期可信度取高的那个
+        if "实施" in status or not b["status"]:
+            b["status"] = status
+        src = str(item.get("T006") or "").strip()
+        if src and src not in b["sources"]:
+            b["sources"].append(src)
+
+    events = []
+    for d, b in buckets.items():
+        days = (d - today_d).days
+        pct = round(b["wan"] / b["total"] * 100, 2) if (b["wan"] and b["total"]) else None
+        if pct is None:
+            # 总股本缺字段（实测极少见）：只在常规窗口内提示，无法做占比门槛
+            material = -_UNLOCK_LOOKBACK_DAYS <= days <= _UNLOCK_AHEAD_DAYS
+        elif days < 0:
+            material = pct >= _UNLOCK_MIN_PCT
+        else:
+            material = ((days <= _UNLOCK_AHEAD_DAYS and pct >= _UNLOCK_MIN_PCT)
+                        or (days <= _UNLOCK_BIG_AHEAD_DAYS and pct >= _UNLOCK_BIG_PCT))
+        if not material:
+            continue
+        events.append({
+            "date_full": d.strftime("%Y-%m-%d"),
+            "date": d.strftime("%m-%d"),
+            "days": days,
+            "state": "ahead" if days >= 0 else "past",
+            "pct": pct,
+            "shares": int(round(b["wan"] * 10000)) if b["wan"] else None,
+            "status": b["status"],
+            "source": "/".join(b["sources"]),
+        })
+    if not events:
+        return {"active": False, "events": []}
+    # 先未解禁（近日在前），再刚解禁（近日在前）
+    events.sort(key=lambda e: (0, e["days"]) if e["state"] == "ahead" else (1, abs(e["days"])))
+    events = events[:4]
+    pcts = [e["pct"] for e in events if e["pct"] is not None]
+    return {
+        "active": True,
+        "events": events,
+        "max_pct": max(pcts) if pcts else None,
     }
 
 

@@ -157,6 +157,7 @@ from DataAPI.TqSdkAPI import resolve_lookback_bars
 from DataAPI.ElTdxAPI import (
     ELTDX_MARKETS,
     fetch_pe_ttm_single as _eltdx_fetch_pe_ttm_single,
+    get_restricted_unlock_flag,
     get_shareholder_reduction_flag,
 )
 from DataAPI.TxAPI import fetch_pe_ttm as _tx_fetch_pe_ttm
@@ -290,6 +291,23 @@ def _get_reduction_flag(market, code, today):
     if not today:
         return {"active": False, "windows": []}
     return get_shareholder_reduction_flag(market, code, today)
+
+
+def _get_unlock_flag(market, code, today):
+    """获取「限售解禁」标记（委托 ElTdxAPI，读通达信 F10 股本结构 restricted）。
+
+    today 取屏幕上当前交易日（K 线最新一根日期）。与减持标记的分工：
+      减持 = 已公告的减持计划窗口（股东**已获准**卖）；
+      解禁 = 限售股转为可流通（股东**刚取得**卖的权利）。
+    摩尔线程 688795 / 2026-12-07 解禁 18590.6 万股（占总股本 39.55%）属后者——
+    当时没有任何减持计划，只靠减持徽标会完全看不到这条供给冲击。
+
+    性能：与减持同一个 7615 网关、同一套缓存 / 重试 / 熔断（_F10_*），
+    进程内每代码缓存 1 天；K 线页首次加载多约 0.3s，之后走缓存。
+    """
+    if not today:
+        return {"active": False, "events": []}
+    return get_restricted_unlock_flag(market, code, today)
 
 
 def _get_index_belong(market, code):
@@ -1264,6 +1282,11 @@ def _extract_main_level_data(chan, freq, records, market, code, dual=False, sub_
             "index_belong": _get_index_belong(market, code) if include_extra else None,
             "shareholder_reduction": (
                 _get_reduction_flag(market, code, kline_data[-1]["date"] if kline_data else None)
+                if include_extra else {"active": False}
+            ),
+            # 限售解禁（事前信号）：与减持（事后信号）并列，两者互不替代。
+            "restricted_unlock": (
+                _get_unlock_flag(market, code, kline_data[-1]["date"] if kline_data else None)
                 if include_extra else {"active": False}
             ),
         },

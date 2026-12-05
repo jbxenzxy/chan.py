@@ -6743,6 +6743,10 @@
   "market": "sh",
   "name": "贵州茅台",
   "pe_ttm": 20.0,
+  "restricted_unlock": {
+   "active": false,
+   "events": []
+  },
   "saved_selection_date": "",
   "seg_count": 3,
   "shareholder_reduction": {

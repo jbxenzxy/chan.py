@@ -1240,6 +1240,14 @@ COMPONENTS = [
     #   start_full/end_full 判年份（防回退成纯 MM-DD 再倒挂）。
     ("shareholder_reduction_direction",
      [sys.executable, os.path.join("Test", "test_shareholder_reduction_direction.py")]),
+    # 限售解禁徽标（2026-12-05 注册）：减持是「事后」信号，解禁是「事前」信号。
+    #   摩尔线程 688795 于 2026-12-07 解禁 18590.6 万股（占总股本 39.55%），
+    #   当时无任何减持计划 ⇒ 旧版页面零提示。判据：① 39.55% 必须识别（事故锚点）；
+    #   ② 只有历史解禁不提示；③ 远期小额不提示；④ 大额放宽到 90 天；⑤ 90 天边界；
+    #   ⑥ 1% 占比门槛；⑦ 刚解禁 state=past；⑧ 回看窗口外不提示；⑨ 同日多行合并；
+    #   ⑩ 总股本缺失不漏报；⑪ 排序 + 非 A 股/指数过滤；⑫⑬ 前端/引擎棘轮。
+    ("restricted_unlock",
+     [sys.executable, os.path.join("Test", "test_restricted_unlock_flag.py")]),
     # P2-1 交付时点回放（2026-12-04 注册，此前是「跑不进任何入口」的死文件）：
     #   修前「壁钟造假根 ⇒ 确认 bar 提前交付」vs 修后「延迟一根」的 A/B 对照，
     #   顺带量化休市边界根的交付时差。默认吃 Test/p21_klines_1m.sample.json

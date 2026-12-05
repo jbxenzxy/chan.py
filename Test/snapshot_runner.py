@@ -280,10 +280,13 @@ _REF_COMPOUND = f"{_REF_MARKET}{_REF_CODE}"
 # 该字段的真实业务逻辑（窗口合并 / 进度过滤 / 熔断）在 DataAPI 侧自行覆盖，
 # 这里只负责让快照可复现。
 _REF_REDUCTION = {"active": False}
+# 解禁打桩值同理取「附近无解禁事件」的默认态。**必须打桩**：该字段走 7615 网关，
+# 不打桩则快照会随真实解禁时间表（尤其新股）漂移，且每次采集都多一次 HTTP。
+_REF_UNLOCK = {"active": False, "events": []}
 
 
 def _seed_reference():
-    """注入确定性 name / pe_ttm / index_belong / reduction 参考值，
+    """注入确定性 name / pe_ttm / index_belong / reduction / unlock 参考值，
     返回 restore_fn（隔离全局副作用）。"""
     from App import AppEngine as _engine
     from App.AppData import app_data
@@ -299,6 +302,7 @@ def _seed_reference():
     # `from DataAPI.ElTdxAPI import (... get_shareholder_reduction_flag ...)`），
     # 故替换引擎模块属性即可生效，无需触碰 DataAPI 的模块级缓存 / 熔断状态。
     saved_flag = _engine.get_shareholder_reduction_flag
+    saved_unlock = _engine.get_restricted_unlock_flag
     app_data._names = {_REF_COMPOUND: {"name": "贵州茅台", "market": _REF_MARKET}}
     app_data._pe = {_REF_COMPOUND: 20.0}
     app_data._belong = {_REF_COMPOUND: "沪深300"}
@@ -306,6 +310,7 @@ def _seed_reference():
     app_data._pe_loaded = True
     app_data._belong_loaded = True
     _engine.get_shareholder_reduction_flag = lambda *a, **k: dict(_REF_REDUCTION)
+    _engine.get_restricted_unlock_flag = lambda *a, **k: copy.deepcopy(_REF_UNLOCK)
 
     def restore():
         app_data._names = saved["_names"]
@@ -315,6 +320,7 @@ def _seed_reference():
         app_data._pe_loaded = saved["_pe_loaded"]
         app_data._belong_loaded = saved["_belong_loaded"]
         _engine.get_shareholder_reduction_flag = saved_flag
+        _engine.get_restricted_unlock_flag = saved_unlock
     return restore
 
 

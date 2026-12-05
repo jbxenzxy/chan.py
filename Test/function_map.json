@@ -54,13 +54,13 @@
   }
  },
  "summary": {
-  "n_funcs": 17,
+  "n_funcs": 18,
   "n_states": 16,
   "n_classes": 0,
   "by_layer": {
    "DATA": 7,
    "ORCH_E": 7,
-   "ORCH_F": 2,
+   "ORCH_F": 3,
    "DAPI": 1
   },
   "states_by_layer": {
@@ -83,8 +83,8 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 340,
-   "line_end": 342,
+   "line_start": 358,
+   "line_end": 360,
    "n_lines": 3,
    "note": "✓4 兼容壳 → app_data.cache_get"
   },
@@ -100,8 +100,8 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 345,
-   "line_end": 353,
+   "line_start": 363,
+   "line_end": 371,
    "n_lines": 9,
    "note": "✓4 兼容壳 → app_data.cache_update（原子读改写，替代锁外逐字段改，审计 P0-3）"
   },
@@ -120,9 +120,9 @@
    ],
    "writes": [],
    "pure": false,
-   "line_start": 1280,
-   "line_end": 1546,
-   "n_lines": 267,
+   "line_start": 1305,
+   "line_end": 1573,
+   "n_lines": 269,
    "note": "子级别结果提取（254 行）"
   },
   {
@@ -137,8 +137,8 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 295,
-   "line_end": 297,
+   "line_start": 313,
+   "line_end": 315,
    "n_lines": 3,
    "note": "✓4 兼容壳 → app_data（AppOrch 已直连）"
   },
@@ -154,8 +154,8 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 271,
-   "line_end": 273,
+   "line_start": 272,
+   "line_end": 274,
    "n_lines": 3,
    "note": "✓4 兼容壳 → app_data（AppOrch 已直连）"
   },
@@ -171,13 +171,30 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 276,
-   "line_end": 292,
+   "line_start": 277,
+   "line_end": 293,
    "n_lines": 17,
    "note": "股东减持计划窗口标记取数（委托 ElTdxAPI F10；无当日/非A股/失败 → active=False）"
   },
   {
    "order": 7,
+   "name": "_get_unlock_flag",
+   "wave": 1,
+   "target": "ORCH_F",
+   "depended_by": [
+    "_extract_main_level_data"
+   ],
+   "calls": [],
+   "reads": [],
+   "writes": [],
+   "pure": true,
+   "line_start": 296,
+   "line_end": 310,
+   "n_lines": 15,
+   "note": "限售解禁时间表取数（委托 ElTdxAPI F10 股本结构 restricted；事前供给信号，与减持并列）"
+  },
+  {
+   "order": 8,
    "name": "_stocks_sub_dt_algo",
    "wave": 1,
    "target": "ORCH_E",
@@ -191,13 +208,13 @@
    ],
    "writes": [],
    "pure": false,
-   "line_start": 1627,
-   "line_end": 1650,
+   "line_start": 1654,
+   "line_end": 1677,
    "n_lines": 24,
    "note": "独立下窗截断边界（结束时间语义纯函数）"
   },
   {
-   "order": 8,
+   "order": 9,
    "name": "_validate_stock_dual_pair",
    "wave": 1,
    "target": "ORCH_E",
@@ -210,13 +227,13 @@
    ],
    "writes": [],
    "pure": false,
-   "line_start": 1600,
-   "line_end": 1612,
+   "line_start": 1627,
+   "line_end": 1639,
    "n_lines": 13,
    "note": "双窗周期配对校验（非法返回错误串，调用方 4xx 拒绝）"
   },
   {
-   "order": 9,
+   "order": 10,
    "name": "_cache_put",
    "wave": 1,
    "target": "DATA",
@@ -225,13 +242,13 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 333,
-   "line_end": 337,
+   "line_start": 351,
+   "line_end": 355,
    "n_lines": 5,
    "note": "✓4 兼容壳 → app_data.cache_put（LRU）"
   },
   {
-   "order": 10,
+   "order": 11,
    "name": "_collect_codes_from_vipdoc",
    "wave": 1,
    "target": "DAPI",
@@ -240,13 +257,13 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 300,
-   "line_end": 302,
+   "line_start": 318,
+   "line_end": 320,
    "n_lines": 3,
    "note": "✓5 兼容壳 → DataAPI/TdxAPI.collect_codes_from_vipdoc"
   },
   {
-   "order": 11,
+   "order": 12,
    "name": "_fetch_pe_ttm_live",
    "wave": 1,
    "target": "ORCH_F",
@@ -255,13 +272,13 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 257,
-   "line_end": 263,
+   "line_start": 258,
+   "line_end": 264,
    "n_lines": 7,
    "note": "PE-TTM 取数单一入口（A股个股 eltdx 7615 / 指数·港股 腾讯）"
   },
   {
-   "order": 12,
+   "order": 13,
    "name": "_load_stock_names_from_cache_file",
    "wave": 1,
    "target": "DATA",
@@ -270,13 +287,13 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 221,
-   "line_end": 223,
+   "line_start": 222,
+   "line_end": 224,
    "n_lines": 3,
    "note": "✓4 兼容壳 → app_data（AppOrch 已直连）"
   },
   {
-   "order": 13,
+   "order": 14,
    "name": "_safe_write_json_file",
    "wave": 1,
    "target": "DATA",
@@ -285,13 +302,13 @@
    "reads": [],
    "writes": [],
    "pure": true,
-   "line_start": 230,
-   "line_end": 233,
+   "line_start": 231,
+   "line_end": 234,
    "n_lines": 4,
    "note": "✓4 兼容壳 → App/AppData.safe_write_json_file"
   },
   {
-   "order": 14,
+   "order": 15,
    "name": "_build_sub_kl_times",
    "wave": 2,
    "target": "ORCH_E",
@@ -304,13 +321,13 @@
    "reads": [],
    "writes": [],
    "pure": false,
-   "line_start": 1653,
-   "line_end": 1681,
+   "line_start": 1680,
+   "line_end": 1708,
    "n_lines": 29,
    "note": "灰框对照表合成（上窗K线→下窗K线时间分桶，双指针）"
   },
   {
-   "order": 15,
+   "order": 16,
    "name": "_extract_main_level_data",
    "wave": 3,
    "target": "ORCH_E",
@@ -321,7 +338,8 @@
     "_build_sub_kl_times",
     "_get_index_belong",
     "_get_pe_ttm",
-    "_get_reduction_flag"
+    "_get_reduction_flag",
+    "_get_unlock_flag"
    ],
    "reads": [
     "FREQ_TO_COL",
@@ -329,13 +347,13 @@
    ],
    "writes": [],
    "pure": false,
-   "line_start": 928,
-   "line_end": 1277,
-   "n_lines": 350,
+   "line_start": 946,
+   "line_end": 1302,
+   "n_lines": 357,
    "note": "主级别结果提取（357 行）"
   },
   {
-   "order": 16,
+   "order": 17,
    "name": "_analyze_stock_internal",
    "wave": 4,
    "target": "ORCH_E",
@@ -362,13 +380,13 @@
    ],
    "writes": [],
    "pure": false,
-   "line_start": 377,
-   "line_end": 918,
+   "line_start": 395,
+   "line_end": 936,
    "n_lines": 542,
    "note": "股票分析核心（440 行：拉取→注入→CChan→提取）"
   },
   {
-   "order": 17,
+   "order": 18,
    "name": "analyze_stock",
    "wave": 5,
    "target": "ORCH_E",
@@ -379,8 +397,8 @@
    "reads": [],
    "writes": [],
    "pure": false,
-   "line_start": 1684,
-   "line_end": 1708,
+   "line_start": 1711,
+   "line_end": 1735,
    "n_lines": 25,
    "note": "统一分析入口（AppOrch 已有壳；无状态可双通道复用）"
   }
@@ -471,7 +489,7 @@
    "writers": []
   },
   "_stocks_analysis_cache": {
-   "line": 319,
+   "line": 337,
    "kind": "init",
    "value_hint": "app_data.stocks_analysis_cache_raw_unsafe",
    "target": "DATA",
@@ -482,7 +500,7 @@
    "writers": []
   },
   "_stocks_cache_lock": {
-   "line": 320,
+   "line": 338,
    "kind": "init",
    "value_hint": "app_data.stocks_cache_lock",
    "target": "DATA",
@@ -493,7 +511,7 @@
    "writers": []
   },
   "SAVED_POINT_COLUMNS": {
-   "line": 363,
+   "line": 381,
    "kind": "init",
    "value_hint": "AppData_SAVED_POINT_COLUMNS",
    "target": "CFG",
@@ -502,7 +520,7 @@
    "writers": []
   },
   "FREQ_TO_COL": {
-   "line": 365,
+   "line": 383,
    "kind": "init",
    "value_hint": "AppData_FREQ_TO_COL",
    "target": "ORCH_E",
@@ -515,7 +533,7 @@
    "writers": []
   },
   "_SUB_FREQ_MAP": {
-   "line": 1568,
+   "line": 1595,
    "kind": "init",
    "value_hint": "{'w': 'd', 'd': '30m', '30m': '5m', '15m': '5m'}",
    "target": "ORCH_E",
@@ -526,7 +544,7 @@
    "writers": []
   },
   "_STOCKS_DUAL_PAIRS": {
-   "line": 1591,
+   "line": 1618,
    "kind": "init",
    "value_hint": "{'w': {'d', '30m', '15m', '5m'}, 'd': {'30m', '15m', '5m'}, …",
    "target": "ORCH_E",
@@ -537,7 +555,7 @@
    "writers": []
   },
   "_STOCKS_MAIN_PERIOD": {
-   "line": 1619,
+   "line": 1646,
    "kind": "init",
    "value_hint": "{f: timedelta(seconds=FREQ_SEC_MAP[f]) for f in ('w', 'd', '…",
    "target": "ORCH_E",
@@ -548,7 +566,7 @@
    "writers": []
   },
   "_STOCKS_EOD": {
-   "line": 1624,
+   "line": 1651,
    "kind": "init",
    "value_hint": "timedelta(hours=23, minutes=59, seconds=59, microseconds=999…",
    "target": "ORCH_E",

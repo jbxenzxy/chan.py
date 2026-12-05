@@ -102,6 +102,7 @@ TARGET_FUNCS = {
     # （_fetch_pe_ttm_live → app_data.set_pe_ttm_live_fetcher）。
     "_fetch_pe_ttm_live":           ("ORCH_F", "PE-TTM 取数单一入口（A股个股 eltdx 7615 / 指数·港股 腾讯）"),
     "_get_reduction_flag":          ("ORCH_F", "股东减持计划窗口标记取数（委托 ElTdxAPI F10；无当日/非A股/失败 → active=False）"),
+    "_get_unlock_flag":             ("ORCH_F", "限售解禁时间表取数（委托 ElTdxAPI F10 股本结构 restricted；事前供给信号，与减持并列）"),
 
     # ── AppData：统一缓存三件套 ──
     "_cache_put":                   ("DATA", "✓4 兼容壳 → app_data.cache_put（LRU）"),

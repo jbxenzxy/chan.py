@@ -3402,6 +3402,37 @@
             // 双窗口：下面窗口渲染时，仅当鼠标不在下面窗口上（mouseX<0）才跳过 OHLC 更新
             // 避免"鼠标在上面窗口时，下面窗口的最后一根K线数据覆盖上面窗口的 OHLC"
             if (!(window._isRenderingBottom && mouseX < 0)) {
+                // 「限售解禁」徽标（**事前**信号）：未解禁 →「解禁: 12-07 39.55%(2天)」，
+                // 刚解禁 →「解禁(已): 12-01 3.2%」，占比 ≥10% 红、≥1% 橙。
+                // 与下面的减持徽标并列且**互不替代**：减持是「已公告的减持计划窗口」
+                // （股东已获准卖），解禁是「限售股转可流通」（股东刚取得卖的权利）。
+                // 摩尔线程 688795 于 2026-12-07 解禁 18590.6 万股（占总股本 39.55%），
+                // 当时没有任何减持计划 —— 只靠减持徽标会完全看不到这条供给冲击，
+                // 用户可能在解禁前买入（2026-12-05 提出）。
+                let unlockBadge = "";
+                const unlock = chartData.meta.restricted_unlock;
+                if (unlock && unlock.active && (unlock.events || []).length) {
+                    const _lastK = klines[klines.length - 1];
+                    const _curYear = (_lastK && _lastK.date) ? String(_lastK.date).slice(0, 4) : "";
+                    const evs = unlock.events.slice(0, 2);
+                    const _pctTxt = (v) => (v == null) ? "" : " " + (Math.round(v * 100) / 100) + "%";
+                    const _evTxt = (e) => {
+                        const y = (e.date_full || "").slice(0, 4);
+                        // 跨年事件必须带年份（与减持徽标同一口径），否则「01-20」看不出是哪一年
+                        const dstr = (y && _curYear && y !== _curYear) ? e.date_full : e.date;
+                        const tail = (e.state !== "ahead") ? ""
+                            : "(" + (e.days === 0 ? "今日" : e.days + "天") + ")";
+                        return dstr + _pctTxt(e.pct) + tail;
+                    };
+                    const txt = evs.map(_evTxt).join(",");
+                    const first = evs[0] || {};
+                    const lbl = (first.state !== "ahead")
+                        ? "解禁(已):"
+                        : ((first.status || "").indexOf("预估") >= 0 ? "解禁(预):" : "解禁:");
+                    const topPct = Math.max.apply(null, evs.map(e => (e.pct == null ? 0 : e.pct)));
+                    const color = topPct >= 10 ? "#e74c3c" : (topPct >= 1 ? "#e67e22" : "#7f8c8d");
+                    unlockBadge = ` &nbsp; <span class="label" style="color:${color}">${lbl}</span> <span class="label" style="color:${color};font-weight:bold">${txt}</span>`;
+                }
                 // 「减持计划」徽标：命中窗口时显示「减持:√ 08-04~11-03」（多窗口取前 2 条）
                 // 跨年窗口必须带年份：后端 start/end 只有 MM-DD，一年期窗口会渲染成
                 // 「12-20~06-19」这种看着像已过期的倒挂区间（2026-12-02 牧原事故的
@@ -3437,6 +3468,7 @@
                     `<span class="label">复权:</span> <span class="label">${chartData.meta.forward_adjust ? "前复权" : "不复权"}</span>` +
                     (chartData.meta.pe_ttm != null ? ` &nbsp; <span class="label">PE-TTM:</span> <span class="label">${chartData.meta.pe_ttm > 0 ? chartData.meta.pe_ttm.toFixed(2) : "亏损"}</span>` : "") +
                     (chartData.meta.index_belong ? ` &nbsp; <span class="label">归属:</span> <span class="label">${chartData.meta.index_belong}</span>` : "") +
+                    unlockBadge +
                     reductionBadge;
             }
 
