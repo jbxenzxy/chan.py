@@ -156,6 +156,7 @@ STOCKS_LOOKBACK_CONFIG = app_config.stocks_lookback_config
 from DataAPI.TqSdkAPI import resolve_lookback_bars
 from DataAPI.ElTdxAPI import (
     ELTDX_MARKETS,
+    clear_risk_flag_caches as _eltdx_clear_risk_caches,
     fetch_pe_ttm_single as _eltdx_fetch_pe_ttm_single,
     get_restricted_unlock_flag,
     get_shareholder_reduction_flag,
@@ -285,7 +286,7 @@ def _get_reduction_flag(market, code, today):
     实际成交。N009（变动起始日）仅作 N001 缺失时的回退。
 
     性能：底层走 eltdx >= 3.2.0 官方 F10Client（3.2.0 起 F10 默认 IPv4-first，
-    直连实测 113~133ms；进程内每代码缓存 1 天；失败重试 1 次 + 熔断），可安全
+    直连实测 113~133ms；进程内每代码缓存 5 分钟；失败重试 1 次 + 熔断），可安全
     同步调用；曾有版本因旧版 eltdx 默认 urlopen 被本机 IPv6 黑洞拖到 8~12s/次。
     """
     if not today:
@@ -303,11 +304,52 @@ def _get_unlock_flag(market, code, today):
     当时没有任何减持计划，只靠减持徽标会完全看不到这条供给冲击。
 
     性能：与减持同一个 7615 网关、同一套缓存 / 重试 / 熔断（_F10_*），
-    进程内每代码缓存 1 天；K 线页首次加载多约 0.3s，之后走缓存。
+    进程内每代码缓存 5 分钟；K 线页首次加载多约 0.7s（解禁日历 + 股本结构两次
+    往返，实测 572ms + 347ms），之后走缓存。只有真要显示解禁徽标时才取股本结构。
     """
     if not today:
         return {"active": False, "events": []}
     return get_restricted_unlock_flag(market, code, today)
+
+
+def _refresh_risk_flags(result, market, code, include_extra):
+    """把两行风险徽标从**分析结果 LRU** 里解耦：命中缓存时也重新判定。
+
+    为什么需要（2026-12-05 用户提问「每次打开 K 线页都重取行不行」时发现）：
+    `_analyze_stock_internal` 的返回体（含 meta.shareholder_reduction /
+    meta.restricted_unlock）整体进 `_stocks_analysis_cache`（LRU 50 条，
+    **没有过期时间**，只按容量淘汰）。所以只调 F10 层 TTL 没用——同一只票只要
+    还在 LRU 里，公告发布了也永远读旧值，直到被挤出去或重启进程。真正影响
+    「新公告能不能当天看到」的是这一层，不是 F10 那层。
+
+    做法：缠论结果照旧复用（省 1~2s），只把这两个标记按各自的 TTL（5 分钟）
+    重新判一次。meta 必须**整体浅拷贝**后再覆盖——result 是 dict(缓存对象) 的
+    浅拷贝，result["meta"] 与缓存本体是同一个 dict，就地改等于改缓存本体
+    （并发请求会读到互相污染的 meta，与 :502 / :474 那段注释同一个坑）。
+
+    include_extra=False（扫描路径）直接原样返回：扫描不消费这两个字段，不该为它
+    多打网关。
+    """
+    if not include_extra:
+        return result
+    klines = result.get("klines") or []
+    today = klines[-1].get("date") if klines else None
+    meta = dict(result.get("meta") or {})
+    meta["shareholder_reduction"] = _get_reduction_flag(market, code, today)
+    meta["restricted_unlock"] = _get_unlock_flag(market, code, today)
+    fresh = dict(result)
+    fresh["meta"] = meta
+    return fresh
+
+
+def clear_risk_flag_caches():
+    """清空「风险徽标」三项进程缓存（减持 / 解禁 / 股本结构），供 `?nocache=1` 强刷。
+
+    放在 Engine 而不是图表功能域：**数据源装配点白名单只有 Engine/SSE/Refresh/
+    Scan/utils**（Test/test_phase4_guards ⑩ 守护），功能域直连 DataAPI 会被门禁
+    判红。缓存归数据源持有，清理也在 DataAPI 实现，本函数只做转发。
+    """
+    return _eltdx_clear_risk_caches()
 
 
 def _get_index_belong(market, code):
@@ -474,7 +516,8 @@ def _analyze_stock_internal(code, freq="d", end_date=None, start_time=None, sub_
             result = dict(main_cached["result"])
             result["sub"] = dict(sub_cached["result"])
             log.info(f"[耗时] 命中双窗口缓存(freq={freq}+{sub_freq})，总耗时: 0.001s")
-            return result
+            # 同单窗口：缠论结果复用，风险徽标按自己的 TTL 重判
+            return _refresh_risk_flags(result, market, code, include_extra)
 
         # 复盘模式：清除旧的双窗口缓存，强制重新加载主级别和子级别
         if end_date:
@@ -514,10 +557,11 @@ def _analyze_stock_internal(code, freq="d", end_date=None, start_time=None, sub_
                     log.info(f"[信息] 缓存选点({cached_saved})与CSV({saved_sdt})不一致，跳过缓存")
                 else:
                     log.info(f"[耗时] 命中缓存(freq={freq})，总耗时: 0.001s")
-                    return result
+                    # 缠论结果复用，风险徽标（减持/解禁）按自己的 TTL 重判
+                    return _refresh_risk_flags(result, market, code, include_extra)
             else:
                 log.info(f"[耗时] 命中缓存(freq={freq})，总耗时: 0.001s")
-                return result
+                return _refresh_risk_flags(result, market, code, include_extra)
 
     # ===== 0. 提前解析 end_date（复盘模式需要先知道 target_dt，以便传给前复权） =====
     target_dt = None

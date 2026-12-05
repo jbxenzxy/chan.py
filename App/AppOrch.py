@@ -30,7 +30,7 @@ AppRefresh / DataAPI）按资源持有，登记表见 SHARED_RESOURCE_REGISTRY�
 """
 # ── 各功能域 re-export ─────────────────────────────────────────────────
 from App.AppChart import (
-    call_analysis, analyze_stock,
+    call_analysis, analyze_stock, clear_risk_flag_caches,
     call_manual_select_point, call_futures_manual_select_point,
     call_compute_red_range_zs,
     stock_manual_select_point, futures_manual_select_point, compute_red_range_zs,
@@ -308,6 +308,7 @@ __all__ = [
     "SHARED_RESOURCE_REGISTRY",
     # 分析漏斗（AppChart）
     "call_analysis", "analyze_stock", "call_stock_tpsl", "call_stock_backtest",
+    "clear_risk_flag_caches",
     "call_manual_select_point", "call_futures_manual_select_point",
     "call_compute_red_range_zs",
     "stock_manual_select_point", "futures_manual_select_point",

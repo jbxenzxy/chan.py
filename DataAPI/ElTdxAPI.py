@@ -919,7 +919,12 @@ def fetch_float_mc(stock_list):
 #   N005 拟减持股数  N006 占总股本%  N007/N008 拟增持股数(下限/上限)
 #   N009 变动起始日期  N010 变动截止日期  N011 进度(完成/进行中/未实施)
 _REDUCTION_CACHE = {}          # mkt+code -> (epoch, [原始行])
-_REDUCTION_CACHE_TTL = 24 * 3600
+# 风险徽标类取数（减持 / 解禁 / 股本）统一 5 分钟：这三项只服务 K 线页那两行
+# 提示，值钱在「新公告当天就能看到」。原 24h/1h 的前提是「命中即不重取」，但
+# 结果是分析结果 LRU 里那两行也跟着固化了（见 AppEngine._refresh_risk_flags），
+# 用户 2026-12-05 提「每次打开都取行不行」——实测单只三项冷取 ~1.0s，摊到 5 分钟
+# 一次的打开频率上对 7615 网关无压力（单只单次实测 330~570ms）。
+_REDUCTION_CACHE_TTL = 300
 # 7615 F10 网关**共用**的传输层参数与熔断器：股东增减持、限售解禁都打同一个
 # HTTP 网关（只是 Entry/section 不同），故超时/重试/熔断全局只有一套 ——
 # 按数据源各设一套的话，网关整体不可达时会「每个数据源各白等一遍」
@@ -960,8 +965,8 @@ def _f10_cached_fetch(tag, key, fetch, cache, ttl=None):
     key   : 缓存键（mkt+code）
     fetch : () -> list[dict-like]，失败以抛异常表示
     cache : 调用方持有的 {key: (epoch, rows)}（各数据源独立）
-    ttl   : 缓存有效期（秒）；None → 沿用 _REDUCTION_CACHE_TTL(24h)。
-            解禁/股本传 _UNLOCK_CACHE_TTL(1h)——盘后新发的公告不该等一天。
+    ttl   : 缓存有效期（秒）；None → 沿用 _REDUCTION_CACHE_TTL(5min)。
+            解禁/股本传 _UNLOCK_CACHE_TTL(5min)——盘后新发的公告不该等一天。
 
     失败一律返回 []（不抛）：这些是**展示性**数据（K 线页徽标），拿不到就不显示，
     不能把主分析路径拖垮。熔断状态是网关级的（_F10_CB_*），各数据源共用。
@@ -1217,17 +1222,29 @@ def get_shareholder_reduction_flag(market, code, today):
 #           `预估` = 按招股书 / 承诺期推算的远期批次（T011 常为上市日）。
 #           两者都保留，展示层对「预估」加标记，避免把推算日期当既成事实。
 _UNLOCK_CACHE = {}             # mkt+code -> (epoch, [原始行])
-# 解禁日历缓存只留 1 小时（减持计划仍是 24h）。理由：解禁公告多在盘后发布，
-# 24h 缓存意味着「早上开过这只票、晚上出新公告」，要等次日同一时刻才看得到；
-# 单只单次 F10 实测 ~130ms，K 线页按需取数，1 小时的重取频率对网关无压力。
-_UNLOCK_CACHE_TTL = 3600
+# 解禁日历 / 股本结构缓存 5 分钟（与减持同频，理由见 _REDUCTION_CACHE_TTL）。
+_UNLOCK_CACHE_TTL = 300
 # 股本结构（取流通股本单位）与解禁日历同源同频，共用一个 TTL。
 _FLOAT_CACHE = {}              # mkt+code -> (epoch, [股本变动行])
-# 提示口径（全部按**自然日**算，与 K 线交易日无关）：
-_UNLOCK_AHEAD_DAYS = 30        # 常规提示：未来 30 天内解禁且占总股本 ≥ 1%
-_UNLOCK_MIN_PCT = 1.0          # 常规提示的占比门槛（占总股本 %）——低于它属噪声
-_UNLOCK_BIG_PCT = 10.0         # 大额解禁：占比 ≥ 10% 的，提前 _UNLOCK_BIG_AHEAD_DAYS 天就提示
-_UNLOCK_BIG_AHEAD_DAYS = 90
+# 提示口径（全部按**自然日**算，与 K 线交易日无关）——三档提前量：
+#   档位越高提前越久，档位判据 = 总股本占比 **或** 占流通比，任一达标即入档。
+#   占比下限统一 1%（占总股本）——低于 1% 的批次连档位判断都不进，属噪声。
+#   ① 基础档  30 天：占总股本 ≥ 1%
+#   ② 中档    45 天：占总股本 ≥ 3%  或 占流通 ≥ 10%
+#   ③ 大额档  90 天：占总股本 ≥ 10% 或 占流通 ≥ 50%
+# 为什么加「占流通」判据：冲击强度取决于流通盘被放大多少倍，不是占总股本多少
+# ——688795 的 39.55% 对应流通盘 ×4.32（占流通 332%）；反过来小盘股占总股本
+# 8% 也可能让流通盘 +60%。只看总股本能预警的只是「大公司发得多」，漏掉「小
+# 流通盘被放量」。用户 2026-12-05 选定此分档（此前只有 30/90 两档、且都只看
+# 总股本，001388 信通电子 31 天/占流通 3.2% 落在缝里，只剩「30 天边界」一条路）。
+_UNLOCK_AHEAD_DAYS = 30        # 基础档
+_UNLOCK_MIN_PCT = 1.0          # 入档下限（占总股本 %）
+_UNLOCK_MID_AHEAD_DAYS = 45    # 中档
+_UNLOCK_MID_PCT = 3.0          # 中档：总股本口径
+_UNLOCK_MID_FLOAT_PCT = 10.0   # 中档：占流通口径
+_UNLOCK_BIG_AHEAD_DAYS = 90    # 大额档
+_UNLOCK_BIG_PCT = 10.0         # 大额档：总股本口径
+_UNLOCK_BIG_FLOAT_PCT = 50.0   # 大额档：占流通口径
 _UNLOCK_LOOKBACK_DAYS = 5      # 刚解禁的回看窗口：卖压还在消化，仍标注（state=past）
 
 
@@ -1300,11 +1317,19 @@ def get_restricted_unlock_flag(market, code, today):
     today: 'YYYY-MM-DD' / 'YYYY/MM/DD' / 'YYYYMMDD'（建议传 K 线最新一根日期）。
 
     提示口径（三条同时成立才进 events）：
-      ① 时间窗：解禁日在 [today - _UNLOCK_LOOKBACK_DAYS, today + _UNLOCK_AHEAD_DAYS]
-         内（常规）；占比 ≥ _UNLOCK_BIG_PCT 的大额解禁放宽到 today + 90 天；
-      ② 占比门槛：解禁数量 / 总股本 ≥ _UNLOCK_MIN_PCT（占总股本 %），
-         过去事件同门槛——刚解禁的小额批次不值得占一行；
+      ① 占比下限：解禁数量 / 总股本 ≥ _UNLOCK_MIN_PCT（过去事件同门槛——
+         刚解禁的小额批次不值得占一行）；
+      ② 提前量三档，取**最宽**的一档（总股本口径 或 占流通口径，任一达标即入档）：
+           基础档 30 天：占总股本 ≥ 1%
+           中档   45 天：占总股本 ≥ 3%  或 占流通 ≥ 10%
+           大额档 90 天：占总股本 ≥ 10% 或 占流通 ≥ 50%
+         回看窗口：解禁日不早于 today - _UNLOCK_LOOKBACK_DAYS 仍标注（state=past）；
       ③ 同日多行（首发限售 + 定增限售等）先按解禁日**合并**再判，避免拆成两条。
+
+    取数代价：档位判据用到「占流通比」，但股本结构只在**确实需要**时才取——
+    先按总股本口径做廉价筛选，只有「占比 ≥ 1% 且落在 31~90 天」这种需靠流通
+    口径才能定档的批次，才会为它多打一次 7615 往返（实测 ~330ms，绝大多数
+    股票零额外请求）。
 
     返回：
       {'active': False, 'events': []}  无提示
@@ -1361,22 +1386,33 @@ def get_restricted_unlock_flag(market, code, today):
         if src and src not in b["sources"]:
             b["sources"].append(src)
 
-    # 先按「总股本口径」挑出要提示的批次——纯内存判断，不出网。
-    picked = []
+    # 第一遍：纯内存按「总股本口径」分类，不出网。
+    #   certain —— 已达标（含已过解禁日的回看批）；pending —— 落在 31~90 天且
+    #              占总股本 ≥1%，要靠「占流通比」才能定档，取完股本结构后二次判。
+    certain, pending = [], []
     for d, b in buckets.items():
         days = (d - today_d).days
         pct = round(b["wan"] / b["total"] * 100, 2) if (b["wan"] and b["total"]) else None
         if pct is None:
-            # 总股本缺字段（实测极少见）：只在常规窗口内提示，无法做占比门槛
-            material = -_UNLOCK_LOOKBACK_DAYS <= days <= _UNLOCK_AHEAD_DAYS
-        elif days < 0:
-            material = pct >= _UNLOCK_MIN_PCT
-        else:
-            material = ((days <= _UNLOCK_AHEAD_DAYS and pct >= _UNLOCK_MIN_PCT)
-                        or (days <= _UNLOCK_BIG_AHEAD_DAYS and pct >= _UNLOCK_BIG_PCT))
-        if material:
-            picked.append((d, days, pct, b))
-    if not picked:
+            # 总股本缺字段（实测极少见）：只在基础档窗口内提示，无法做占比门槛
+            if -_UNLOCK_LOOKBACK_DAYS <= days <= _UNLOCK_AHEAD_DAYS:
+                certain.append((d, days, pct, b))
+            continue
+        if days < 0:
+            if pct >= _UNLOCK_MIN_PCT:
+                certain.append((d, days, pct, b))
+            continue
+        if pct < _UNLOCK_MIN_PCT:
+            continue          # 低于占比下限：任何档都不进（噪声下限，与档位无关）
+        if days <= _UNLOCK_AHEAD_DAYS:
+            certain.append((d, days, pct, b))
+        elif days <= _UNLOCK_MID_AHEAD_DAYS and pct >= _UNLOCK_MID_PCT:
+            certain.append((d, days, pct, b))
+        elif days <= _UNLOCK_BIG_AHEAD_DAYS and pct >= _UNLOCK_BIG_PCT:
+            certain.append((d, days, pct, b))
+        elif days <= _UNLOCK_BIG_AHEAD_DAYS:
+            pending.append((d, days, pct, b))
+    if not certain and not pending:
         return {"active": False, "events": []}
 
     # 分母基准：today 收盘后的流通股本（「股本结构」分区，**只在真要提示时才取**——
@@ -1391,26 +1427,47 @@ def get_restricted_unlock_flag(market, code, today):
     cur_float = _current_float_shares(float_rows, today_d)
     shares_by_date = {d: (b["wan"] * 10000) for d, b in buckets.items()}
 
-    events = []
-    for d, days, pct, b in picked:
+    def _float_prev_for(d):
+        """该批次「解禁前」的流通股本 = today 的流通股本，按批次时间推进加减。
+
+           today 之后、d 之前的批次还没进 today 的值 → 加上；
+           today 及之前、但日期不早于 d 的批次（含 d 当日）已计入 → 减掉。
+        这样多批次股票的第二、三批分母会跟着变大，不会把 2027 年那批
+        还按今天的流通盘算成夸大比例。无可用数据 → None。
+        """
+        if not cur_float:
+            return None
+        delta = 0.0
+        for dd, sh in shares_by_date.items():
+            if today_d < dd < d:
+                delta += sh
+            elif d <= dd <= today_d:
+                delta -= sh
+        return int(round(cur_float + delta)) if cur_float + delta > 0 else None
+
+    def _float_pct_for(shares, d):
+        """→ (占解禁前流通股本 %, 解禁前流通股本)；缺任一侧 → (None, None)。"""
+        prev = _float_prev_for(d)
+        pct_v = round(shares / prev * 100, 1) if (shares and prev) else None
+        return pct_v, prev
+
+    # pending 二次定档：只可能「升档」（30→45 或 30→90 / 45→90），不会降档，
+    # 因为总股本口径已在第一遍用过，这里只补流通口径的一条判据。
+    for d, days, pct, b in pending:
         shares = int(round(b["wan"] * 10000)) if b["wan"] else None
-        # 该批次「解禁前」的流通股本 = today 的流通股本，按批次时间推进加减：
-        #   today 之后、d 之前的批次还没进 today 的值 → 加上；
-        #   today 及之前、但日期不早于 d 的批次（含 d 当日）已计入 → 减掉。
-        # 这样多批次股票的第二、三批分母会跟着变大，不会把 2027 年那批
-        # 还按今天的流通盘算成夸大比例。
-        float_prev = None
-        if cur_float:
-            delta = 0.0
-            for dd, sh in shares_by_date.items():
-                if today_d < dd < d:
-                    delta += sh
-                elif d <= dd <= today_d:
-                    delta -= sh
-            if cur_float + delta > 0:
-                float_prev = int(round(cur_float + delta))
-        float_pct = (round(shares / float_prev * 100, 1)
-                     if (shares and float_prev) else None)
+        fp, _prev = _float_pct_for(shares, d)
+        if fp is None:
+            continue                      # 股本结构取不到：退回「不入档」，不猜
+        if ((days <= _UNLOCK_BIG_AHEAD_DAYS and fp >= _UNLOCK_BIG_FLOAT_PCT)
+                or (days <= _UNLOCK_MID_AHEAD_DAYS and fp >= _UNLOCK_MID_FLOAT_PCT)):
+            certain.append((d, days, pct, b))
+    if not certain:
+        return {"active": False, "events": []}
+
+    events = []
+    for d, days, pct, b in certain:
+        shares = int(round(b["wan"] * 10000)) if b["wan"] else None
+        float_pct, float_prev = _float_pct_for(shares, d)
         events.append({
             "date_full": d.strftime("%Y-%m-%d"),
             "date": d.strftime("%m-%d"),
@@ -1432,6 +1489,22 @@ def get_restricted_unlock_flag(market, code, today):
         "events": events,
         "max_pct": max(pcts) if pcts else None,
     }
+
+
+def clear_risk_flag_caches():
+    """清空「风险徽标」三项进程缓存（减持 / 解禁 / 股本结构）。
+
+    供 K 线页 `?nocache=1` 手动强制刷新：正常路径靠 _REDUCTION_CACHE_TTL /
+    _UNLOCK_CACHE_TTL（均 5 分钟）自动过期；用户刚看到盘后公告、想在下次打开
+    时就生效时，不必等 TTL、也不必重启进程。
+
+    只清这三项——熔断状态（_F10_CB_*）**不动**：熔断表达的是「网关整体不可达」，
+    手动刷新把它清零等于一次强刷就白等一轮超时，且掩盖真实的网关故障。
+    """
+    with _F10_LOCK:
+        _REDUCTION_CACHE.clear()
+        _UNLOCK_CACHE.clear()
+        _FLOAT_CACHE.clear()
 
 
 # ============================================================

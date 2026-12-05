@@ -253,11 +253,18 @@ async def api_stocks_analyze(
     sub_start_time: str = Query(None),
     dual: bool = Query(False),
     sub_freq: str = Query(None),
+    nocache: bool = Query(False),
 ):
     """获取股票缠论分析数据（orch.call_analysis）
-    sub_start_time：双窗下窗独立选点起点（dual=1 时消费）"""
+    sub_start_time：双窗下窗独立选点起点（dual=1 时消费）
+    nocache=1：清掉「风险徽标」三项进程缓存（减持 / 解禁 / 股本结构，TTL 各 5
+    分钟）后再分析——盘后刚发公告、想立刻看到时用。缠论结果的 LRU 不受影响
+    （那两行标记本来就已从 LRU 解耦，命中缓存也会重判，见
+    AppEngine._refresh_risk_flags）。"""
     if not code:
         raise HTTPException(status_code=400, detail="请输入股票代码")
+    if nocache:
+        orch.clear_risk_flag_caches()
     try:
         result = await run_in_threadpool(orch.call_analysis, code, freq=freq,
                                          end_date=end_date, start_time=start_time,

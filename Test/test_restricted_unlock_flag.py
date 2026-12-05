@@ -15,8 +15,13 @@ T003 解禁日、T004 解禁数量（万股）、T010 总股本（万股）、T0
   ① 摩尔线程真实行 → 2026-12-07 解禁 39.55%、185,906,357 股、state=ahead
      （与公司 2026-11-30 公告逐位吻合；这是本次需求的事故锚点）
   ② 只有历史解禁（牧原 002714 仅 2024-06-24 一条）→ 不提示
-  ③ 常规窗口外的远期批次（60 天后 3%）→ 不提示（避免常年挂徽标）
-  ④ 大额批次放宽到 90 天（60 天后 15%）→ 提示
+  ③ 三档提前量（2026-12-05 用户选定「按流通盘分档」，替代原来的 30/90 两档）：
+     ③a 60 天后 3%、占流通 5% → 三档全不达标，不提示
+     ③b 40 天后 2%、占流通 13% → 中档（45 天 / 占流通 ≥10%）提示
+     ③c 40 天后 3.5%、占流通 3% → 中档（45 天 / 总股本 ≥3%）提示
+     ③d 31 天后 1.71%、占流通 3.2%（001388 信通电子实盘形态）→ 不提示：
+        基础档 30 天差 1 天、中档两条判据都不够——把边界钉住，不假装覆盖
+  ④ 大额档放宽到 90 天（60 天后 15%）→ 提示
   ⑤ 90 天边界（91 天后 15%）→ 不提示
   ⑥ 占比门槛：未来 10 天但仅 0.5% → 不提示（噪声）
   ⑦ 刚解禁（2 天前 3%）→ 提示且 state=past；⑧ 6 天前 → 不提示
@@ -29,9 +34,12 @@ T003 解禁日、T004 解禁数量（万股）、T010 总股本（万股）、T0
      331.98% 一致）；分母取「解禁前」流通股本，不是今天的
   ⑮ 多批次推进：同一只票的第二批分母 = 第一批解禁后的流通盘（25% → 20%，
      不是两条都按 25% 算）；股本结构取不到 → float_pct=None，不影响主判定
-  ⑯ 缓存 TTL：解禁/股本走 1 小时（_UNLOCK_CACHE_TTL），不是减持那份 24 小时
-     ——否则盘后新发的解禁公告要等一天才上屏
+  ⑯ 缓存 TTL：三项风险徽标取数（减持 / 解禁 / 股本）统一 5 分钟
+     ——原 24h/1h 会让盘后新发的公告等一天；ttl 参数本身必须真的生效
   ⑰ 显示顺序棘轮：解禁徽标必须在减持徽标**前面**（用户 2026-12-05 指定）
+  ⑱ 减持也按体量分档：max_pct ≥1% 红、0.1~1% 橙、<0.1% 灰（与解禁同尺度）
+  ⑲ 缓存命中时风险徽标重判：_refresh_risk_flags 只换 meta（浅拷贝）、
+     不动缓存本体；include_extra=False（扫描）时原样返回，不多打网关
 运行：python Test/test_restricted_unlock_flag.py
 """
 import os
@@ -122,9 +130,41 @@ def test_past_only_rows_do_not_warn():
 
 
 def test_far_small_batch_ignored():
-    """③ 60 天后 3%（常规窗口 30 天外、且未达大额门槛）→ 不提示"""
+    """③a 60 天后 3%、占流通 5% → 三档全不达标，不提示"""
     rows = [_row(20270203, 3000, total=100000)]
-    assert _flag(rows)["active"] is False
+    floats = [{"T002": "2026-11-20", "T004": 600000000}]      # 3e7/6e8 = 5%
+    assert _flag(rows, float_rows=floats)["active"] is False
+
+
+def test_mid_tier_by_float_ratio():
+    """③b 40 天后 2%、占流通 13% → 中档（45 天 / 占流通 ≥10%）提示"""
+    rows = [_row(20270114, 2000, total=100000)]               # 占总股本 2%（不足 3%）
+    floats = [{"T002": "2026-11-20", "T004": 150000000}]      # 2e7/1.5e8 = 13.3%
+    flag = _flag(rows, float_rows=floats)
+    assert flag["active"] is True, "占流通 13% 应靠中档提前 45 天预警"
+    e = flag["events"][0]
+    assert e["days"] == 40 and e["pct"] == 2.0 and e["float_pct"] == 13.3
+
+
+def test_mid_tier_by_total_pct():
+    """③c 40 天后 3.5%、占流通 2.9% → 中档（45 天 / 总股本 ≥3%）提示"""
+    rows = [_row(20270114, 3500, total=100000)]               # 占总股本 3.5%
+    floats = [{"T002": "2026-11-20", "T004": 1200000000}]     # 3.5e7/1.2e9 = 2.9%
+    flag = _flag(rows, float_rows=floats)
+    assert flag["active"] is True, "总股本 3.5% 应自己够中档，不依赖流通口径"
+
+
+def test_boundary_one_day_outside_base_window():
+    """③d 31 天后 1.71%、占流通 3.2%（001388 信通电子实盘形态）→ 不提示
+
+    实盘来源：2026-12-04 收盘后，001388 解禁日 2027-01-04 = 31 天，占总股本
+    1.71%、占流通 3.2%；用户 2026-12-05 打开页面只看到「减持」、没有「解禁」。
+    基础档 30 天差 1 天，中档两条判据（总股本 ≥3% / 占流通 ≥10%）都不够——
+    这里的期望就是「不显示」，下个交易日 days=28 时自然出现。
+    """
+    rows = [_row(20270105, 1710, total=100000)]               # 1.71%
+    floats = [{"T002": "2026-11-20", "T004": 534000000}]      # 1.71e7/5.34e8 = 3.2%
+    assert _flag(rows, float_rows=floats)["active"] is False
 
 
 def test_big_batch_widened_to_90_days():
@@ -193,10 +233,13 @@ def test_frontend_badge_ratchet():
     js = open(os.path.join(REPO_ROOT, "Frontend", "app.js"), encoding="utf-8").read()
     idx = js.find("chartData.meta.restricted_unlock")
     assert idx > 0, "前端未读取 meta.restricted_unlock（解禁徽标被删/改名）"
-    # 窗口按「整段徽标代码」取：注释与分支会变长，取太紧会把断言切在词中间
-    seg = js[idx: idx + 3000]
-    for token in ("解禁(已)", "解禁(预)", "topPct >= 10", "topPct >= 1", "unlockBadge",
-                  "占流通", "float_pct", "topFlow"):
+    # 窗口按「整段徽标代码」取：色板声明在 restricted_unlock 判空**之前**（两个
+    # 徽标共用），故左边界往前挪到 unlockBadge 声明处，右边界留足注释长度。
+    start = js.rfind("let unlockBadge", 0, idx)
+    assert start > 0, "找不到 unlockBadge 声明（色板与徽标代码段被拆散）"
+    seg = js[start: start + 4000]
+    for token in ("解禁(已)", "解禁(预)", "riskColor", "RISK_RED", "RISK_ORANGE",
+                  "unlockBadge", "占流通", "float_pct", "topFlow"):
         assert token in seg, "解禁徽标缺少 %r" % (token,)
     # 徽标必须真的拼进 crosshair-info，不能只算不挂
     assert "unlockBadge +\n" in js or "unlockBadge +" in js, "解禁徽标没拼进信息行"
@@ -245,10 +288,11 @@ def test_missing_float_rows_degrades_gracefully():
 
 
 def test_f10_cache_honors_ttl():
-    """⑯ 解禁/股本缓存 1 小时（不是减持那份 24 小时），且 ttl 参数真的生效"""
-    assert ElTdxAPI._UNLOCK_CACHE_TTL == 3600, \
-        "解禁缓存 TTL 应 1 小时，实际 %r" % (ElTdxAPI._UNLOCK_CACHE_TTL,)
-    assert ElTdxAPI._REDUCTION_CACHE_TTL == 24 * 3600
+    """⑯ 三项风险徽标取数统一 5 分钟，且 ttl 参数真的生效"""
+    assert ElTdxAPI._UNLOCK_CACHE_TTL == 300, \
+        "解禁缓存 TTL 应 5 分钟，实际 %r" % (ElTdxAPI._UNLOCK_CACHE_TTL,)
+    assert ElTdxAPI._REDUCTION_CACHE_TTL == 300, \
+        "减持缓存 TTL 应 5 分钟（与解禁同频），实际 %r" % (ElTdxAPI._REDUCTION_CACHE_TTL,)
 
     class _Clock:
         t = 1000.0
@@ -284,13 +328,62 @@ def test_unlock_badge_rendered_before_reduction():
     assert i_unlock < i_reduce, "解禁徽标必须排在减持徽标之前（实际 %d > %d）" % (i_unlock, i_reduce)
 
 
+def test_reduction_badge_graded_by_size():
+    """⑱ 减持也按体量分档（与解禁同尺度），不再恒红"""
+    js = open(os.path.join(REPO_ROOT, "Frontend", "app.js"), encoding="utf-8").read()
+    idx = js.find("reduction.max_pct")
+    assert idx > 0, "减持徽标没读 meta.max_pct（无法按体量分档）"
+    seg = js[idx: idx + 900]
+    for token in ("rPct >= 1", "rPct >= 0.1", "RISK_RED", "RISK_ORANGE", "RISK_GREY"):
+        assert token in seg, "减持分级缺少 %r" % (token,)
+    assert "color:#e74c3c" not in js, "仍有硬编码 #e74c3c（应统一走 RISK_* 色板）"
+
+
+def test_refresh_risk_flags_on_cache_hit():
+    """⑲ 缓存命中也重判风险徽标：只换 meta（浅拷贝），不污染缓存本体"""
+    from App import AppEngine as engine
+    stale = {"active": False, "windows": []}
+    cached_meta = {"name": "X", "shareholder_reduction": stale,
+                   "restricted_unlock": {"active": False, "events": []}}
+    cached_result = {"meta": cached_meta, "klines": [{"date": "2026/12/04"}]}
+
+    saved_r = engine._get_reduction_flag
+    saved_u = engine._get_unlock_flag
+    seen = []
+    engine._get_reduction_flag = lambda m, c, t: seen.append(t) or {"active": True, "windows": [{}]}
+    engine._get_unlock_flag = lambda m, c, t: {"active": True, "events": []}
+    try:
+        fresh = engine._refresh_risk_flags(cached_result, "sz", "300804", True)
+        assert fresh is not cached_result, "应返回新 dict，不能就地改缓存对象"
+        assert fresh["meta"] is not cached_meta, "meta 必须浅拷贝后再覆盖"
+        assert fresh["meta"]["shareholder_reduction"]["active"] is True, "命中缓存也要重判减持"
+        assert fresh["meta"]["restricted_unlock"]["active"] is True, "命中缓存也要重判解禁"
+        assert cached_meta["shareholder_reduction"] is stale, "缓存本体被污染了"
+        assert fresh["klines"] is cached_result["klines"], "K 线应原样复用，不重复计算"
+        assert seen == ["2026/12/04"], "基准日应取最后一根 K 线，实际 %r" % (seen,)
+
+        calls = []
+        engine._get_reduction_flag = lambda *a: calls.append(1) or {"active": False}
+        assert engine._refresh_risk_flags(cached_result, "sz", "300804", False) is cached_result
+        assert not calls, "include_extra=False（扫描）不该为风险徽标多打网关"
+    finally:
+        engine._get_reduction_flag = saved_r
+        engine._get_unlock_flag = saved_u
+
+
 def main():
     test_moore_threads_unlock_is_reported()
     print("[PASS] ① 摩尔线程 12-07 解禁 39.55% 被识别（事故锚点）")
     test_past_only_rows_do_not_warn()
     print("[PASS] ② 只有历史解禁 → 不提示")
     test_far_small_batch_ignored()
-    print("[PASS] ③ 远期小额批次不提示")
+    print("[PASS] ③a 三档全不达标 → 不提示")
+    test_mid_tier_by_float_ratio()
+    print("[PASS] ③b 中档靠占流通比升档（45 天）")
+    test_mid_tier_by_total_pct()
+    print("[PASS] ③c 中档靠总股本比升档（45 天）")
+    test_boundary_one_day_outside_base_window()
+    print("[PASS] ③d 001388 实盘边界（31 天 1.71%/占流通 3.2%）→ 不提示")
     test_big_batch_widened_to_90_days()
     print("[PASS] ④ 大额批次预警放宽到 90 天")
     test_big_pct_beyond_90_days_ignored()
@@ -318,9 +411,13 @@ def main():
     test_missing_float_rows_degrades_gracefully()
     print("[PASS] ⑮b 股本结构缺失降级")
     test_f10_cache_honors_ttl()
-    print("[PASS] ⑯ 缓存 TTL 1 小时且参数生效")
+    print("[PASS] ⑯ 缓存 TTL 5 分钟且参数生效")
     test_unlock_badge_rendered_before_reduction()
     print("[PASS] ⑰ 解禁徽标排在减持之前")
+    test_reduction_badge_graded_by_size()
+    print("[PASS] ⑱ 减持按体量分档（不再恒红）")
+    test_refresh_risk_flags_on_cache_hit()
+    print("[PASS] ⑲ 命中缓存时风险徽标重判（不污染缓存）")
     print("ALL 限售解禁徽标 TESTS PASS")
 
 

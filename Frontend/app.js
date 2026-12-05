@@ -3412,6 +3412,17 @@
                 // 顺序：解禁在前、减持在后（用户 2026-12-05 指定）——解禁是「将要发生」，
                 // 减持是「已经在窗口内」，先因后果。拼接处在 crosshair-info 末尾。
                 let unlockBadge = "";
+                // 风险徽标调色板（用户 2026-12-05 反馈「300804 解禁和减持看着都是橙」）：
+                // 原 #e74c3c(RGB 231,76,60) 与 #e67e22(RGB 230,126,34) 色相只差 22°、
+                // 明度饱和度几乎相同，孤立看 #e74c3c 就是橘红——旁边没有真橙色作参照
+                // 时读不出等级。故用「色相 + 明度」双通道拉开：
+                //   RISK_RED    #c0392b  深红   hue≈6°  V75%
+                //   RISK_ORANGE #f39c12  金黄橙 hue≈37° V95%
+                //   RISK_GREY   #95a5a6  中性灰（占比过低，仅提示存在）
+                // 两个徽标共用同一套色板与分档口径（解禁按占比、减持按 max_pct）。
+                const RISK_RED = "#c0392b", RISK_ORANGE = "#f39c12", RISK_GREY = "#95a5a6";
+                const riskColor = (tp, tf) => (tp >= 10 || tf >= 50) ? RISK_RED
+                    : ((tp >= 1 || tf >= 10) ? RISK_ORANGE : RISK_GREY);
                 const unlock = chartData.meta.restricted_unlock;
                 if (unlock && unlock.active && (unlock.events || []).length) {
                     const _lastK = klines[klines.length - 1];
@@ -3443,8 +3454,7 @@
                     // 流通口径同样参与分级：股本占比 <10% 但流通盘要被放大 50% 以上，
                     // 冲击强度其实超过一条 10% 的股本解禁，不能只按股本给橙色。
                     const topFlow = Math.max.apply(null, evs.map(e => (e.float_pct == null ? 0 : e.float_pct)));
-                    const color = (topPct >= 10 || topFlow >= 50) ? "#e74c3c"
-                        : ((topPct >= 1 || topFlow >= 10) ? "#e67e22" : "#7f8c8d");
+                    const color = riskColor(topPct, topFlow);
                     unlockBadge = ` &nbsp; <span class="label" style="color:${color}">${lbl}</span> <span class="label" style="color:${color};font-weight:bold">${txt}</span>`;
                 }
                 // 「减持计划」徽标：命中窗口时显示「减持:√ 08-04~11-03」（多窗口取前 2 条）
@@ -3465,7 +3475,16 @@
                     const ws = (reduction.windows || []).slice(0, 2)
                         .map(_winLabel)
                         .filter(Boolean).join(",");
-                    reductionBadge = ` &nbsp; <span class="label" style="color:#e74c3c">减持:</span> <span class="label" style="color:#e74c3c">√${ws ? " " + ws : ""}</span>`;
+                    // 减持按体量分档（用户 2026-12-05 定）：此前恒红，于是 002513 蓝丰生化
+                    // 0.21% 的减持比 2.61% 的解禁还「重」（解禁只是橙）——两个徽标语义
+                    // 打架。分级后两者同尺度：≥1% 红、0.1~1% 橙、<0.1% 灰。
+                    // 占比取后端 meta.shareholder_reduction.max_pct（占总股本 %，
+                    // 多窗口取最大）；缺失时按中档橙处理——宁可提示，不因缺字段降级。
+                    const rPct = (reduction.max_pct == null) ? null : Number(reduction.max_pct);
+                    const rColor = (rPct == null)
+                        ? RISK_ORANGE
+                        : (rPct >= 1 ? RISK_RED : (rPct >= 0.1 ? RISK_ORANGE : RISK_GREY));
+                    reductionBadge = ` &nbsp; <span class="label" style="color:${rColor}">减持:</span> <span class="label" style="color:${rColor}">√${ws ? " " + ws : ""}</span>`;
                 }
                 // 显示真实OHLC（翻转视图不改数值，前复权负价原样显示含负号）
                 const dispOpen = k.open;
