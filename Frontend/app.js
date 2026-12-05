@@ -3402,13 +3402,15 @@
             // 双窗口：下面窗口渲染时，仅当鼠标不在下面窗口上（mouseX<0）才跳过 OHLC 更新
             // 避免"鼠标在上面窗口时，下面窗口的最后一根K线数据覆盖上面窗口的 OHLC"
             if (!(window._isRenderingBottom && mouseX < 0)) {
-                // 「限售解禁」徽标（**事前**信号）：未解禁 →「解禁: 12-07 39.55%(2天)」，
+                // 「限售解禁」徽标（**事前**信号）：未解禁 →「解禁: 12-07 39.55% 占流通332%(2天)」，
                 // 刚解禁 →「解禁(已): 12-01 3.2%」，占比 ≥10% 红、≥1% 橙。
                 // 与下面的减持徽标并列且**互不替代**：减持是「已公告的减持计划窗口」
                 // （股东已获准卖），解禁是「限售股转可流通」（股东刚取得卖的权利）。
                 // 摩尔线程 688795 于 2026-12-07 解禁 18590.6 万股（占总股本 39.55%），
                 // 当时没有任何减持计划 —— 只靠减持徽标会完全看不到这条供给冲击，
                 // 用户可能在解禁前买入（2026-12-05 提出）。
+                // 顺序：解禁在前、减持在后（用户 2026-12-05 指定）——解禁是「将要发生」，
+                // 减持是「已经在窗口内」，先因后果。拼接处在 crosshair-info 末尾。
                 let unlockBadge = "";
                 const unlock = chartData.meta.restricted_unlock;
                 if (unlock && unlock.active && (unlock.events || []).length) {
@@ -3416,13 +3418,21 @@
                     const _curYear = (_lastK && _lastK.date) ? String(_lastK.date).slice(0, 4) : "";
                     const evs = unlock.events.slice(0, 2);
                     const _pctTxt = (v) => (v == null) ? "" : " " + (Math.round(v * 100) / 100) + "%";
+                    // 占「解禁前流通股本」比：股本口径看不出冲击强度——摩尔线程
+                    // 39.55% 的股本占比，对应流通盘 ×4.32（占现有流通 332%）。
+                    // 后端 float_pct 缺失（股本结构取不到）时整段省略，不留占位符。
+                    const _flowTxt = (v) => {
+                        if (v == null) return "";
+                        const n = (v >= 10) ? Math.round(v) : (Math.round(v * 10) / 10);
+                        return " 占流通" + n + "%";
+                    };
                     const _evTxt = (e) => {
                         const y = (e.date_full || "").slice(0, 4);
                         // 跨年事件必须带年份（与减持徽标同一口径），否则「01-20」看不出是哪一年
                         const dstr = (y && _curYear && y !== _curYear) ? e.date_full : e.date;
                         const tail = (e.state !== "ahead") ? ""
                             : "(" + (e.days === 0 ? "今日" : e.days + "天") + ")";
-                        return dstr + _pctTxt(e.pct) + tail;
+                        return dstr + _pctTxt(e.pct) + _flowTxt(e.float_pct) + tail;
                     };
                     const txt = evs.map(_evTxt).join(",");
                     const first = evs[0] || {};
@@ -3430,7 +3440,11 @@
                         ? "解禁(已):"
                         : ((first.status || "").indexOf("预估") >= 0 ? "解禁(预):" : "解禁:");
                     const topPct = Math.max.apply(null, evs.map(e => (e.pct == null ? 0 : e.pct)));
-                    const color = topPct >= 10 ? "#e74c3c" : (topPct >= 1 ? "#e67e22" : "#7f8c8d");
+                    // 流通口径同样参与分级：股本占比 <10% 但流通盘要被放大 50% 以上，
+                    // 冲击强度其实超过一条 10% 的股本解禁，不能只按股本给橙色。
+                    const topFlow = Math.max.apply(null, evs.map(e => (e.float_pct == null ? 0 : e.float_pct)));
+                    const color = (topPct >= 10 || topFlow >= 50) ? "#e74c3c"
+                        : ((topPct >= 1 || topFlow >= 10) ? "#e67e22" : "#7f8c8d");
                     unlockBadge = ` &nbsp; <span class="label" style="color:${color}">${lbl}</span> <span class="label" style="color:${color};font-weight:bold">${txt}</span>`;
                 }
                 // 「减持计划」徽标：命中窗口时显示「减持:√ 08-04~11-03」（多窗口取前 2 条）

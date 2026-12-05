@@ -20,7 +20,8 @@
 | **PE-TTM（批量）** | `TdxClient.resources.read_stats()` → `0x06B9` → `zhb.zip / tdxstat.cfg` | 7709 | TCP 长连接 | **全量**（单次请求覆盖全市场） | **已删除**（2026-09 用户定版：批量取数代码与 `stock_pettm.json` 一并移除） |
 | 流通市值 | `corporate.finance_batch`（`0x0010` 流通股本）× `quotes.get_snapshots`（`0x054c` 最新价） | 7709 | TCP 长连接 | **批量**（80 只/批） | `ElTdxAPI.fetch_float_mc` → AppScan 扫描前置取数 |
 | 股东增减持计划 | `F10Client.shareholder_change_plans`（Entry=`CWServ.tdxf10_gg_gdyj` + section `gdzjcjh`） | **7615** | **HTTP POST** | **单只**（按代码查询） | `ElTdxAPI.get_shareholder_reduction_*` → AppEngine K 线主分析路径（`include_extra=True`） |
-| 限售解禁时间表 | `F10Client.capital_structure(code, "restricted")`（Entry=`CWServ.tdxf10_gg_gbjg` + section `xslt`） | **7615** | **HTTP POST** | **单只**（按代码查询） | `ElTdxAPI.get_restricted_unlock_flag` → AppEngine meta `restricted_unlock` → K 线页「解禁」徽标（2026-12 新增；与减持共用一个 7615 熔断器） |
+| 限售解禁时间表 | `F10Client.capital_structure(code, "restricted")`（Entry=`CWServ.tdxf10_gg_gbjg` + section `xslt`） | **7615** | **HTTP POST** | **单只**（按代码查询） | `ElTdxAPI.get_restricted_unlock_flag` → AppEngine meta `restricted_unlock` → K 线页「解禁」徽标（2026-12 新增；与减持共用一个 7615 熔断器；缓存 1h） |
+| 股本结构（流通股本） | `F10Client.capital_structure(code, "structure")`（同 Entry，默认分区） | **7615** | **HTTP POST** | **单只**（按代码查询） | `ElTdxAPI._fetch_float_rows` → 解禁徽标的「占流通」分母（`T002` 变动日 / `T003` 总股本 / `T004` 流通股本，**单位股**；`restricted` 的 `T004` 则是万股） |
 | 板块文件刷新 | `TdxClient.resources.download_file` → `0x06B9` 通用文件读取 | 7709 | TCP 长连接 | **文件级**（整体下载） | `ElTdxAPI.download_block_files_via_eltdx` → TdxAPI `refresh_block_files` |
 
 ### PE-TTM：两种接口（重点）

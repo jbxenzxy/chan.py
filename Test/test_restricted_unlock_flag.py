@@ -25,6 +25,13 @@ T003 解禁日、T004 解禁数量（万股）、T010 总股本（万股）、T0
   ⑪ 排序：未解禁在前、已解禁在后；非 A 股 / 指数 → 不提示
   ⑫ 前端棘轮：徽标读 restricted_unlock、含「解禁(已)」文案与 10%/1% 颜色阈值
   ⑬ 引擎棘轮：meta 里出现 restricted_unlock，且与减持是两个独立键
+  ⑭ 占流通口径：摩尔线程 185,906,357 / 56,000,000 = 332%（与东财 FREE_RATIO
+     331.98% 一致）；分母取「解禁前」流通股本，不是今天的
+  ⑮ 多批次推进：同一只票的第二批分母 = 第一批解禁后的流通盘（25% → 20%，
+     不是两条都按 25% 算）；股本结构取不到 → float_pct=None，不影响主判定
+  ⑯ 缓存 TTL：解禁/股本走 1 小时（_UNLOCK_CACHE_TTL），不是减持那份 24 小时
+     ——否则盘后新发的解禁公告要等一天才上屏
+  ⑰ 显示顺序棘轮：解禁徽标必须在减持徽标**前面**（用户 2026-12-05 指定）
 运行：python Test/test_restricted_unlock_flag.py
 """
 import os
@@ -60,19 +67,37 @@ MOORE_ROWS = [
     _row(20281205, 14544.0251, status="预估", ann="20251204"),
 ]
 
+# 摩尔线程 688795 · 股本结构实测（T004 = 该变动日**之后**的流通股本，单位**股**）
+MOORE_FLOAT_ROWS = [
+    {"T002": "2025-12-05", "T003": 470028217, "T004": 29382386, "T005": 440645831},
+    {"T002": "2026-06-05", "T003": 470028217, "T004": 30225490, "T005": 439802727},
+    {"T002": "2026-09-07", "T003": 470028217, "T004": 56000000, "T005": 414028217},
+    {"T002": "2026-12-07", "T003": 470028217, "T004": 241906357, "T005": 228121860},
+]
 
-def _flag(rows, market="sh", code="688795", today=TODAY):
-    """桩掉取数入口，跑真实判定链路；调用前后恢复模块级缓存（不污染同进程用例）。"""
+
+def _flag(rows, market="sh", code="688795", today=TODAY, float_rows=MOORE_FLOAT_ROWS):
+    """桩掉两个取数入口（解禁日历 + 股本结构），跑真实判定链路。
+
+    调用前后恢复模块级缓存（不污染同进程用例）。
+    """
     saved_fetch = ElTdxAPI._fetch_unlock_rows
+    saved_float = ElTdxAPI._fetch_float_rows
     saved_cache = dict(ElTdxAPI._UNLOCK_CACHE)
+    saved_fcache = dict(ElTdxAPI._FLOAT_CACHE)
     ElTdxAPI._UNLOCK_CACHE.clear()
+    ElTdxAPI._FLOAT_CACHE.clear()
     ElTdxAPI._fetch_unlock_rows = lambda _code: [dict(r) for r in rows]
+    ElTdxAPI._fetch_float_rows = lambda _code: [dict(r) for r in (float_rows or [])]
     try:
         return ElTdxAPI.get_restricted_unlock_flag(market, code, today)
     finally:
         ElTdxAPI._fetch_unlock_rows = saved_fetch
+        ElTdxAPI._fetch_float_rows = saved_float
         ElTdxAPI._UNLOCK_CACHE.clear()
         ElTdxAPI._UNLOCK_CACHE.update(saved_cache)
+        ElTdxAPI._FLOAT_CACHE.clear()
+        ElTdxAPI._FLOAT_CACHE.update(saved_fcache)
 
 
 def test_moore_threads_unlock_is_reported():
@@ -168,8 +193,10 @@ def test_frontend_badge_ratchet():
     js = open(os.path.join(REPO_ROOT, "Frontend", "app.js"), encoding="utf-8").read()
     idx = js.find("chartData.meta.restricted_unlock")
     assert idx > 0, "前端未读取 meta.restricted_unlock（解禁徽标被删/改名）"
-    seg = js[idx: idx + 2200]
-    for token in ("解禁(已)", "解禁(预)", "topPct >= 10", "topPct >= 1", "unlockBadge"):
+    # 窗口按「整段徽标代码」取：注释与分支会变长，取太紧会把断言切在词中间
+    seg = js[idx: idx + 3000]
+    for token in ("解禁(已)", "解禁(预)", "topPct >= 10", "topPct >= 1", "unlockBadge",
+                  "占流通", "float_pct", "topFlow"):
         assert token in seg, "解禁徽标缺少 %r" % (token,)
     # 徽标必须真的拼进 crosshair-info，不能只算不挂
     assert "unlockBadge +\n" in js or "unlockBadge +" in js, "解禁徽标没拼进信息行"
@@ -183,6 +210,78 @@ def test_engine_meta_has_independent_unlock_key():
     idx = src.find('"restricted_unlock"')
     assert "_get_unlock_flag(" in src[idx: idx + 300], "meta 未接 _get_unlock_flag"
     assert "get_restricted_unlock_flag" in src, "未导入限售解禁取数入口"
+
+
+def test_float_ratio_uses_float_before_unlock():
+    """⑭ 占流通口径：摩尔线程 185,906,357 / 56,000,000 = 332%（东财 FREE_RATIO 331.98%）"""
+    flag = _flag(MOORE_ROWS)
+    e = flag["events"][0]
+    assert e["float_shares"] == 56000000, \
+        "分母应取「解禁前」流通股本（2026-09-07 变更后 5600 万股），实际 %r" % (e["float_shares"],)
+    assert e["float_pct"] == 332.0, "占流通比应为 332%%，实际 %r" % (e["float_pct"],)
+
+
+def test_multi_batch_float_denominator_progresses():
+    """⑮ 多批次推进：第二批分母含第一批解禁量（25% → 20%），不都按今天的流通盘算"""
+    rows = [_row(20261210, 5000, total=100000),        # 5 天后，占总股本 5%
+            _row(20270103, 5000, total=100000)]        # 29 天后，同样 5%
+    floats = [{"T002": "2026-11-20", "T004": 200000000}]   # 流通 2 亿股
+    flag = _flag(rows, float_rows=floats)
+    evs = flag["events"]
+    assert [e["days"] for e in evs] == [5, 29], "应按日期近→远，实际 %r" % (evs,)
+    assert evs[0]["float_pct"] == 25.0, "第一批 5e7/2e8 应为 25%%，实际 %r" % (evs[0]["float_pct"],)
+    assert evs[0]["float_shares"] == 200000000
+    assert evs[1]["float_shares"] == 250000000, \
+        "第二批分母应含第一批解禁量，实际 %r" % (evs[1]["float_shares"],)
+    assert evs[1]["float_pct"] == 20.0, "第二批 5e7/2.5e8 应为 20%%，实际 %r" % (evs[1]["float_pct"],)
+
+
+def test_missing_float_rows_degrades_gracefully():
+    """⑮b 股本结构取不到 → float_pct=None，总股本口径照旧提示（不因缺辅助数据漏报）"""
+    flag = _flag(MOORE_ROWS, float_rows=[])
+    e = flag["events"][0]
+    assert e["float_pct"] is None and e["float_shares"] is None, e
+    assert e["pct"] == 39.55, "总股本口径不应受影响，实际 %r" % (e["pct"],)
+
+
+def test_f10_cache_honors_ttl():
+    """⑯ 解禁/股本缓存 1 小时（不是减持那份 24 小时），且 ttl 参数真的生效"""
+    assert ElTdxAPI._UNLOCK_CACHE_TTL == 3600, \
+        "解禁缓存 TTL 应 1 小时，实际 %r" % (ElTdxAPI._UNLOCK_CACHE_TTL,)
+    assert ElTdxAPI._REDUCTION_CACHE_TTL == 24 * 3600
+
+    class _Clock:
+        t = 1000.0
+
+        def time(self):
+            return self.t
+
+    clock = _Clock()
+    saved_time = ElTdxAPI.time
+    calls = []
+    cache = {}
+    ElTdxAPI.time = clock
+    try:
+        fetch = lambda: (calls.append(1), [{"x": 1}])[1]      # noqa: E731
+        ElTdxAPI._f10_cached_fetch("t", "k", fetch, cache, 60)
+        clock.t += 59
+        ElTdxAPI._f10_cached_fetch("t", "k", fetch, cache, 60)
+        assert len(calls) == 1, "TTL 内不该重取，实际取了 %d 次" % len(calls)
+        clock.t += 2
+        ElTdxAPI._f10_cached_fetch("t", "k", fetch, cache, 60)
+        assert len(calls) == 2, "超过 TTL 必须重取（否则盘后新公告要等一天）"
+    finally:
+        ElTdxAPI.time = saved_time
+
+
+def test_unlock_badge_rendered_before_reduction():
+    """⑰ 顺序棘轮：解禁徽标排在减持徽标之前（用户 2026-12-05 指定）"""
+    js = open(os.path.join(REPO_ROOT, "Frontend", "app.js"), encoding="utf-8").read()
+    i_unlock = js.find("unlockBadge +")
+    i_reduce = js.find("reductionBadge;")
+    assert i_unlock > 0, "解禁徽标没拼进 crosshair-info"
+    assert i_reduce > 0, "减持徽标没拼进 crosshair-info"
+    assert i_unlock < i_reduce, "解禁徽标必须排在减持徽标之前（实际 %d > %d）" % (i_unlock, i_reduce)
 
 
 def main():
@@ -212,6 +311,16 @@ def main():
     print("[PASS] ⑫ 前端徽标棘轮")
     test_engine_meta_has_independent_unlock_key()
     print("[PASS] ⑬ 引擎 meta 独立键棘轮")
+    test_float_ratio_uses_float_before_unlock()
+    print("[PASS] ⑭ 占流通口径（332%，分母取解禁前）")
+    test_multi_batch_float_denominator_progresses()
+    print("[PASS] ⑮ 多批次分母推进（25% → 20%）")
+    test_missing_float_rows_degrades_gracefully()
+    print("[PASS] ⑮b 股本结构缺失降级")
+    test_f10_cache_honors_ttl()
+    print("[PASS] ⑯ 缓存 TTL 1 小时且参数生效")
+    test_unlock_badge_rendered_before_reduction()
+    print("[PASS] ⑰ 解禁徽标排在减持之前")
     print("ALL 限售解禁徽标 TESTS PASS")
 
 

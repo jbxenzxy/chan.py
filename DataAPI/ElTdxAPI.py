@@ -953,22 +953,26 @@ def _fetch_plan_rows(code):
     return list(getattr(resp, "rows", ()) or ())
 
 
-def _f10_cached_fetch(tag, key, fetch, cache):
+def _f10_cached_fetch(tag, key, fetch, cache, ttl=None):
     """7615 F10 通用取数壳：进程缓存 → 熔断 → 重试 1 次 → 原始行。
 
-    tag   : 日志前缀（'股东增减持' / '限售解禁'）
+    tag   : 日志前缀（'股东增减持' / '限售解禁' / '股本结构'）
     key   : 缓存键（mkt+code）
     fetch : () -> list[dict-like]，失败以抛异常表示
-    cache : 调用方持有的 {key: (epoch, rows)}（各数据源独立，TTL 见调用方）
+    cache : 调用方持有的 {key: (epoch, rows)}（各数据源独立）
+    ttl   : 缓存有效期（秒）；None → 沿用 _REDUCTION_CACHE_TTL(24h)。
+            解禁/股本传 _UNLOCK_CACHE_TTL(1h)——盘后新发的公告不该等一天。
 
     失败一律返回 []（不抛）：这些是**展示性**数据（K 线页徽标），拿不到就不显示，
-    不能把主分析路径拖垮。熔断状态是网关级的（_F10_CB_*），两个数据源共用。
+    不能把主分析路径拖垮。熔断状态是网关级的（_F10_CB_*），各数据源共用。
     """
     global _F10_CB_FAILS, _F10_CB_OPEN_UNTIL
     now = time.time()
+    if ttl is None:
+        ttl = _REDUCTION_CACHE_TTL
     with _F10_LOCK:
         cached = cache.get(key)
-        if cached and now - cached[0] < _REDUCTION_CACHE_TTL:
+        if cached and now - cached[0] < ttl:
             return cached[1]
         cb_open = now < _F10_CB_OPEN_UNTIL
     if cb_open:
@@ -1213,6 +1217,12 @@ def get_shareholder_reduction_flag(market, code, today):
 #           `预估` = 按招股书 / 承诺期推算的远期批次（T011 常为上市日）。
 #           两者都保留，展示层对「预估」加标记，避免把推算日期当既成事实。
 _UNLOCK_CACHE = {}             # mkt+code -> (epoch, [原始行])
+# 解禁日历缓存只留 1 小时（减持计划仍是 24h）。理由：解禁公告多在盘后发布，
+# 24h 缓存意味着「早上开过这只票、晚上出新公告」，要等次日同一时刻才看得到；
+# 单只单次 F10 实测 ~130ms，K 线页按需取数，1 小时的重取频率对网关无压力。
+_UNLOCK_CACHE_TTL = 3600
+# 股本结构（取流通股本单位）与解禁日历同源同频，共用一个 TTL。
+_FLOAT_CACHE = {}              # mkt+code -> (epoch, [股本变动行])
 # 提示口径（全部按**自然日**算，与 K 线交易日无关）：
 _UNLOCK_AHEAD_DAYS = 30        # 常规提示：未来 30 天内解禁且占总股本 ≥ 1%
 _UNLOCK_MIN_PCT = 1.0          # 常规提示的占比门槛（占总股本 %）——低于它属噪声
@@ -1231,6 +1241,48 @@ def _fetch_unlock_rows(code):
     if not getattr(resp, "ok", False):
         raise RuntimeError("网关返回 ok=False")
     return list(getattr(resp, "rows", ()) or ())
+
+
+def _fetch_float_rows(code):
+    """取「股本结构」原始行（键 T002 变动日 / T003 总股本 / T004 流通股本 / T005 限售股本）。
+
+    ⚠ 与 restricted 分区的单位不同：**T004 这里是「股」，不是「万股」**
+    （688795 2026-12-07 行 T004=241,906,357，与东财 FREE_SHARES=24190.6357 万股一致）。
+    行按变动日排列，每行 T004 = **该变动日之后**的流通股本；故「解禁前流通股本」
+    取上一条有效行的 T004（本次实现按批次推进累加，见 get_restricted_unlock_flag）。
+    """
+    from eltdx.f10 import F10Client
+    resp = F10Client(timeout=_F10_TIMEOUT).capital_structure(code, "structure")
+    if not getattr(resp, "ok", False):
+        raise RuntimeError("网关返回 ok=False")
+    return list(getattr(resp, "rows", ()) or ())
+
+
+def _f10_shares(v):
+    """F10 「股」单位字段 → int；None / 空串 / 非数字 / ≤0 → None（区别于 _f10_wan 的万股）。"""
+    try:
+        n = float(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return int(round(n)) if n > 0 else None
+
+
+def _current_float_shares(rows, today_d):
+    """从股本结构行取「today 当日或之前最近一次变动后」的流通股本（股）。
+
+    无可用行 / 字段缺失 → None（调用方据此跳过占流通比，不影响总股本口径的判定）。
+    """
+    best = None
+    for item in rows:
+        d = _parse_plan_date(item.get("T002"))
+        if d is None or d > today_d:
+            continue
+        shares = _f10_shares(item.get("T004"))
+        if not shares:
+            continue
+        if best is None or d > best[0]:
+            best = (d, shares)
+    return best[1] if best else None
 
 
 def _f10_wan(v):
@@ -1257,14 +1309,22 @@ def get_restricted_unlock_flag(market, code, today):
     返回：
       {'active': False, 'events': []}  无提示
       {'active': True,
-       'events': [{date_full, date, days, state, pct, shares, status, source}, ...],
+       'events': [{date_full, date, days, state, pct, float_pct, float_shares,
+                   shares, status, source}, ...],
        'max_pct': float|None}
       events 排序 = 先「未解禁」按日近→远，再「已解禁」按日近→远（前端取前 2）。
       state: 'ahead' 未解禁 / 'past' 刚解禁（卖压消化中）。
+      pct       = 解禁股数 / **总股本**（%，主口径，与减持一致、跨股可比）
+      float_pct = 解禁股数 / **解禁前流通股本**（%，冲击强度口径；分母按批次推进，
+                  多批次股票不会都拿今天的流通盘当分母）。股本结构取不到 → None。
 
     与减持徽标的分工：减持 = 已公告的减持计划窗口（股东已获准卖）；
     解禁 = 限售股转为可流通（股东**刚取得**卖的权利）。两者可以都不存在，
     也可能先后出现，故是两个独立标记，不互相替代。
+
+    已知数据源缺口（不在这里兜）：通达信 `restricted` 会缺整批「其他类型/
+    承诺限售」，实测 294 只样本里 6 只完全没有未来批次（占比 17%~31%），
+    详见 Docs/数据源.md；补源需引入东财，属待决策项。
     """
     if market.lower() not in ('sh', 'sz', 'bj'):
         return {"active": False, "events": []}
@@ -1276,7 +1336,8 @@ def get_restricted_unlock_flag(market, code, today):
     if today_d is None:
         return {"active": False, "events": []}
     rows = _f10_cached_fetch("限售解禁", market.lower() + code,
-                             lambda: _fetch_unlock_rows(code), _UNLOCK_CACHE)
+                             lambda: _fetch_unlock_rows(code), _UNLOCK_CACHE,
+                             _UNLOCK_CACHE_TTL)
     buckets = {}          # date -> {wan, total, status, sources}
     for item in rows:
         d = _parse_plan_date(item.get("T003"))
@@ -1300,7 +1361,8 @@ def get_restricted_unlock_flag(market, code, today):
         if src and src not in b["sources"]:
             b["sources"].append(src)
 
-    events = []
+    # 先按「总股本口径」挑出要提示的批次——纯内存判断，不出网。
+    picked = []
     for d, b in buckets.items():
         days = (d - today_d).days
         pct = round(b["wan"] / b["total"] * 100, 2) if (b["wan"] and b["total"]) else None
@@ -1312,20 +1374,55 @@ def get_restricted_unlock_flag(market, code, today):
         else:
             material = ((days <= _UNLOCK_AHEAD_DAYS and pct >= _UNLOCK_MIN_PCT)
                         or (days <= _UNLOCK_BIG_AHEAD_DAYS and pct >= _UNLOCK_BIG_PCT))
-        if not material:
-            continue
+        if material:
+            picked.append((d, days, pct, b))
+    if not picked:
+        return {"active": False, "events": []}
+
+    # 分母基准：today 收盘后的流通股本（「股本结构」分区，**只在真要提示时才取**——
+    # 绝大多数股票没有解禁事件，没必要为它们多打一次网关往返）。
+    # 解禁对股价的冲击强度取决于「流通盘要被放大多少倍」，不是「占总股本多少」：
+    # 688795 的 39.55% 只占四成股本，却让流通盘从 5600 万股变成 24190 万股
+    # （×4.32，占**解禁前流通股** 332%）。总股本口径保留为主口径（与减持一致、
+    # 跨股可比），流通口径作附加信息（float_pct），两者都给。
+    float_rows = _f10_cached_fetch("股本结构", market.lower() + code,
+                                   lambda: _fetch_float_rows(code), _FLOAT_CACHE,
+                                   _UNLOCK_CACHE_TTL)
+    cur_float = _current_float_shares(float_rows, today_d)
+    shares_by_date = {d: (b["wan"] * 10000) for d, b in buckets.items()}
+
+    events = []
+    for d, days, pct, b in picked:
+        shares = int(round(b["wan"] * 10000)) if b["wan"] else None
+        # 该批次「解禁前」的流通股本 = today 的流通股本，按批次时间推进加减：
+        #   today 之后、d 之前的批次还没进 today 的值 → 加上；
+        #   today 及之前、但日期不早于 d 的批次（含 d 当日）已计入 → 减掉。
+        # 这样多批次股票的第二、三批分母会跟着变大，不会把 2027 年那批
+        # 还按今天的流通盘算成夸大比例。
+        float_prev = None
+        if cur_float:
+            delta = 0.0
+            for dd, sh in shares_by_date.items():
+                if today_d < dd < d:
+                    delta += sh
+                elif d <= dd <= today_d:
+                    delta -= sh
+            if cur_float + delta > 0:
+                float_prev = int(round(cur_float + delta))
+        float_pct = (round(shares / float_prev * 100, 1)
+                     if (shares and float_prev) else None)
         events.append({
             "date_full": d.strftime("%Y-%m-%d"),
             "date": d.strftime("%m-%d"),
             "days": days,
             "state": "ahead" if days >= 0 else "past",
             "pct": pct,
-            "shares": int(round(b["wan"] * 10000)) if b["wan"] else None,
+            "float_pct": float_pct,
+            "float_shares": float_prev,
+            "shares": shares,
             "status": b["status"],
             "source": "/".join(b["sources"]),
         })
-    if not events:
-        return {"active": False, "events": []}
     # 先未解禁（近日在前），再刚解禁（近日在前）
     events.sort(key=lambda e: (0, e["days"]) if e["state"] == "ahead" else (1, abs(e["days"])))
     events = events[:4]
