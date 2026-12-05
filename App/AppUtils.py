@@ -189,7 +189,7 @@ def is_index(market, code):
       - sz: 399xxx 深市指数（sz000xxx 为深市股票，如 sz000001 平安银行，非指数）
       - ds: 中证/扩展指数（932xxx 等）
       - hk: hk+指数名（HSTECH/HSI/HSCEI/HSCCI 等字母代码；数字代码为个股）
-      - bj: 北交所股票，非指数
+      - bj: 899xxx 北交所指数（899050 北证50）；8xxxxx/4xxxxx 为北交所个股
     前端灰化「成分股」只认此结果，不再靠 code 正则自行推断。
 
     市场集合与 `STOCK_MARKETS` 必须一致（股票页可选中的市场）—— 改这里就要一起看
@@ -205,6 +205,12 @@ def is_index(market, code):
         return True
     if market == "hk":
         return not code.isdigit()  # hk 字母代码=指数名
+    if market == "bj":
+        # 899xxx 是北交所**指数**（899050 北证50，唯一在用的一段）；
+        # 8xxxxx / 4xxxxx 才是北交所个股。此前这里直接 return False，
+        # 把 899050 当个股送去取数，PE/PB BAND 按钮不灰化但后端必然报
+        # 「估值序列为空」—— 用户会误判成数据故障。
+        return code.startswith("899")
     return False
 
 

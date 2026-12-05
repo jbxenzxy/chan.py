@@ -5808,7 +5808,15 @@
             // 与 panels 的差别：本按钮**不要求日K** —— 数据本身是固定窗口
             // （10Y 日频）的估值序列，跟当前看的是哪根周期无关。
             var isIndex = !!(chartData && chartData.meta && chartData.meta.is_index);
-            return { scan: stock, panels: stock && currentFreq === "d", pepb: stock && !isIndex };
+            var market = (chartData && chartData.meta && chartData.meta.market) || "";
+            // PE/PB Band 从 v1.6 起**不再按 is_index 灰化**：中证/上证/北证50 族指数
+            // 有官方 PE 日频（后端走中证官网），只有深证系/国证系/板块指数没有源。
+            // 那是「族群级」判定，SSOT 在 App.AppPEPB._index_pe_source —— 前端**不复制**，
+            // 由后端给族级拒绝文案，面板里显示。这里只灰掉整个没有估值源的港股。
+            // 与 panels 的差别仍然成立：本按钮**不要求日K**（数据是固定窗口的日频
+            // 估值序列，跟当前看的是哪根 K 线周期无关）。
+            return { scan: stock, panels: stock && currentFreq === "d",
+                     pepb: stock && market !== "hk", is_index: isIndex };
         }
 
         function syncDataBtnState(isFutures) {
@@ -5834,14 +5842,17 @@
                 margin.title = av.panels ? "两融余额（全A股沪深北三市）"
                                          : "两融余额（仅股票日K可用）";
             }
-            // 「PE/PB BAND」的可用性与 panels **不同源**：它吃的是日频估值序列
-            // （面板内可选 5Y / 10Y，默认 10Y），与当前 K 线周期无关，所以只要求
-            // 「A股个股」（指数页灰化；数据源只有指数当日估值快照，没有日频历史序列）。
+            // 「PE/PB BAND」的可用性：A 股个股与 A 股指数都开（数据是日频估值序列，
+            // 面板内可选 5Y / 10Y，默认 10Y，与当前 K 线周期无关）；港股灰化
+            // （没有任何估值源）。指数族群的差异（深证/国证/板块无源、指数无 PB）
+            // 由后端给明确文案 + 面板内 PB 签置灰，前端不推一遍规则。
             var pepb = document.getElementById("btn-pepb");
             if (pepb) {
                 pepb.disabled = !av.pepb;
-                pepb.title = av.pepb ? "PE/PB Band（个股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"
-                                     : "PE/PB Band（仅 A 股个股可用，指数不支持）";
+                pepb.title = av.pepb
+                    ? (av.is_index ? "PE-Band（指数 · 日频，中证/上证/北证50 有官方 PE；官方无 PB）"
+                                   : "PE/PB Band（个股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）")
+                    : "PE/PB Band（仅 A 股可用，港股 / 期货不支持）";
             }
             // 不可用即关面板：否则切到指数 / 期货后，面板会留着上一只个股的曲线
             if (!av.pepb && typeof closePepbPanel === "function") closePepbPanel();
@@ -10429,6 +10440,10 @@
         var _pepbWindow = "10Y";       // 当前统计窗口：'5Y' | '10Y'（默认 10Y）
         var _pepbCache = {};           // "sh600519|pe|10Y" -> 后端返回体（会话内，最多 12 条）
         var _PEB_CACHE_MAX = 12;
+        // 当前标的下各切换签是否可点。指数只有 PE（官方无 PB 日频）→ pb 置灰。
+        // 判据来自后端 meta.is_index（页面级 SSOT）+ 返回体的 pb_available，
+        // 前端不按代码段自行推断「这是哪一族指数」。
+        var _pepbKindEnabled = { pe: true, pb: true };
 
         // 带线颜色：从「历史高位」到「历史低位」由暖到冷，与站内红涨绿跌不冲突
         // （这里表达的是**估值水位**，不是涨跌，故不用红绿二色对立）
@@ -10456,9 +10471,9 @@
             // 前端缓存保留：重开面板不必再走一次网络（后端缓存 300s 内也会命中）
         };
 
-        window.switchPepbKind = function(kind) {
-            if (kind !== "pe" && kind !== "pb") return;
-            if (kind === _pepbKind) return;
+        // 只更新切换签的**外观**（active / 标题 / 统计栏文案），不触发取数。
+        // 取数由调用方决定（用户点签 → 取数；切标的 → 取数）。
+        function pepbApplyKind(kind) {
             _pepbKind = kind;
             var tp = document.getElementById("pepb-tab-pe");
             var tb = document.getElementById("pepb-tab-pb");
@@ -10468,6 +10483,25 @@
             if (title) title.textContent = kind === "pe" ? "PE-Band" : "PB-Band";
             var lc = document.getElementById("pepb-l-current");
             if (lc) lc.textContent = kind === "pe" ? "当前 PE" : "当前 PB";
+        }
+
+        // PB 签可用性：指数没有官方 PB 日频 → 置灰并说明原因（不是「加载失败」）。
+        function setPepbPbEnabled(ok) {
+            _pepbKindEnabled.pb = !!ok;
+            var tb = document.getElementById("pepb-tab-pb");
+            if (!tb) return;
+            tb.disabled = !ok;
+            tb.title = ok ? "PB-Band（PB-MRQ：分母为最新报告期净资产）"
+                          : "PB-Band 不可用：指数没有官方 PB 日频序列（中证指数公司只公开 PE，PB 仅当日快照）";
+        }
+
+        window.switchPepbKind = function(kind) {
+            if (kind !== "pe" && kind !== "pb") return;
+            if (kind === _pepbKind) return;
+            // 灰化的签不响应（按钮 disabled 已挡一次，这里再兜一次：
+            // 键盘 / 脚本触发时 disabled 挡不住）
+            if (!_pepbKindEnabled[kind]) return;
+            pepbApplyKind(kind);
             loadPepbData();   // 命中前端缓存则只重绘，零延迟
         };
 
@@ -10502,6 +10536,20 @@
                 var c = canvas.getContext("2d");
                 c.clearRect(0, 0, canvas.width, canvas.height);
             }
+            // 空态必须把**上一次**的统计栏与图注一并清掉：切到不支持的标的
+            // （如深证成指、或取数失败的票）时，否则面板里会留着上一只票的
+            // 「当前 PE / 区间最低 / 图注」，与「加载失败」文案并存 ——
+            // 用户会把旧数字读成新标的的估值。
+            ["pepb-current", "pepb-min", "pepb-max", "pepb-pct"].forEach(function(id) {
+                var el = document.getElementById(id);
+                if (!el) return;
+                el.textContent = "--";
+                if (id === "pepb-pct") el.style.color = "#a8b2d1";
+            });
+            var noteMain = document.getElementById("pepb-note-main");
+            if (noteMain) noteMain.textContent = "";
+            var noteDrop = document.getElementById("pepb-note-drop");
+            if (noteDrop) { noteDrop.textContent = ""; noteDrop.style.display = "none"; }
         }
 
         function loadPepbData() {
@@ -10514,10 +10562,10 @@
                 pepbShowEmpty("期货不适用 PE/PB Band");
                 return;
             }
-            if (meta.is_index) {
-                pepbShowEmpty("指数不支持 PE/PB Band（数据源只有指数当日估值快照，没有日频历史序列）");
-                return;
-            }
+            // 指数：官方只有 PE，PB 签置灰。若面板此刻还停在上一只个股的 PB，
+            // 先退回 PE —— 否则会拿 indexCode 去请求一个必然被拒的 kind。
+            setPepbPbEnabled(!meta.is_index);
+            if (meta.is_index && _pepbKind === "pb") pepbApplyKind("pe");
             var market = meta.market || "";
             var symbol = meta.symbol || "";
             var code = symbol.indexOf(market) === 0 ? symbol.slice(market.length) : symbol;
@@ -10745,20 +10793,38 @@
                 //   错的：TTM 是流量、MRQ 是时点存量，两者不是同一件事（曾写错过）。
                 var caliber = isPe ? "Wind 财务匹配规则 = TTM，非盈利预测"
                                    : "分母 = 最新报告期净资产 MRQ，非盈利预测";
+                var idx = (data.is_index === true);
+                // 指数与个股只在「分子分母从哪来」上不同 —— 图注也必须分叉：
+                // 指数用官方点位（与官方 PE 同源同日），且**没有**报告期台阶。
+                var priceLabel = idx ? "价格 = 官方点位" : "价格 = 不复权收盘";
+                // 数据不足窗口：按全部显示，但必须写明「请求多久 / 实际多久」，
+                // 否则用户会以为图上就是满 10 年（次新股 688981 只有 6.4 年、
+                // 科创50 官方 PE 从 2020-07 起、北证50 从 2022-11 起）。
+                var cov = data.coverage || null;
+                var span = (_pepbWindow) + " 日频 " + stats.days + " 点（"
+                    + stats.start_date + " ~ " + stats.end_date + "）";
+                if (cov && cov.truncated) {
+                    span = "请求 " + (_pepbWindow) + "，但数据自 " + cov.actual_start + " 起、实际 "
+                        + Number(cov.actual_years).toFixed(2) + " 年 " + stats.days + " 点（"
+                        + stats.start_date + " ~ " + stats.end_date + "），按全部显示";
+                }
                 var txt = "口径：" + (data.indicator || (isPe ? "PE(TTM)" : "PB(MRQ)"))
-                    + "（" + caliber + "）· " + (_pepbWindow) + " 日频 " + stats.days + " 点（"
-                    + stats.start_date + " ~ " + stats.end_date + "）· 价格 = 不复权收盘"
+                    + "（" + caliber + "）· " + span
+                    + " · " + priceLabel
                     + " · 带线 = 隐含" + denomLabel + "(" + fmtV(stats.current_denom) + ") × 5 档倍数（区间最低起、以区间中位数为中线、五档等距）"
-                    + " · 台阶来自报告期期末切换分母（数据源口径，非披露日；未平滑）";
+                    + (idx ? " · 指数 PE = 中证指数公司官方加权滚动市盈率（点位与估值同源同日）"
+                           : " · 台阶来自报告期期末切换分母（数据源口径，非披露日；未平滑）");
                 // 剔除项单独渲染成红色：它是「图上为什么有个洞」的唯一解释，
                 // 混在灰色正文里会被跳过。两段都用 textContent（不用 innerHTML），
                 // 内容只有后端算出的整数天数，不存在注入面。
+                // 措辞由后端给（dropped_reason）：个股「亏损/无价」、指数「无估值」。
                 var main = document.getElementById("pepb-note-main");
                 var drop = document.getElementById("pepb-note-drop");
                 if (main) main.textContent = txt;
                 if (drop) {
                     if (stats.dropped) {
-                        drop.textContent = " · 剔除亏损/无价 " + stats.dropped + " 天";
+                        drop.textContent = " · 剔除" + (stats.dropped_reason || "亏损/无价")
+                            + " " + stats.dropped + " 天";
                         drop.style.display = "";
                     } else {
                         drop.textContent = "";

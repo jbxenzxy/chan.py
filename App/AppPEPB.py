@@ -1,11 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-App/AppPEPB.py —— PE/PB Band 功能域（个股）
+App/AppPEPB.py —— PE/PB Band 功能域（个股 + 中证系指数）
 =========================================================================
-点击页面右上角「PE/PB BAND」按钮后的操作：对**当前页面的 A 股个股标的**取
-近 10 年日频估值序列 + 同日收盘价，反算隐含分母，画出 PE-Band / PB-Band。
+点击页面右上角「PE/PB BAND」按钮后的操作：对**当前页面的 A 股标的**取
+近 10 年日频估值序列 + 同日收盘价/点位，反算隐含分母，画出 PE-Band / PB-Band。
 
-数据源（在线，无本地兜底）：
+两类标的、两条取数链，画法与统计完全共用：
+  - **个股**（sh/sz/bj 的 6 位股票代码）：估值走 eltdx 7615 F10、价格走 eltdx
+    7709 日线；PE(TTM) 与 PB(MRQ) **都有**日频历史。
+  - **指数**（中证/上证/北证50 族）：估值与点位都走中证指数公司官网
+    `perf/index-perf`（同源同日，无需对齐）；**只有 PE（官方滚动市盈率）**，
+    无 PB 日频 —— 指数版的 PB 签在面板里置灰、后端也直接拒绝（见 `call_pepb`）。
+    深证系（sz 399xxx）与通达信板块指数（sh 88xxxx/99xxxx）无源，按族拒绝
+    （见 `_index_pe_source`）。
+
+个股数据源（在线，无本地兜底）：
   - 估值序列：eltdx 7615 F10（TQLEX，HTTP POST）`F10Client.stock_pepb_percentile`，
     底层 Entry ``HQServ.hq_nlp_gpsj``、ReqId ``200124``。
     参数 ``indicator`` 0=PE(TTM) / 1=PB(MRQ)，``window`` 1Y/3Y/5Y/10Y，
@@ -13,6 +22,29 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股）
     ``N002`` 指标值；``t1`` 给区间统计 TotalNum / Min / Mid。
   - 价格：eltdx 7709 行情通道 `TdxClient.bars.get(period="day", adjust=None)`，
     **不复权**原始收盘价。
+
+指数数据源（在线，无本地兜底）：
+  - 一个请求同时给点位与估值：``GET perf/index-perf?indexCode=&startDate=&endDate=``，
+    每行 ``tradeDate`` / ``close``（点位）/ ``peg``（**滚动市盈率，不是 PEG**）。
+    交叉验证：000300 在 20261204 本接口 ``peg=13.13``，与同日
+    ``data-service/indexValuation`` 的 ``peg`` 逐位相同（同表 ``pe`` 静态口径
+    13.82 > peg，符合盈利增长方向）。
+  - 响应里**没有 PB**，且 ``indexValuation`` 只给当日 8 只快照、任何日期参数都
+    无效（``date`` / ``tradeDate`` / ``searchDate`` 四种写法实测全部忽略）⇒
+    指数版只有 PE 一条链。
+  - 年轻指数会在 startDate 位置插一行**基点占位**（``close=1000``、``peg=null``），
+    真实数据从基日才开始；``peg`` 缺失行一律剔除，``start_date`` 自然落到官方
+    PE 首日：科创50 = 2020/07/06（基日 2019-12-31）、北证50 = 2022/11/21
+    （基日 2022-04-29）、中证2000 = 2023/06/13（点位回溯到 2016）。
+
+## 数据不足窗口（个股与指数同一口径）
+用户请求 10Y / 5Y 只是**上限**，取到什么算什么，**不补、不假装**：
+  - 个股：次新股上市不满 10 年（688981 请求 10Y → 1550 点、起点 2020/07/16）；
+  - 指数：官方 PE 晚于窗口起点（科创50 只有 2020/07/06 起、中证2000 只有
+    2023/06/13 起）。
+返回体里 ``coverage`` 如实写「请求几年 / 实际从哪天起 / 实际几年 / 是否被截短」，
+前端图注据此写成「请求 10Y 但数据自 X 起，实际 N.NN 年，按全部显示」——
+否则用户会以为图上就是满 10 年。
 
 ## 估值口径（对应 Wind「财务匹配规则」）
 本模块用的是 **PE(TTM) / PB(MRQ)**，都**不是**「盈利预测」档 —— 但两者的分母
@@ -50,15 +82,20 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股）
      这是真实口径，Wind 图上也一样。此前指数版做过「台阶转 6 周斜坡」，那是
      因为原取数是 13 个年频稀锚点（采样不足），与这里「日频估值 + 真实台阶」
      是两回事，不要混用。
+     **指数没有台阶**：官方加权 PE 每日随成分调整与盈利滚动连续微变，所以指数
+     版图注不写「台阶/报告期」那句（两版图注由 ``is_index`` 分叉，不是同一句话
+     套两种标的）。
   4. PE ≤ 0（亏损期）的交易日**剔除**：负 PE 无法定义价格轴上的带线，留着
      只会把 min 拉到负数、把整条带压扁。剔除点在返回里用 ``dropped`` 计数
-     留痕，前端图注说明「亏损期不参与」。
+     留痕，前端图注说明「亏损期不参与」。指数侧同一位置剔的是「官方当期没给
+     PE」的日子（``dropped_reason = 无估值``），计数含义一致、文案分叉。
 
 ## 复权口径（关键，别改）
 价格必须用**不复权**收盘。``value`` 是「当时实际价 ÷ 当时已披露分母」，
 若把价格换成前复权，除权日之前的价格被人为压低、之后不变，而分母不变 ⇒
 每个除权点都会凭空多出一级台阶，隐含分母在除权日跳变、带线与价格错位。
-这与指数不同：指数无分红除权，此前指数版用原始点位即可，不存在该问题。
+指数侧不存在这件事：指数无分红除权，用的是官方**点位**（与官方 PE 同源同日），
+天然满足「分子分母同口径」。
 
 ## 缓存
 模块级进程内 TTL 缓存（``_CACHE``，默认 300s、上限 8 条）：一次取数实测约
@@ -74,6 +111,7 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股）
 """
 import math
 import time
+from datetime import date, datetime, timedelta
 
 from App.AppErrors import DataFetchError
 from App.AppLog import get_logger
@@ -91,6 +129,23 @@ _BARS_TIMEOUT_SEC = 8.0
 # eltdx 仅服务 A 股个股（7709 的 Market 枚举只有 SZ/SH/BJ；港股 F10 另走 hk_*）
 _ELTDX_MARKETS = ("sh", "sz", "bj")
 
+# 指数市场白名单：比个股多一个 ds —— ds 段只有指数（中证扩展指数 932xxx 等），
+# 但 eltdx 的估值序列不认它，所以它不在上面的个股白名单里。
+_INDEX_MARKETS = ("sh", "sz", "bj", "ds")
+
+# 中证指数公司官网「指数行情」接口：同一响应同时给点位与滚动市盈率，
+# 不需要像个股那样把两个源按日期对齐。
+_INDEX_PERF_URL = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
+_INDEX_TIMEOUT_SEC = 15.0
+# 字段名是 peg，但语义是**滚动市盈率**（不是 PEG 增速调整）—— 见模块 docstring 的
+# 交叉验证；写成常量是为了让「换字段」这件事只有一个落点。
+_INDEX_PE_FIELD = "peg"
+_INDEX_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"),
+    "Referer": "https://www.csindex.com.cn/",
+}
+
 # 指标 → eltdx indicator 参数；同时也是对外 kind 的白名单
 _KIND_TO_INDICATOR = {"pe": "0", "pb": "1"}
 _KIND_LABEL = {"pe": "PE(TTM)", "pb": "PB(MRQ)"}
@@ -98,6 +153,12 @@ _KIND_LABEL = {"pe": "PE(TTM)", "pb": "PB(MRQ)"}
 # 窗口：用户定版默认 10Y（接口上限就是 10Y，更早的历史拿不到）
 _WINDOW = "10Y"
 _WINDOWS = ("1Y", "3Y", "5Y", "10Y")
+_WINDOW_YEARS = {"1Y": 1, "3Y": 3, "5Y": 5, "10Y": 10}
+
+# 「数据不足窗口」的容差：请求 10Y 时实测起点比末点早 10 年 ± 1 个交易日，
+# 超过 30 天还没到窗口起点，就是数据真短于窗口（次新股 / 指数基点或官方 PE 晚于
+# 窗口起点）—— 此时按数据起点起**全部显示**，并在 coverage 里如实标注。
+_TRUNC_TOL_DAYS = 30
 
 # 单页 1000 是实测上限（2000 起服务端返回结构异常，eltdx 抛 IndexError）
 _PAGE_SIZE = 1000
@@ -216,6 +277,135 @@ def _fetch_close_map(symbol: str):
     return close_map
 
 
+def _index_pe_source(market: str, code: str):
+    """A 股指数 → 官方 PE 日频可不可得（**族级判定，先于取数**）。
+
+    返回 ``(source, reason)``：可得时 ``("csindex", None)``，否则 ``(None, 原因)``。
+    用族级判定而不是「发一次请求看 data 是否为空」的原因：深证系与板块族本来就
+    **没有**公开接口，先发请求会把「这一族没有源」误报成「取数失败」，还会让
+    拒绝路径依赖网络（离线 / 单测直接挂），错误文案也说不到点子上。
+
+    - 可得：``sh 000xxx``（上证综指/上证50/上证180/科创50，以及沪深300/中证500/
+      中证1000/中证全指等在中证代码段里的指数）、``ds 9xxxxx``（中证扩展指数，
+      如 932000 中证2000 在软件里是 ds932000）、``bj 899xxx``（北证50）。
+    - 不可得：``sz 399xxx``（深证成指/创业板指/国证2000/国证A指）—— 实测
+      ``perf/index-perf`` 对 399001/399006/399303/399317 一律返回 ``data:[]``，
+      国证官网指数页无估值 tab；``sh 88xxxx / 99xxxx``（通达信自建板块指数）
+      同样无源。
+    """
+    if market == "sh":
+        if code.startswith("000"):
+            return "csindex", None
+        return None, (
+            f"{code} 是通达信自建板块指数（88xxxx/99xxxx），没有公开的 PE 日频序列；"
+            "中证指数公司只对 sh 000xxx 段（上证/中证系列）提供")
+    if market in ("ds", "bj"):
+        return "csindex", None
+    if market == "sz":
+        return None, (
+            f"{code} 属于深证系/国证系（sz 399xxx），官方无 PE 日频序列：中证指数"
+            "公司接口返回空、国证官网指数页不提供估值历史")
+    return None, f"{market.upper()} 指数没有可用的 PE 日频序列"
+
+
+def _index_http_get(params):
+    """调中证 index-perf 并返回 JSON（单独成函数：便于单测打桩，不联网）。"""
+    import requests
+
+    resp = requests.get(_INDEX_PERF_URL, params=params, headers=_INDEX_HEADERS,
+                        timeout=_INDEX_TIMEOUT_SEC)
+    if resp.status_code != 200:
+        raise DataFetchError(
+            f"中证指数行情接口返回 HTTP {resp.status_code}（indexCode={params.get('indexCode')}）")
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise DataFetchError(f"中证指数行情接口返回非 JSON：{exc}") from exc
+
+
+def _fetch_index_series(market: str, code: str, window: str):
+    """拉指数的官方 PE + 点位日频序列 → ([(YYYY-MM-DD, close, pe), ...], dropped)。
+
+    - 同源同日：``close``（点位）与 ``peg``（滚动市盈率）来自**同一个响应**，
+      不存在「估值与价格差一天」的对齐问题（个股的 F10 + 7709 是两源才要对齐）。
+    - ``peg`` 缺失 / ≤ 0 的行剔除并计数（``dropped``）：既包括年轻指数的基点
+      占位行（``close=1000``、``peg=null``），也包括官方 PE 尚未覆盖的历史段。
+    - 只请求窗口区间（末点 = 今天，起点 = 今天 - N 年）；数据不足 N 年时接口
+      自然少给，**不补数**，由 ``_coverage`` 如实标注。
+    """
+    years = _WINDOW_YEARS[window]
+    today = date.today()
+    try:
+        start = today.replace(year=today.year - years)
+    except ValueError:          # 2/29 —— 目标年没有这一天，退到 2/28
+        start = today.replace(year=today.year - years, day=28)
+
+    payload = _index_http_get({
+        "indexCode": code,
+        "startDate": start.strftime("%Y%m%d"),
+        "endDate": today.strftime("%Y%m%d"),
+    })
+    if not isinstance(payload, dict):
+        raise DataFetchError(f"中证指数行情接口返回结构异常（{code}）")
+    rows = payload.get("data") or []
+
+    parsed, dropped = [], 0
+    for row in rows:
+        if not isinstance(row, dict):
+            dropped += 1
+            continue
+        date_iso = _norm_date(row.get("tradeDate"))
+        if len(date_iso) != 10:
+            dropped += 1
+            continue
+        try:
+            close = float(row.get("close"))
+            pe = float(row.get(_INDEX_PE_FIELD))
+        except (TypeError, ValueError):
+            # peg 为 null（未披露 / 基点占位行）走这里
+            dropped += 1
+            continue
+        if not (math.isfinite(close) and close > 0
+                and math.isfinite(pe) and pe > 0):
+            dropped += 1
+            continue
+        parsed.append((date_iso, close, pe))
+
+    # 同日重复只留最后一条（分页/重复行防护，与个股侧同一策略）
+    dedup = {}
+    for date_iso, close, pe in sorted(parsed):
+        dedup[date_iso] = (close, pe)
+    series = [(d, c, p) for d, (c, p) in sorted(dedup.items())]
+
+    if not series:
+        raise DataFetchError(
+            f"{code} 在 {window} 窗口内没有官方 PE 日频序列（中证接口返回 "
+            f"{len(rows)} 行、全部无可用的 {_INDEX_PE_FIELD}）")
+    if dropped:
+        log.warning("[PE/PB Band] 指数 %s 剔除 %d 行（无 peg / 基点占位 / 非法值）",
+                    code, dropped)
+    return series, dropped
+
+
+def _coverage(dates, window: str):
+    """请求窗口 vs 实际覆盖（用户口径：数据不足窗口按全部显示，但要说清）。"""
+    years = _WINDOW_YEARS.get(window, 0)
+    end = datetime.strptime(dates[-1], "%Y-%m-%d").date()
+    actual_start = datetime.strptime(dates[0], "%Y-%m-%d").date()
+    try:
+        req_start = end.replace(year=end.year - years)
+    except ValueError:
+        req_start = end.replace(year=end.year - years, day=28)
+    return {
+        "requested": window,
+        "requested_years": years,
+        "requested_start": req_start.strftime("%Y/%m/%d"),
+        "actual_start": dates[0].replace("-", "/"),
+        "actual_years": round((end - actual_start).days / 365.25, 2),
+        "truncated": actual_start > req_start + timedelta(days=_TRUNC_TOL_DAYS),
+    }
+
+
 def _band_mults(values):
     """窗口估值 → 5 档倍数（Wind PE-Band 口径：E=区间最低、C=区间中位数、五档等距）。
 
@@ -243,35 +433,18 @@ def _band_mults(values):
     return [round(value_min + i * step, 4) for i in range(_BAND_COUNT)]
 
 
-def _build_payload(market: str, code: str, kind: str, window: str):
-    """取数 + 对齐 + 反算隐含分母 + 算统计，返回可直接下发的 dict。"""
-    indicator = _KIND_TO_INDICATOR[kind]
-    label = _KIND_LABEL[kind]
-    symbol = market + code
+def _finish_payload(market: str, code: str, kind: str, window: str,
+                    dates, closes, values, denoms, dropped: int,
+                    is_index: bool, source: str, dropped_reason: str,
+                    empty_error: str):
+    """两条取数链的公共收口：分档 + 统计 + 对外字段。
 
-    raw_series = _fetch_valuation_series(code, indicator, window)
-    close_map = _fetch_close_map(symbol)
-
-    dates, closes, values, denoms = [], [], [], []
-    dropped = 0
-    for date_iso, value in raw_series:
-        close = close_map.get(date_iso)
-        if close is None or not math.isfinite(close) or close <= 0:
-            dropped += 1
-            continue
-        # 估值 ≤ 0：亏损期 PE 无意义（PB 极少为负，同样剔除）
-        if not math.isfinite(value) or value <= 0:
-            dropped += 1
-            continue
-        dates.append(date_iso)
-        closes.append(round(close, 2))
-        values.append(round(value, 4))
-        denoms.append(round(close / value, 6))
-
+    个股与指数只在「怎么拿到 dates/closes/values」上不同，画在图上之后完全一样
+    （同一个 ``_band_mults``、同一套 stats），所以收口必须只有一处 —— 分成两份
+    实现的话，日后改口径必然改漏一边。
+    """
     if not dates:
-        raise DataFetchError(
-            f"{symbol} 在 {window} 窗口内没有可用的 {label} 序列"
-            f"（剔除 {dropped} 个无价/非正值交易日）")
+        raise DataFetchError(empty_error)
 
     value_min = min(values)
     value_max = max(values)
@@ -283,14 +456,21 @@ def _build_payload(market: str, code: str, kind: str, window: str):
     current_value = values[-1]
     span = value_max - value_min
 
-    result = {
-        "symbol": symbol,
+    return {
+        "symbol": market + code,
         "market": market,
         "code": code,
         "kind": kind,
-        "indicator": label,
+        "indicator": _KIND_LABEL[kind],
         "window": window,
         "frequency": "daily",
+        # 标的类型 + 取数链 + 指数有没有 PB：前端图注按 is_index 分叉（价格=官方
+        # 点位 vs 不复权收盘、指数无台阶说明），PB 签按 pb_available 置灰。
+        "is_index": bool(is_index),
+        "source": source,
+        "pb_available": not is_index,
+        # 请求窗口 vs 实际覆盖：数据不足窗口时「按全部显示」，但必须如实标注
+        "coverage": _coverage(dates, window),
         # 全站 K 线日期契约是斜杠格式，横轴直接对齐
         "dates": [d.replace("-", "/") for d in dates],
         "close": closes,
@@ -312,9 +492,61 @@ def _build_payload(market: str, code: str, kind: str, window: str):
             "start_date": dates[0].replace("-", "/"),
             "end_date": dates[-1].replace("-", "/"),
             "dropped": dropped,
+            # 红色剔除提示的措辞也由后端给：个股是「亏损/无价」，指数是「无估值」
+            # （指数不会亏损，缺的是官方当期没给 PE 的日子）—— 前端不拼业务词。
+            "dropped_reason": dropped_reason,
         },
     }
-    return result
+
+
+def _build_payload(market: str, code: str, kind: str, window: str):
+    """个股：F10 估值序列 + 7709 日线按日期对齐 + 反算隐含分母 + 算统计。"""
+    symbol = market + code
+    label = _KIND_LABEL[kind]
+
+    raw_series = _fetch_valuation_series(code, _KIND_TO_INDICATOR[kind], window)
+    close_map = _fetch_close_map(symbol)
+
+    dates, closes, values, denoms = [], [], [], []
+    dropped = 0
+    for date_iso, value in raw_series:
+        close = close_map.get(date_iso)
+        if close is None or not math.isfinite(close) or close <= 0:
+            dropped += 1
+            continue
+        # 估值 ≤ 0：亏损期 PE 无意义（PB 极少为负，同样剔除）
+        if not math.isfinite(value) or value <= 0:
+            dropped += 1
+            continue
+        dates.append(date_iso)
+        closes.append(round(close, 2))
+        values.append(round(value, 4))
+        denoms.append(round(close / value, 6))
+
+    return _finish_payload(
+        market, code, kind, window, dates, closes, values, denoms, dropped,
+        is_index=False, source="eltdx", dropped_reason="亏损/无价",
+        empty_error=(f"{symbol} 在 {window} 窗口内没有可用的 {label} 序列"
+                     f"（剔除 {dropped} 个无价/非正值交易日）"))
+
+
+def _build_index_payload(market: str, code: str, kind: str, window: str):
+    """指数：官方 PE + 点位（同源同日）+ 反算隐含分母 + 算统计。
+
+    ``denom = 点位 / 滚动市盈率`` 的含义是「点位里的每单位盈利」，与个股的
+    ``close / PE`` = EPS 同构，所以带线 ``mult × denom`` 落在同一根价格轴上。
+    """
+    series, dropped = _fetch_index_series(market, code, window)
+    dates = [d for d, _c, _p in series]
+    closes = [round(c, 2) for _d, c, _p in series]
+    values = [round(p, 4) for _d, _c, p in series]
+    denoms = [round(c / p, 6) for _d, c, p in series]
+
+    return _finish_payload(
+        market, code, kind, window, dates, closes, values, denoms, dropped,
+        is_index=True, source="csindex", dropped_reason="无估值",
+        empty_error=(f"{code} 在 {window} 窗口内没有官方 PE 日频序列"
+                     f"（剔除 {dropped} 行无估值数据）"))
 
 
 def _cache_get(key):
@@ -345,13 +577,16 @@ def clear_cache():
 def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
     """PE/PB Band 数据（同步入口，REST 路由经 run_in_threadpool 调用）。
 
-    - market/code 来自页面标的（``meta.market`` / ``meta.symbol``），**指数一律拒绝**：
-      页面级判定 SSOT 是 `App.AppUtils.is_index`，这里第二次校验，防止前端灰化
-      失效时把指数送进来 —— eltdx 的估值序列接口对指数返回空（``TotalNum=0``），
-      不拦住会得到一个「取数失败」的误导性报错。
+    - market/code 来自页面标的（``meta.market`` / ``meta.symbol``）。是不是指数由
+      `App.AppUtils.is_index`（页面级 SSOT）判定，这里**按判定结果走两条链**：
+      个股 → eltdx（PE 与 PB 都有日频）；指数 → 中证官网（**只有 PE**）。
+    - 指数侧的三道拒绝都在**取数之前**，所以都零网络开销、离线也报得准：
+      ① 市场不在 A 股（如 hk HSI）；② 族群本身无源（sz 399xxx / sh 88xxxx/99xxxx，
+      见 `_index_pe_source`）；③ kind='pb'（官方无 PB 日频）。
     - kind: 'pe' / 'pb'
-    - window: 1Y / 3Y / 5Y / 10Y（默认 10Y，接口上限）
-    - 返回见 `_build_payload`；取数失败抛 DataFetchError
+    - window: 1Y / 3Y / 5Y / 10Y（默认 10Y，接口上限）。数据不足窗口时按数据起点起
+      **全部显示**，`coverage.truncated` 标注截短，前端图注照实写。
+    - 返回见 `_finish_payload`；取数失败抛 DataFetchError
     """
     from App.AppUtils import is_index
 
@@ -364,17 +599,28 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
         raise DataFetchError(f"未知指标类型: {kind}（仅支持 pe / pb）")
     if window not in _WINDOWS:
         raise DataFetchError(f"未知窗口: {window}（仅支持 {'/'.join(_WINDOWS)}）")
-    # 市场先于代码长度判：hk 是 5 位字母/数字代码，先判长度会得到
-    # 「代码格式非法」这种与真实原因（不支持港股）不符的报错。
-    if market not in _ELTDX_MARKETS:
+
+    is_idx = bool(is_index(market, code))
+    # 市场先于代码长度判：hk 是 5 位字母/数字代码，先判长度会得到「代码格式非法」
+    # 这种与真实原因（不支持港股）不符的报错。个股与指数的市场白名单不同：
+    # ds 段只有指数（中证扩展指数），个股白名单里不能有它。
+    allowed = _INDEX_MARKETS if is_idx else _ELTDX_MARKETS
+    if market not in allowed:
         raise DataFetchError(
-            f"暂不支持 {market.upper() or '未知'} 市场（仅 A 股个股：沪深京）")
+            f"暂不支持 {market.upper() or '未知'} {'指数' if is_idx else '市场'}"
+            f"（仅 A 股{'指数' if is_idx else '个股：沪深京'}）")
     if len(code) != 6 or not code.isdigit():
         raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
-    if is_index(market, code):
-        raise DataFetchError(
-            "指数不支持 PE/PB Band：数据源没有「指数层面的 PE/PB 日频历史序列」，"
-            "仅提供当日估值快照（PE-TTM/PB-MRQ），画不出历史通道")
+
+    source = "eltdx"
+    if is_idx:
+        source, why = _index_pe_source(market, code)
+        if source is None:
+            raise DataFetchError(why)
+        if kind == "pb":
+            raise DataFetchError(
+                "指数不支持 PB-Band：中证指数公司只公开 PE（滚动市盈率）日频序列，"
+                "PB 只有当日快照，画不出历史通道")
 
     key = (market, code, kind, window)
     cached = _cache_get(key)
@@ -383,10 +629,11 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
         return cached
 
     t0 = time.time()
-    payload = _build_payload(market, code, kind, window)
+    builder = _build_index_payload if is_idx else _build_payload
+    payload = builder(market, code, kind, window)
     _cache_put(key, payload)
-    log.info("[PE/PB Band] %s%s %s %s：%d 点（%s ~ %s），剔除 %d，耗时 %.2fs",
-             market, code, _KIND_LABEL[kind], window,
+    log.info("[PE/PB Band] %s%s [%s] %s %s：%d 点（%s ~ %s），剔除 %d，耗时 %.2fs",
+             market, code, payload["source"], _KIND_LABEL[kind], window,
              payload["stats"]["days"], payload["stats"]["start_date"],
              payload["stats"]["end_date"], payload["stats"]["dropped"],
              time.time() - t0)

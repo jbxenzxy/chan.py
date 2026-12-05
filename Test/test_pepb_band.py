@@ -2,8 +2,8 @@
 """
 PE/PB Band（App/AppPEPB.py）行为护栏
 =====================================================================
-覆盖 call_pepb 的核心行为（数据源 = eltdx 7615 F10 估值序列
-PE-TTM/PB-MRQ 日频 + 7709 日线不复权收盘）：
+覆盖 call_pepb 的核心行为（个股 = eltdx 7615 F10 估值序列 PE-TTM/PB-MRQ 日频
++ 7709 日线不复权收盘；指数 = 中证指数公司 perf 接口的官方滚动 PE + 点位）：
 
   ① 日期归一：服务端 YYYYMMDD → 内部 YYYY-MM-DD → 对外斜杠 %Y/%m/%d
   ② 带线倍数：Wind PE-Band 口径（E=区间最低、C=区间中位数、五档等距、A=2C−E，
@@ -14,9 +14,11 @@ PE-TTM/PB-MRQ 日频 + 7709 日线不复权收盘）：
   ⑤ 统计量：min/max/median/pct/days/start_date/end_date/dropped/current_*
   ⑥ 缓存：同 (market, code, kind, window) 第二次命中不再取数；
      clear_cache() 之后重新取数
-  ⑦ 拒绝路径：指数（SSOT = AppUtils.is_index）/ 非 A 股市场 / 非法 kind /
-     非法 window / 非 6 位代码，全部抛 DataFetchError 且**先判市场再判长度**
-     （港股 5 位代码不该被报成「代码格式非法」）
+  ⑦ 拒绝路径（**全部零网络**，都在取数之前判）：
+     深证系/国证系指数（sz399001）、通达信板块指数（sh880301）、指数要 PB、
+     港股指数 / 港股个股 / 非法 kind / 非法 window / 非 6 位代码，
+     全部抛 DataFetchError 且**先判市场再判长度**（港股 5 位代码不该被报成
+     「代码格式非法」）
   ⑧ 口径钉（源码级，防日后被人「顺手改口径」）：
      kind→indicator 映射 {"pe":"0","pb":"1"}；标签含 PE(TTM)/PB(MRQ)；
      默认窗口 10Y 且白名单恰为 1Y/3Y/5Y/10Y；
@@ -33,6 +35,11 @@ PE-TTM/PB-MRQ 日频 + 7709 日线不复权收盘）：
      统计栏 + 口径注按 PE/PB 分叉（PB 的图注不得出现 TTM）+
      剔除提示独占 .pepb-drop 红色元素（dropped=0 时必须收起）+ 空态零绘制
   ⑬ 倍率标签避让：带线末端几乎重合时 5 个 ×标签仍两两分开 ≥11px 且不出绘图区
+  ⑭ 指数链路（打桩 HTTP，不联网）：中证官方点和 PE 同源解析、peg 缺失/基点
+     占位行剔除并计数、denom = 点位/PE、is_index / source / pb_available、
+     coverage.truncated、回调参数（6 位代码 + YYYYMMDD 区间）
+  ⑮ 数据不足窗口（用户口径：按全部显示）：个股与指数共用同一套 coverage —
+     短序列 truncated=True 且 actual_years 照实算；满窗口时为 False
 
 测试数据全部由内存打桩提供（不联网、不写任何生产数据文件）：
   交易日 = 2024-01-02 / 01-03 / 01-04(亏损) / 01-05 / 01-08 / 01-09(无收盘)
@@ -40,7 +47,7 @@ PE-TTM/PB-MRQ 日频 + 7709 日线不复权收盘）：
   收盘     = 100 / 100 / 100 / 120 / 200 / (缺失)
   ⇒ 保留 4 天：01-02(20,100,denom=5) 01-03(25,100,4) 01-05(30,120,4) 01-08(40,200,5)
   ⇒ dropped = 2（01-04 亏损 + 01-09 无价）
-  ⇒ min=20 max=40 median=(25+30)/2=27.5 pct=100% mults=[20,25,30,35,40]
+  ⇒ min=20 max=40 median=(25+30)/2=27.5 pct=100% mults=[20, 23.75, 27.5, 31.25, 35]
 
 运行：python Test/test_pepb_band.py
 """
@@ -205,8 +212,15 @@ def test_cache_hits_and_clear():
 
 # ── ⑦ 拒绝路径 ────────────────────────────────────────────────────────
 def test_reject_paths():
+    # 指数量级的三道拒绝都在**取数之前**（族级判定 + kind 判定），所以下面的
+    # 用例零网络开销：离线 / 无 requests 环境也必须报得准。
     cases = [
-        (("sh", "000688", "pe", "10Y"), "指数必须拒绝"),
+        (("sz", "399001", "pe", "10Y"), "深证成指（深证系）无源必须拒绝"),
+        (("sz", "399006", "pe", "10Y"), "创业板指（国证系）无源必须拒绝"),
+        (("sh", "880301", "pe", "10Y"), "通达信板块指数无源必须拒绝"),
+        (("sh", "000300", "pb", "10Y"), "指数要 PB 必须拒绝（官方无 PB 日频）"),
+        (("bj", "899050", "pb", "10Y"), "北证50 要 PB 必须拒绝"),
+        (("hk", "HSI", "pe", "10Y"), "港股指数必须拒绝（无估值源）"),
         (("hk", "00700", "pe", "10Y"), "非 A 股市场必须拒绝"),
         (("sh", "600519", "xxx", "10Y"), "非法 kind 必须拒绝"),
         (("sh", "600519", "pe", "20Y"), "非法 window 必须拒绝"),
@@ -228,6 +242,15 @@ def test_reject_paths():
         AppPEPB.call_pepb("hk", "00700", "pe", "10Y")
     except DataFetchError as exc:
         _check("市场" in str(exc), f"⑦ 港股报错应指向市场而非代码格式: {exc}")
+
+    # 拒绝文案必须说清「为什么不行」，不能只给「取数失败」—— 三种原因三种话
+    for args, needle in ((("sz", "399001", "pe", "10Y"), "深证系"),
+                         (("sh", "880301", "pe", "10Y"), "板块"),
+                         (("sh", "000300", "pb", "10Y"), "PB")):
+        try:
+            AppPEPB.call_pepb(*args)
+        except DataFetchError as exc:
+            _check(needle in str(exc), f"⑦ {args} 的拒绝文案没提到「{needle}」: {exc}")
     print("[PASS] ⑦ 拒绝路径")
 
 
@@ -285,12 +308,15 @@ def test_frontend_contract():
            "⑨ 5Y 签不应是默认态")
 
     # 位置：窗口签必须在标题**之后**、PE/PB 签**之前**（用户口径：放左上角标题右边，
-    # 而 PE(TTM)/PB(MRQ) 仍在面板右端）。写成 DOM 顺序断言，改回去会立刻判红。
+    # 而 PE(TTM)/PB(MRQ) 仍在面板右端）；**10Y 在左、5Y 在右**（默认窗口排第一，
+    # 2026-12-05 用户第二次调序）。写成 DOM 顺序断言，改回去会立刻判红。
     i_title = html.find('id="pepb-title"')
-    i_win = html.find('id="pepb-win-5y"')
+    i_win10 = html.find('id="pepb-win-10y"')
+    i_win5 = html.find('id="pepb-win-5y"')
     i_kind = html.find('id="pepb-tab-pe"')
-    _check(0 <= i_title < i_win < i_kind,
-           f"⑨ 5Y/10Y 应紧跟标题、排在 PE/PB 之前（title={i_title} win={i_win} kind={i_kind}）")
+    _check(0 <= i_title < i_win10 < i_win5 < i_kind,
+           f"⑨ 窗口签应紧跟标题、10Y 在 5Y 之前、整体排在 PE/PB 之前"
+           f"（title={i_title} 10Y={i_win10} 5Y={i_win5} kind={i_kind}）")
     _check(".pepb-window-switch { margin-left: 8px" in css,
            "⑨ 窗口签须紧贴标题（margin-left 8px），不能再用 auto 顶到右边")
 
@@ -319,8 +345,20 @@ def test_frontend_contract():
            "⑨ 缓存键必须含 window（symbol|kind|window）")
 
     _check("meta.is_index" in js,
-           "⑨ 灰化判据必须走 meta.is_index（页面级 SSOT），不得自建正则")
+           "⑨ 灰化/分档判据必须走 meta.is_index（页面级 SSOT），不得自建正则")
     _check("_PEPB_BAND_COLORS" in js, "⑨ 带线配色表缺失")
+
+    # 指数版：PB 签必须按后端能力置灰（指数没有官方 PB 日频）。
+    # 判据只能来自 meta.is_index / 返回体 pb_available，不许前端猜「这是哪一族指数」。
+    for token in ("_pepbKindEnabled", "setPepbPbEnabled", "pepbApplyKind"):
+        _check(token in js, f"⑨ 指数 PB 置灰链路缺少 {token}")
+    _check("pb_available" in js,
+           "⑨ 前端必须能读 pb_available（后端能力字段），不能只看标的类型")
+    _check(".pepb-tab:disabled" in css,
+           "⑨ 灰化签需要 CSS 规则（disabled 要看得出来不可点）")
+    # 数据不足窗口：图注必须画出「请求 X / 实际 N.NN 年 / 按全部显示」
+    _check("coverage" in js and "按全部显示" in js,
+           "⑨ 数据不足窗口时图注必须照实写（coverage / 按全部显示）")
     print("[PASS] ⑨ 前端契约")
 
 
@@ -588,6 +626,43 @@ def test_real_render():
     else:
         _check(res2["emptyDisplay"] == "block", "⑫ 空数据应显示空态提示")
         _check(res2["calls"]["stroke"] == 0, "⑫ 空数据不应再画任何线")
+
+    # 指数口径必须与个股图注分叉：价格是官方点位、没有报告期台阶、剔除措辞是
+    # 「无估值」而不是「亏损/无价」（指数不会亏损）—— 同一句话套两种标的就错了。
+    idxd = dict(_SAMPLE_RENDER)
+    idxd["is_index"] = True
+    idxd["source"] = "csindex"
+    idxd["pb_available"] = False
+    idxd["stats"] = dict(_SAMPLE_RENDER["stats"])
+    idxd["stats"]["dropped_reason"] = "无估值"
+    res_idx, err_idx = _run_render(idxd)
+    if res_idx is None:
+        _check(False, f"⑫ 指数口径渲染失败: {err_idx}")
+    else:
+        idx_note = res_idx["note"]
+        _check("官方点位" in idx_note,
+               f"⑫ 指数图注价格口径应为官方点位: {idx_note[:120]}")
+        _check("台阶" not in idx_note,
+               f"⑫ 指数图注不得写「台阶」（指数分母连续微变，无报告期台阶）: {idx_note[:140]}")
+        _check("中证指数公司" in idx_note,
+               f"⑫ 指数图注应标明 PE 来源: {idx_note[:140]}")
+        _check("剔除无估值 2 天" in idx_note,
+               f"⑫ 指数剔除措辞应为「无估值」: {res_idx['noteDrop']!r}")
+
+    # 数据不足窗口：图注必须写「请求 10Y / 实际 N.NN 年 / 按全部显示」，
+    # 否则用户会以为图上就是满 10 年（次新股、科创50、北证50 都是这种情形）。
+    tr = dict(_SAMPLE_RENDER)
+    tr["coverage"] = {"requested": "10Y", "requested_years": 10,
+                      "requested_start": "2016/12/04", "actual_start": "2020/07/16",
+                      "actual_years": 6.38, "truncated": True}
+    res_tr, err_tr = _run_render(tr)
+    if res_tr is None:
+        _check(False, f"⑫ 截短图注渲染失败: {err_tr}")
+    else:
+        tr_note = res_tr["noteMain"]
+        _check("请求 10Y" in tr_note and "2020/07/16" in tr_note
+               and "6.38" in tr_note and "按全部显示" in tr_note,
+               f"⑫ 截短图注未按实情写（请求/实际起点/年数/按全部显示）: {tr_note[:160]}")
     print("[PASS] ⑫ canvas 真渲染")
 
 
@@ -636,13 +711,124 @@ def test_label_avoidance():
     print(f"[PASS] ⑬ 倍率标签避让（末端间距 {gaps}）")
 
 
+# ── ⑭ 指数链路（打桩 HTTP，不联网）────────────────────────────────────
+_INDEX_ROWS = [
+    # 年轻指数会在 startDate 位置插一行基点占位（close=1000、peg=null）
+    {"tradeDate": "20161205", "close": 1000.0, "peg": None},
+    # 官方 PE 首日：真实数据
+    {"tradeDate": "20200102", "close": 1000.0, "peg": 25.0},
+    {"tradeDate": "20200103", "close": 1100.0, "peg": 22.0},
+    {"tradeDate": "20200106", "close": 900.0, "peg": 0},      # peg=0 → 剔除
+    {"tradeDate": "20200107", "close": 1200.0, "peg": 40.0},
+]
+
+
+def test_index_chain():
+    """⑭ 中证指数：同源同日解析 + 剔除 + denom + 能力字段 + 请求参数。"""
+    # ① 族群判定（纯逻辑，SSOT 在本函数里）
+    for market, code in (("sh", "000300"), ("sh", "000001"), ("ds", "932000"),
+                         ("bj", "899050")):
+        src, why = AppPEPB._index_pe_source(market, code)
+        _check(src == "csindex" and why is None,
+               f"⑭ {market}{code} 应判为有官方 PE 源: {(src, why)}")
+    for market, code in (("sz", "399001"), ("sz", "399317"), ("sh", "880301")):
+        src, why = AppPEPB._index_pe_source(market, code)
+        _check(src is None and why, f"⑭ {market}{code} 应判为无源: {(src, why)}")
+
+    # ② 全链路（打桩 HTTP）
+    calls = []
+    orig = AppPEPB._index_http_get
+
+    def fake_get(params):
+        calls.append(dict(params))
+        return {"code": "200", "success": True,
+                "data": [dict(r) for r in _INDEX_ROWS]}
+
+    AppPEPB._index_http_get = fake_get
+    AppPEPB.clear_cache()
+    try:
+        d = AppPEPB.call_pepb("sh", "000300", "pe", "10Y")
+    finally:
+        AppPEPB._index_http_get = orig
+        AppPEPB.clear_cache()
+
+    _check(len(calls) == 1, f"⑭ 指数应只发一次请求，实际 {len(calls)} 次")
+    q = calls[0] if calls else {}
+    _check(q.get("indexCode") == "000300", f"⑭ 请求应带 6 位 indexCode: {q}")
+    for key in ("startDate", "endDate"):
+        v = str(q.get(key, ""))
+        _check(len(v) == 8 and v.isdigit(), f"⑭ {key} 应为 YYYYMMDD: {v!r}")
+    if str(q.get("startDate", "")).isdigit() and str(q.get("endDate", "")).isdigit():
+        _check(int(q["endDate"]) > int(q["startDate"]), f"⑭ 区间方向反了: {q}")
+
+    _check(d["dates"] == ["2020/01/02", "2020/01/03", "2020/01/07"],
+           f"⑭ 基点点位/无 peg 行应被剔除: {d['dates']}")
+    _check(d["close"] == [1000.0, 1100.0, 1200.0], f"⑭ 点位序列不对: {d['close']}")
+    _check(d["value"] == [25.0, 22.0, 40.0], f"⑭ 官方 PE 序列不对: {d['value']}")
+    _check(d["denom"] == [40.0, 50.0, 30.0],
+           f"⑭ 指数隐含分母应为 点位/PE: {d['denom']}")
+    # 三档样本 [22,25,40]：E=22、C=中位 25、step=1.5
+    _check(d["mults"] == [22.0, 23.5, 25.0, 26.5, 28.0],
+           f"⑭ 指数分档不对: {d['mults']}")
+    _check(d["is_index"] is True and d["source"] == "csindex",
+           f"⑭ 标的类型/取数链标注不对: {d['is_index']}/{d['source']}")
+    _check(d["pb_available"] is False, "⑭ 指数必须标注 pb_available=False")
+    s = d["stats"]
+    _check(s["dropped"] == 2 and s["dropped_reason"] == "无估值",
+           f"⑭ 剔除计数/措辞不对: {s['dropped']}/{s['dropped_reason']}")
+    _check(d["coverage"]["truncated"] is True,
+           f"⑭ 只有 3 天数据却判成满 10Y: {d['coverage']}")
+    print("[PASS] ⑭ 指数链路")
+
+
+# ── ⑮ 数据不足窗口（个股与指数同一口径）──────────────────────────────
+def test_coverage_truncation():
+    """⑮ 请求窗口只是上限：短数据按全部显示，coverage 照实标注。"""
+    # ① 个股：打桩序列只有 4 天，请求 10Y → truncated
+    restore = _install_stubs()
+    AppPEPB.clear_cache()
+    try:
+        d = AppPEPB.call_pepb("sh", "600519", "pe", "10Y")
+    finally:
+        restore()
+        AppPEPB.clear_cache()
+    cov = d["coverage"]
+    _check(cov["requested"] == "10Y" and cov["requested_years"] == 10,
+           f"⑮ 请求窗口没回显: {cov}")
+    _check(cov["truncated"] is True, f"⑮ 4 天数据却判成满 10Y: {cov}")
+    _check(cov["actual_start"] == "2024/01/02",
+           f"⑮ actual_start 不对: {cov['actual_start']}")
+    _check(0 < cov["actual_years"] < 0.1, f"⑮ actual_years 算错: {cov['actual_years']}")
+
+    # ② 指数：打桩一段刚好 10 年的序列 → 不截短
+    orig = AppPEPB._index_http_get
+    long_rows = [
+        {"tradeDate": "20161205", "close": 3000.0, "peg": 12.0},
+        {"tradeDate": "20261204", "close": 4000.0, "peg": 13.0},
+    ]
+    AppPEPB._index_http_get = lambda params: {"data": [dict(r) for r in long_rows]}
+    AppPEPB.clear_cache()
+    try:
+        d2 = AppPEPB.call_pepb("sh", "000300", "pe", "10Y")
+    finally:
+        AppPEPB._index_http_get = orig
+        AppPEPB.clear_cache()
+    cov2 = d2["coverage"]
+    _check(cov2["truncated"] is False,
+           f"⑮ 满 10 年序列被误判成截短: {cov2}")
+    _check(9.9 < cov2["actual_years"] < 10.1,
+           f"⑮ 满窗口 actual_years 应约 10: {cov2['actual_years']}")
+    print("[PASS] ⑮ 数据不足窗口")
+
+
 def main():
     print("===== PE/PB Band 行为护栏（eltdx 估值序列口径）=====")
     for fn in (test_norm_date, test_band_mults,
                test_payload_alignment_and_denom, test_cache_hits_and_clear,
                test_reject_paths, test_caliber_pins,
                test_frontend_contract, test_route_registered,
-               test_no_persistence, test_real_render, test_label_avoidance):
+               test_no_persistence, test_real_render, test_label_avoidance,
+               test_index_chain, test_coverage_truncation):
         fn()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:

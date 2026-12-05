@@ -225,14 +225,15 @@
     <div class="amo-panel pepb-panel" id="pepb-panel">
         <div class="amo-header">
             <span class="amo-title" id="pepb-title">PE-Band</span>
-            <!-- 统计窗口紧贴标题右侧（用户口径：5Y / 10Y 放左上角标题右边）：
+            <!-- 统计窗口紧贴标题右侧（用户口径：放左上角标题右边，且 **10Y 在前、
+                 5Y 在后** —— 默认窗口排第一，与「默认 10Y」的读法一致）：
                  只影响「取多长时间的历史序列」（后端 window 参数），不影响估值口径。
-                 默认 10Y —— 窗口越长 min~max 区间越稳，五档带线才有可比性；
+                 默认 10Y —— 窗口越长区间越稳，五档带线才有可比性；
                  5Y 用于看近年通道。切窗口需重新取数，但前端缓存按
                  symbol|kind|window 分开存，切回来仍零延迟。 -->
             <span class="pepb-switch pepb-window-switch">
-                <button class="pepb-tab" id="pepb-win-5y" onclick="switchPepbWindow('5Y')" title="按近 5 年估值区间分档">5Y</button>
                 <button class="pepb-tab active" id="pepb-win-10y" onclick="switchPepbWindow('10Y')" title="按近 10 年估值区间分档（默认）">10Y</button>
+                <button class="pepb-tab" id="pepb-win-5y" onclick="switchPepbWindow('5Y')" title="按近 5 年估值区间分档">5Y</button>
             </span>
             <!-- 切换签直接写口径（PE(TTM) / PB(MRQ)）而不是干巴巴的 PE / PB：
                  同一只股票 PE 与 PB 的分母口径不同（滚动12个月净利润 vs 最新报告期

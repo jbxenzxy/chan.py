@@ -772,6 +772,10 @@
         }
         .pepb-tab:hover { color: #a8b2d1; }
         .pepb-tab.active { background: #0f3460; color: #64ffda; font-weight: 600; }
+        /* 灰化签（指数没有官方 PB 日频）：不可点、不抢 active、hover 不变色 ——
+           用 disabled 而不是「点了再报错」，因为「不支持」不是「加载失败」。 */
+        .pepb-tab:disabled { opacity: 0.35; cursor: not-allowed; pointer-events: none; }
+        .pepb-tab:disabled.active { background: transparent; color: #8892b0; font-weight: 400; }
         /* 窗口切换（5Y / 10Y）紧贴标题右侧：不吃 auto 外边距，只留 8px 间隙；
            右边的 PE/PB 组继续用 margin-left:auto 把它顶到面板右端。 */
         .pepb-window-switch { margin-left: 8px; margin-right: 0; }
