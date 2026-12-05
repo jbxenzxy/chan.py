@@ -9,6 +9,7 @@
  "GET /api/futures/read/stream",
  "GET /api/health",
  "GET /api/margin/read",
+ "GET /api/pepb/read",
  "GET /api/search",
  "GET /api/stocks/refresh/read/status",
  "GET /api/stocks/scan/annotation",

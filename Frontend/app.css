@@ -755,6 +755,27 @@
         .amo-empty {
             text-align: center; color: #555; padding: 40px 0;
         }
+        /* PE/PB Band 面板（个股）—— 版式沿用 .amo-panel，只覆盖与估值带相关的部分：
+           更宽（6 条曲线要看得清）、更高（300px）、头部多一组 PE/PB 切换、
+           底部多一行口径注。浮层位置与「两融余额 / 市场量能」相撞，故三者互斥
+           （打开 PE/PB BAND 会先关掉那两个，见 togglePepbPanel）。 */
+        .pepb-panel { width: 560px; }
+        #pepb-chart { width: 100%; height: 300px; display: block; }
+        .pepb-switch {
+            display: flex; margin-left: auto; margin-right: 10px;
+            border: 1px solid #0f3460; border-radius: 4px; overflow: hidden;
+        }
+        .pepb-tab {
+            background: transparent; border: none; color: #8892b0;
+            font-family: inherit; font-size: 12px; padding: 3px 14px;
+            cursor: pointer; line-height: 1.4;
+        }
+        .pepb-tab:hover { color: #a8b2d1; }
+        .pepb-tab.active { background: #0f3460; color: #64ffda; font-weight: 600; }
+        .pepb-note {
+            margin-top: 8px; color: #6b7a99; font-size: 10px; line-height: 1.5;
+            border-top: 1px dashed #0f3460; padding-top: 6px;
+        }
         /* 预测量能面板（左下角浮层）
            版式照「开盘红」App 截图 1:1 复刻：白底 / 蓝色标签条 / 绿色缩量 /
            0 轴蓝线 + 蓝色「昨日总量能」图例 / 绿色 y 轴刻度 / 底部注释。

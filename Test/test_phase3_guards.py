@@ -275,10 +275,14 @@ def test_route_convergence(failures, update=False):
     current = _collect_routes()
     os.makedirs(SNAPSHOTS, exist_ok=True)
     if update:
-        # newline="\n" 显式指定：默认文本模式在 Windows 会把 \n 翻成 \r\n，
-        # 而仓库内该快照是 LF——不加这一句，每次 --update 都会把整份文件
-        # 的行尾翻一遍，产出「27 条全变 + 新增几条」的假 diff。
-        with io.open(ROUTES_SNAPSHOT, "w", encoding="utf-8", newline="\n") as f:
+        # 行尾固定 CRLF：仓库默认就是 CRLF（.gitattributes 并未给本文件钉 eol=lf，
+        # 与 Test/snapshots/ 下那 8 个快照 case 不同）。原实现写 newline="\n"，
+        # 与磁盘实际行尾相反 —— 每次 --update 都会把整份文件的行尾整体翻转，
+        # 随后 newline_hygiene ⑤ 立即判红。
+        # 实证（2026-12-05）：更新前 42 行全 CRLF、0 LF；跑一次 --update 后变成
+        # 0 CRLF、43 LF，newline_hygiene 报「Test/snapshots/phase3_routes.json
+        # 应为纯 CRLF」。用 "\r\n" 而非 ""（后者跟随平台，Linux CI 会写 LF 造成混用）。
+        with io.open(ROUTES_SNAPSHOT, "w", encoding="utf-8", newline="\r\n") as f:
             json.dump(sorted(f"{m} {p}" for m, p in current), f,
                       ensure_ascii=False, indent=1)
         print(f"[FREEZE] ③ 路由基线已重冻: {len(current)} 条 → snapshots/phase3_routes.json")

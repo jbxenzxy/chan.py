@@ -568,6 +568,36 @@ async def api_energy_read():
     return _json_response(result)
 
 
+# ── 路由 — PE/PB Band（个股）──────────────────────────────────────────
+
+@router.get("/api/pepb/read")
+async def api_pepb_read(
+    market: str = Query(...),
+    code: str = Query(...),
+    kind: str = Query("pe"),
+    window: str = Query("10Y"),
+):
+    """获取个股 PE-Band / PB-Band 数据（orch.call_pepb）
+
+    数据源为 eltdx 7615 F10 估值序列（PE-TTM / PB-MRQ，日频，窗口上限 10Y）
+    + 7709 日线**不复权**收盘，反算隐含分母后由前端乘出 5 档带线。
+    market/code 取自页面标的 meta；指数由后端二次校验拒绝（前端已灰化，
+    前端灰化失效时这里兜底，避免把「取数失败」误当数据源故障）。
+    """
+    if not market or not code:
+        raise HTTPException(status_code=400, detail="参数错误: market/code 不能为空")
+    try:
+        result = await run_in_threadpool(orch.call_pepb, market, code, kind, window)
+    except AppError:
+        raise  # 领域异常：交给统一异常处理器
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"服务器内部错误: {exc}")
+    if "error" in result:
+        return _json_response(result, 400)
+    return _json_response(result)
+
+
 # ── 路由 — 自选股保存 ─────────────────────────────────────────────────
 
 @router.post("/api/stocks/scan/save/zxg")

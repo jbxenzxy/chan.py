@@ -5803,7 +5803,12 @@
         function dataBtnAvailability(isFutures) {
             var fut = (typeof isFutures === "boolean") ? isFutures : isFuturesMode();
             var stock = !!(chartData && chartData.meta) && !fut;
-            return { scan: stock, panels: stock && currentFreq === "d" };
+            // PE/PB Band 只对 A 股个股可用：判据是后端下发的 meta.is_index
+            // （页面级 SSOT = App.AppUtils.is_index），前端不复制判定规则。
+            // 与 panels 的差别：本按钮**不要求日K** —— 数据本身是固定窗口
+            // （10Y 日频）的估值序列，跟当前看的是哪根周期无关。
+            var isIndex = !!(chartData && chartData.meta && chartData.meta.is_index);
+            return { scan: stock, panels: stock && currentFreq === "d", pepb: stock && !isIndex };
         }
 
         function syncDataBtnState(isFutures) {
@@ -5829,6 +5834,17 @@
                 margin.title = av.panels ? "两融余额（全A股沪深北三市）"
                                          : "两融余额（仅股票日K可用）";
             }
+            // 「PE/PB BAND」的可用性与 panels **不同源**：它吃的是固定 10Y 日频
+            // 估值序列，与当前周期无关，所以只要求「A股个股」（指数页灰化；
+            // 数据源只有指数当日估值快照，没有日频历史序列）。
+            var pepb = document.getElementById("btn-pepb");
+            if (pepb) {
+                pepb.disabled = !av.pepb;
+                pepb.title = av.pepb ? "PE/PB Band（个股 · 10年日频）"
+                                     : "PE/PB Band（仅 A 股个股可用，指数不支持）";
+            }
+            // 不可用即关面板：否则切到指数 / 期货后，面板会留着上一只个股的曲线
+            if (!av.pepb && typeof closePepbPanel === "function") closePepbPanel();
             if (!av.panels) {
                 // 灰化即关面板：否则面板会停在上一张图 / 上一个周期的视口区间
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
@@ -10385,6 +10401,295 @@
 
 
 // ══════════════════════════════════════════════════════════════════
+        // [COMPONENT] PepbPanel —— PE-Band / PB-Band 面板（右上角「PE/PB BAND」按钮）
+        // 数据源：eltdx 7615 F10 估值序列（PE-TTM / PB-MRQ，日频，窗口上限 10Y）
+        // + 7709 日线**不复权**收盘。后端 /api/pepb/read 已算好隐含分母
+        // （denom = close / value），前端只把它乘上 5 档倍数画带线。
+        //
+        // 口径要点（写在渲染旁边是因为图上会看到台阶与断点，必须能追溯）：
+        //   · 带线 = 倍数 × 隐含分母；倍数取窗口内估值的 min~max 五等分
+        //     （0/25/50/75/100% 水位，即 Wind.NET 默认的极值等距口径）；
+        //   · 台阶：隐含分母只在**财报披露日**跳变（TTM 分母每季换一次），
+        //     这是真实口径 —— 不在这里平滑。平滑会造出一条任何软件都对不上的线；
+        //   · 断点：PE ≤ 0（亏损期）的交易日后端已剔除，图上直接跨过去。
+        // 「只能看个股」的判据走后端下发的 meta.is_index（页面级 SSOT =
+        // App.AppUtils.is_index），前端**不复制**判定规则。
+        // 浮层位置与「两融余额 / 市场量能」相撞 → 三者互斥；
+        // 数据在前端再缓存一层（键 = symbol|kind）：PE 与 PB 是两个独立请求，
+        // 来回切 tab 不该每次都打后端（后端另有 300s 进程级缓存兜底）。
+// ══════════════════════════════════════════════════════════════════
+
+        var _pepbKind = "pe";          // 当前展示的指标：'pe' | 'pb'
+        var _pepbCache = {};           // "sh600519|pe" -> 后端返回体（会话内，最多 12 条）
+        var _PEB_CACHE_MAX = 12;
+
+        // 带线颜色：从「历史高位」到「历史低位」由暖到冷，与站内红涨绿跌不冲突
+        // （这里表达的是**估值水位**，不是涨跌，故不用红绿二色对立）
+        var _PEPB_BAND_COLORS = ["#e94560", "#e8a33d", "#8892b0", "#4a9eff", "#64ffda"];
+
+        window.togglePepbPanel = function() {
+            var btn = document.getElementById("btn-pepb");
+            if (btn && btn.disabled) return;   // 灰化态（指数 / 期货 / 无图）不许开
+            var panel = document.getElementById("pepb-panel");
+            if (!panel) return;
+            if (panel.classList.contains("show")) {
+                closePepbPanel();
+                return;
+            }
+            // 三块浮层在同一位置 → 打开这块先把另两块关掉
+            if (typeof closeAmoPanel === "function") closeAmoPanel();
+            if (typeof closeMarginPanel === "function") closeMarginPanel();
+            panel.classList.add("show");
+            loadPepbData();
+        };
+
+        window.closePepbPanel = function() {
+            var panel = document.getElementById("pepb-panel");
+            if (panel) panel.classList.remove("show");
+            // 前端缓存保留：重开面板不必再走一次网络（后端缓存 300s 内也会命中）
+        };
+
+        window.switchPepbKind = function(kind) {
+            if (kind !== "pe" && kind !== "pb") return;
+            if (kind === _pepbKind) return;
+            _pepbKind = kind;
+            var tp = document.getElementById("pepb-tab-pe");
+            var tb = document.getElementById("pepb-tab-pb");
+            if (tp) tp.classList.toggle("active", kind === "pe");
+            if (tb) tb.classList.toggle("active", kind === "pb");
+            var title = document.getElementById("pepb-title");
+            if (title) title.textContent = kind === "pe" ? "PE-Band" : "PB-Band";
+            var lc = document.getElementById("pepb-l-current");
+            if (lc) lc.textContent = kind === "pe" ? "当前 PE" : "当前 PB";
+            loadPepbData();   // 命中前端缓存则只重绘，零延迟
+        };
+
+        // 点击面板之外 → 关闭（与两融面板同款；按钮本身不关，避免与 toggle 抢）
+        document.addEventListener("mousedown", function(e) {
+            var panel = document.getElementById("pepb-panel");
+            if (!panel || !panel.classList.contains("show")) return;
+            if (panel.contains(e.target)) return;
+            var btn = document.getElementById("btn-pepb");
+            if (btn && btn.contains(e.target)) return;
+            closePepbPanel();
+        });
+
+        function pepbShowEmpty(msg) {
+            var empty = document.getElementById("pepb-empty");
+            var canvas = document.getElementById("pepb-chart");
+            if (empty) { empty.style.display = "block"; empty.textContent = msg; }
+            if (canvas) {
+                var c = canvas.getContext("2d");
+                c.clearRect(0, 0, canvas.width, canvas.height);
+            }
+        }
+
+        function loadPepbData() {
+            var meta = (chartData && chartData.meta) ? chartData.meta : null;
+            if (!meta || !meta.symbol) {
+                pepbShowEmpty("当前没有打开的图表");
+                return;
+            }
+            if (meta.market === "futures") {
+                pepbShowEmpty("期货不适用 PE/PB Band");
+                return;
+            }
+            if (meta.is_index) {
+                pepbShowEmpty("指数不支持 PE/PB Band（数据源只有指数当日估值快照，没有日频历史序列）");
+                return;
+            }
+            var market = meta.market || "";
+            var symbol = meta.symbol || "";
+            var code = symbol.indexOf(market) === 0 ? symbol.slice(market.length) : symbol;
+            if (!market || !code) {
+                pepbShowEmpty("无法解析当前标的代码");
+                return;
+            }
+            var key = symbol + "|" + _pepbKind;
+            var cached = _pepbCache[key];
+            if (cached) {
+                renderPepbChart(cached);
+                return;
+            }
+            var empty = document.getElementById("pepb-empty");
+            if (empty) { empty.style.display = "block"; empty.textContent = "加载中…"; }
+            var url = "/api/pepb/read?market=" + encodeURIComponent(market)
+                + "&code=" + encodeURIComponent(code)
+                + "&kind=" + encodeURIComponent(_pepbKind)
+                + "&window=10Y";
+            fetch(url)
+                .then(function(resp) {
+                    if (!resp.ok) {
+                        return resp.json().then(function(e) {
+                            throw new Error(e.detail || e.error || e.message || "查询失败");
+                        });
+                    }
+                    return resp.json();
+                })
+                .then(function(data) {
+                    // 缓存键带 kind：PE/PB 是两套序列，切回来直接命中
+                    if (Object.keys(_pepbCache).length >= _PEB_CACHE_MAX) _pepbCache = {};
+                    _pepbCache[key] = data;
+                    // 请求期间用户可能已切图 / 切 tab：只渲染「仍然对得上」的结果
+                    if (key !== ((chartData && chartData.meta && chartData.meta.symbol) || "") + "|" + _pepbKind) return;
+                    renderPepbChart(data);
+                })
+                .catch(function(err) {
+                    pepbShowEmpty("加载失败: " + err.message);
+                });
+        }
+
+        function renderPepbChart(data) {
+            var canvas = document.getElementById("pepb-chart");
+            var empty = document.getElementById("pepb-empty");
+            var note = document.getElementById("pepb-note");
+            if (!canvas) return;
+            var ctx = canvas.getContext("2d");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            var dates = data.dates || [];
+            var close = data.close || [];
+            var denom = data.denom || [];
+            var mults = data.mults || [];
+            var stats = data.stats || {};
+
+            // ── 统计栏 ──
+            var isPe = (data.kind !== "pb");
+            var fmtV = function(v) { return (v == null || isNaN(v)) ? "--" : Number(v).toFixed(2); };
+            document.getElementById("pepb-current").textContent = fmtV(stats.current_value);
+            document.getElementById("pepb-min").textContent = fmtV(stats.min);
+            document.getElementById("pepb-max").textContent = fmtV(stats.max);
+            var pctEl = document.getElementById("pepb-pct");
+            if (stats.pct != null) {
+                pctEl.textContent = stats.pct + "%";
+                // 水位越低越便宜：低位用绿色系提示，高位用红色系（与站内红涨绿跌一致）
+                pctEl.style.color = stats.pct <= 30 ? "#64ffda" : (stats.pct >= 80 ? "#e94560" : "#a8b2d1");
+            } else {
+                pctEl.textContent = "--";
+                pctEl.style.color = "#a8b2d1";
+            }
+
+            if (!dates.length || !mults.length) {
+                pepbShowEmpty("窗口内没有可用的估值序列");
+                return;
+            }
+            if (empty) empty.style.display = "none";
+
+            // ── 坐标范围：价格 + 全部带线一起定，保证 6 条曲线都在框内 ──
+            var bandOf = function(mult) {
+                var out = new Array(denom.length);
+                for (var i = 0; i < denom.length; i++) out[i] = mult * denom[i];
+                return out;
+            };
+            var bands = mults.map(bandOf);
+            var lo = Infinity, hi = -Infinity;
+            for (var i = 0; i < close.length; i++) {
+                if (close[i] > hi) hi = close[i];
+                if (close[i] < lo) lo = close[i];
+            }
+            for (var b = 0; b < bands.length; b++) {
+                var arr = bands[b];
+                for (var k = 0; k < arr.length; k++) {
+                    if (arr[k] > hi) hi = arr[k];
+                    if (arr[k] < lo) lo = arr[k];
+                }
+            }
+            if (!isFinite(lo) || !isFinite(hi) || hi <= lo) {
+                pepbShowEmpty("区间数值异常，无法绘制");
+                return;
+            }
+
+            var W = canvas.width, H = canvas.height;
+            var padL = 8, padR = 76, padT = 12, padB = 26;   // 右侧留 76px 放带线倍数标签
+            var plotW = W - padL - padR;
+            var plotH = H - padT - padB;
+            var padY = (hi - lo) * 0.06;
+            var yMax = hi + padY, yMin = Math.max(0, lo - padY);
+            var yRange = (yMax - yMin) || 1;
+            var n = dates.length;
+
+            function x(i) { return padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW); }
+            function y(v) { return padT + (1 - (v - yMin) / yRange) * plotH; }
+
+            // ── 网格 ──
+            ctx.strokeStyle = "rgba(15,52,96,0.4)";
+            ctx.lineWidth = 1;
+            for (var g = 0; g <= 4; g++) {
+                var gy = padT + (g / 4) * plotH;
+                ctx.beginPath();
+                ctx.moveTo(padL, gy);
+                ctx.lineTo(padL + plotW, gy);
+                ctx.stroke();
+            }
+
+            // ── 5 条估值带线（先画带线、后画价格，价格压在上面）──
+            ctx.lineJoin = "round";
+            for (var bi = 0; bi < bands.length; bi++) {
+                // 颜色数组是「高水位→低水位」，bands 由 mults 升序给出，故反向下标取色
+                ctx.strokeStyle = _PEPB_BAND_COLORS[bands.length - 1 - bi] || "#8892b0";
+                ctx.lineWidth = 1;
+                ctx.globalAlpha = 0.85;
+                ctx.beginPath();
+                for (var p = 0; p < bands[bi].length; p++) {
+                    var px = x(p), py = y(bands[bi][p]);
+                    if (p === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+                }
+                ctx.stroke();
+                // 右端标签：倍数（含 2 位小数的带线值 = 倍数 × 当前隐含分母）
+                ctx.globalAlpha = 1;
+                ctx.fillStyle = _PEPB_BAND_COLORS[bands.length - 1 - bi] || "#8892b0";
+                ctx.font = "10px sans-serif";
+                ctx.textAlign = "left";
+                ctx.fillText("×" + mults[bi].toFixed(2), padL + plotW + 4,
+                             y(bands[bi][bands[bi].length - 1]) + 3);
+            }
+            ctx.globalAlpha = 1;
+
+            // ── 价格线（不复权收盘，压在最上层）──
+            ctx.beginPath();
+            for (var q = 0; q < close.length; q++) {
+                var qx = x(q), qy = y(close[q]);
+                if (q === 0) ctx.moveTo(qx, qy); else ctx.lineTo(qx, qy);
+            }
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+
+            // 末点标记 + 值
+            var lastIdx = close.length - 1;
+            ctx.beginPath();
+            ctx.arc(x(lastIdx), y(close[lastIdx]), 3, 0, Math.PI * 2);
+            ctx.fillStyle = "#ffffff";
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.font = "11px sans-serif";
+            ctx.textAlign = "right";
+            ctx.fillText(close[lastIdx].toFixed(2), padL + plotW - 2, y(close[lastIdx]) - 6);
+
+            // ── 横轴：首 / 中 / 末三个日期（10 年跨度，标 3 个点足够）──
+            ctx.fillStyle = "#8892b0";
+            ctx.font = "10px sans-serif";
+            ctx.textAlign = "left";
+            ctx.fillText(fmtAxisDate(dates[0]), padL, H - 8);
+            ctx.textAlign = "center";
+            ctx.fillText(fmtAxisDate(dates[Math.floor(n / 2)]), padL + plotW / 2, H - 8);
+            ctx.textAlign = "right";
+            ctx.fillText(fmtAxisDate(dates[n - 1]), padL + plotW, H - 8);
+
+            // ── 底部口径注：图上的台阶/断点必须能追溯 ──
+            if (note) {
+                var denomLabel = isPe ? "EPS(TTM)" : "BPS(MRQ)";
+                var txt = "口径：" + (data.indicator || (isPe ? "PE(TTM)" : "PB(MRQ)"))
+                    + "（Wind 财务匹配规则 = TTM，非盈利预测）· 日频 " + stats.days + " 点（"
+                    + stats.start_date + " ~ " + stats.end_date + "）· 价格 = 不复权收盘"
+                    + " · 带线 = 隐含" + denomLabel + "(" + fmtV(stats.current_denom) + ") × 窗口内估值的 0/25/50/75/100% 水位"
+                    + " · 台阶来自财报披露日换分母（真实口径，未平滑）";
+                if (stats.dropped) txt += " · 剔除亏损/无价 " + stats.dropped + " 天";
+                note.textContent = txt;
+            }
+        }
+
+// ══════════════════════════════════════════════════════════════════
         // [COMPONENT] MarginPanel —— 两融余额面板（右上角「两融余额」按钮）
         // 数据源：eltdx F10「大盘两融日序列汇总」，按 N001 日期把沪深北三市
         // N005（融资 + 融券余额，元）分行求和 → 全 A 股合计，对外换算为亿元。
@@ -10443,6 +10748,10 @@
             if (ap && ap.classList.contains("show")) loadAmoData();
             var mp = document.getElementById("margin-panel");
             if (mp && mp.classList.contains("show")) loadMarginData();
+            // PE/PB Band 面板跟着**标的**走（不是视口）：切股票后 meta.symbol 变了，
+            // 缓存键也随之改变，这里直接重取即为新标的的数据。
+            var pp = document.getElementById("pepb-panel");
+            if (pp && pp.classList.contains("show")) loadPepbData();
         }
 
         function loadMarginData() {

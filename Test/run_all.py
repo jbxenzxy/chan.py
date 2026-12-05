@@ -261,6 +261,11 @@ COMPONENTS = [
      [sys.executable, os.path.join("Test", "test_app_margin.py")]),
     ("margin_panel_guard",
      [sys.executable, os.path.join("Test", "test_margin_panel.py")]),
+    # PE/PB Band（AppPEPB，eltdx 7615 估值序列 PE-TTM/PB-MRQ 日频 + 7709 不复权
+    #   日线）：对齐/剔除/隐含分母/带线五等分/缓存/拒绝路径（指数·港股·非法参数）/
+    #   口径钉（TTM 非盈利预测、adjust=None）/ 前端按钮与 PE-PB 切换契约 / 路由注册
+    ("pepb_band_guard",
+     [sys.executable, os.path.join("Test", "test_pepb_band.py")]),
     # 盘中量能（AppEnergy，eltdx 7709 盘中实时，原名「预测量能」）：按钮恒可用
     #   （期货页/任意周期）+ 左下角面板版式逐字契约 + 真渲染文案 + r(t) 解析解/
     #   缓存过期/会话状态/非交易日基准

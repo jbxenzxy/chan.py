@@ -126,6 +126,13 @@
             <button class="btn" id="btn-amo" onclick="toggleAmoPanel()" title="盘后量能">盘后量能</button>
             <button class="btn" id="btn-margin" onclick="toggleMarginPanel()" title="两融余额（全A股沪深北三市）">两融余额</button>
             <button class="btn" id="btn-scan" onclick="startScanZxg()" title="扫描股票买卖点">股票扫描</button>
+            <!-- 「PE/PB BAND」只对**A股个股**可用（个股行情 + 个股估值序列同源可达）；
+                 指数页灰化 —— 数据源没有「指数层面的 PE/PB 日频历史序列」，只有当日
+                 估值快照，画不出历史通道。灰化判据用后端下发的 meta.is_index
+                 （页面级 SSOT = App.AppUtils.is_index），前端不复制判定规则。
+                 disabled/title 的唯一运行期写入点是 window.syncDataBtnState()，
+                 下面静态写的是初始值。 -->
+            <button class="btn" id="btn-pepb" onclick="togglePepbPanel()" title="PE/PB Band（个股 · 10年日频）">PE/PB BAND</button>
             <button class="btn" id="btn-draw" onclick="toggleDrawToolbar()" title="画线工具（同花顺式：倾斜线 / 水平线）">画线</button>
             <button class="btn" id="btn-stats" onclick="toggleStats()">统计</button>
             <button class="btn-icon" id="btn-settings" title="设置" onclick="openBspSettings()">
@@ -203,6 +210,34 @@
         </div>
         <div class="scan-body" id="scan-body">
             <div class="scan-empty">点击上方"股票扫描"按钮开始</div>
+        </div>
+    </div>
+    <!-- PE/PB Band 面板（个股专用：价格轴 + 5 档估值带线）
+         版式与「两融余额 / 市场量能」同族（.amo-panel），区别只有三处：
+         ① 头部多一组 PE / PB 切换（两个 tab 互斥，切换只重绘、不重新取数 ——
+            数据里 PE 与 PB 是两套序列，各自缓存，切换回来零延迟）；
+         ② 画布更高（6 条曲线叠在价格轴上，220px 太挤）；
+         ③ 底部多一行口径注（隐含分母 / 亏损期剔除 / 数据源），因为图上的
+            台阶与断点必须能追溯到口径，否则看不懂。 -->
+    <div class="amo-panel pepb-panel" id="pepb-panel">
+        <div class="amo-header">
+            <span class="amo-title" id="pepb-title">PE-Band</span>
+            <span class="pepb-switch">
+                <button class="pepb-tab active" id="pepb-tab-pe" onclick="switchPepbKind('pe')" title="PE-Band（PE-TTM 口径）">PE</button>
+                <button class="pepb-tab" id="pepb-tab-pb" onclick="switchPepbKind('pb')" title="PB-Band（PB-MRQ 口径）">PB</button>
+            </span>
+            <span class="amo-close" onclick="closePepbPanel()" title="关闭面板">×</span>
+        </div>
+        <div class="amo-body">
+            <canvas id="pepb-chart" width="640" height="300"></canvas>
+            <div class="amo-stats">
+                <div class="amo-stat"><span class="amo-label" id="pepb-l-current">当前 PE</span><span class="amo-value" id="pepb-current">--</span></div>
+                <div class="amo-stat"><span class="amo-label">区间最低</span><span class="amo-value" id="pepb-min">--</span></div>
+                <div class="amo-stat"><span class="amo-label">区间最高</span><span class="amo-value" id="pepb-max">--</span></div>
+                <div class="amo-stat"><span class="amo-label" title="当前估值在窗口内所处的水位：0% = 区间最便宜，100% = 最贵">历史水位</span><span class="amo-value" id="pepb-pct">--</span></div>
+            </div>
+            <div class="pepb-note" id="pepb-note"></div>
+            <div class="amo-empty" id="pepb-empty" style="display:none;"></div>
         </div>
     </div>
     <!-- 两融余额面板（与市场量能面板同版式、同一浮层位置，二者互斥） -->
