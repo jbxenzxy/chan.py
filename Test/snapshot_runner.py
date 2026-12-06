@@ -267,7 +267,7 @@ def isolate_side_effects():
 #      文件不存在，于是退化为 market+code / None / None，冻结基线（期望
 #      贵州茅台 / 20.0 / 沪深300）对比失败。
 #   ② 股东减持标记：AppEngine._get_reduction_flag 委托 ElTdxAPI 走 7615 网关
-#      HTTP（进程内缓存 1 天），并以「K 线最新一根日期」为判定基准。该值随外部
+#      HTTP（进程内缓存 5 分钟），并以「K 线最新一根日期」为判定基准。该值随外部
 #      数据漂移：新公告会让某个历史锚点重新落入减持窗口、窗口过期会让 active
 #      翻回 False、网关不可达则退化为 {'active': False}。同属展示性 meta，
 #      不是笔 / 段 / 中枢 / 买卖点算法的被测对象，故一并打桩。

@@ -265,7 +265,17 @@ def test_engine_index_short_circuit_no_f10():
     finally:
         E.get_shareholder_reduction_flag = orig_r
         E.get_restricted_unlock_flag = orig_u
-    assert calls == ["r", "u"], "指数未短路，仍打了 F10（实际调用序列 %r）" % (calls,)
+    # 失败信息必须分方向：调用变多=指数没短路；变少=个股被误短路（守卫写宽了）。
+    # 只写第一种会把「守卫过宽」这类回归引到反方向（同 TTL 判据 300_000 曾报「不对齐」的教训）。
+    if calls != ["r", "u"]:
+        if len(calls) > 2:
+            _why = "指数未短路，仍打了 F10"
+        elif len(calls) < 2:
+            _why = "个股被误短路（守卫写得过宽）"
+        else:
+            _why = "调用次数对但序列/顺序异常"
+        raise AssertionError(
+            "期望 ['r','u']（仅 sh600000 各调 1 次），实得 %r —— %s" % (calls, _why))
 
 
 def test_frontend_badge_ratchet():
