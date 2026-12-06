@@ -68,14 +68,25 @@ _A_SHARE_MARKETS = ("sh", "sz", "bj")
 # 2 × timeout —— IPv6 恒不可达还各给一次）。全 A 股 5000 票 × 4s，即使
 # 10 个 worker 也要半小时 —— 网关明明已经不可用，扫描却还在一条一条地等。
 #
-# 阈值 3：**只统计慢失败**（单只 ≥5s，见 `_SCAN_GATE_SLOW_SEC`）—— 502 那种
+# 阈值 3：**只统计慢失败**（单只 ≥3.5s，见 `_SCAN_GATE_SLOW_SEC`）—— 502 那种
 # 0.2s 的快失败不熔断：它不浪费时间，而且下一只很可能就通。连着 3 只都要等
 # 一个连接超时，才说明是「网关/链路整体不可用」，而不是某只票取不到数。
 # 熔断后**不永久关死**（见 `_GATE_HOLD_SEC`）：worker 进程是长驻的，模块级状态
 # 会跨任务残留，只靠「清零」会在下一次扫描一开始就全线跳过 —— 所以按时间窗
 # 自愈，2 分钟后重新试探（再探 3 只不通就再熔断 2 分钟）。
 _SCAN_GATE_FAIL_LIMIT = 3
-_SCAN_GATE_SLOW_SEC = 5.0
+# 慢失败门槛：**必须小于单地址超时**（`AppPEPB._F10_TIMEOUT_SEC` = 4s），这是
+# 闸门能否落地的前提，不是随手取的数。
+# 旧值 5.0 是「2 × timeout」时代的产物（IPv6 白等 + IPv4，最坏 8~12.5s，见下方
+# 跨进程账本一节的实测）；v5 在调用侧把域名解析成 IPv4 字面量后，单票最坏只剩
+# 1 × timeout —— 2026-12-06 真实日志 59 条失败**全部**落在 4.01~4.62s，一条都
+# 够不到 5.0 ⇒ `_gate_note_fail(slow=…)` 恒收到 False ⇒ 熔断一次都没触发，
+# 59 只 × 4s 全白等，而账本里连一条记录都没留下。
+# 取 3.5s：压在一次连接超时之下，「等满一次 timeout」必算慢失败；502 级别的
+# 快失败（0.2s）仍被排除在熔断之外（它不浪费时间，下一只可能就通）。
+# 棘轮：`Test/test_scan_pepb_mode.py` 的 ②n0 断言本值 < `AppPEPB._F10_TIMEOUT_SEC`，
+# 超时上调而不跟着调门槛，门禁当场红。
+_SCAN_GATE_SLOW_SEC = 3.5
 _GATE_HOLD_SEC = 120.0
 _GATE_FAILS = {"streak": 0, "tripped_at": 0.0}
 
@@ -1606,8 +1617,10 @@ class Scanner:
             它根本没取数，写成「取数失败」会被读成数据故障；
           · 取数 / 参数异常 → 既有 error 行 + 跳过明细（那是「算不出来」）；
           · **熔断窗口内**（网关连续失败 ≥ `_SCAN_GATE_FAIL_LIMIT` 只）→ 同样
-            计跳过，**不再逐只等网关**：单票最坏 30s+（IPv6/IPv4 各一次连接
-            超时），全 A 股会从几分钟拖成几小时，而失败早已注定。
+            计跳过，**不再逐只等网关**：单票最坏 = 「三页里任一页 2 × 超时」≈ 9s
+            （页级重试见 `AppPEPB._VALUATION_RETRIES`），全 A 股会从几分钟拖成
+            几小时，而失败早已注定。旧注释写「30s+（IPv6/IPv4 各一次连接超时）」
+            是 v5 之前的口径，已随 IPv4 直连作废。
 
         展示列：名称 · 代码 · 市值 · D 线 · 当前 PE · 到 E 线跌幅 · 标签。
         **不带 120 日均线列**（前端 `_scanRowHtml` 的 `ma120:false`）：本模式不
@@ -1668,9 +1681,15 @@ class Scanner:
         except Exception as exc:  # noqa: BLE001 —— 名称取不到不影响命中判定
             log.info(f"[耗时-扫描-PE-Band] {code} 名称取数失败: {type(exc).__name__}: {exc}")
 
+        # 日志与**扫描结果面板逐字段对齐**（2026-12-06）：面板那一行只有
+        # `D xx` / `PE xx` / `↓x.x%`（= 到 E 线还剩多少跌幅）三格。旧行多打一个
+        # 「距D」，而它的分母是 D、距E 的分母是当前 PE —— 同一条日志里两个基数
+        # 并列，读起来必然「跟面板对不上」（601136 实测：距D=28.25% 而面板 ↓5.3%）。
+        # 分母说明见 `AppPEPB.pepb_scan_levels` 的 pct_below_d / pct_to_e 两段。
+        at_e_note = " 压线E" if lv.get("at_e") else ""
         log.info(f"[耗时-扫描-PE-Band] {code} 总{time.time() - t0:.3f}s "
-                 f"PE={lv['current_pe']} D线={lv['d_pe']} "
-                 f"距D={lv['pct_below_d']}% 距E={lv['pct_to_e']}% "
+                 f"D={lv['d_pe']:.2f} PE={lv['current_pe']:.2f} "
+                 f"距E={lv['pct_to_e']:.2f}%{at_e_note} "
                  f"区间{lv['start_date']}~{lv['end_date']}")
         return {
             "code": qualified,
@@ -1681,9 +1700,12 @@ class Scanner:
             "d_pe": lv["d_pe"],
             "e_pe": lv["e_pe"],
             "c_pe": lv["c_pe"],
-            "pct_below_d": lv["pct_below_d"],
             # 跌幅列的唯一事实源：前端只渲染，不重算（见 AppPEPB.pepb_scan_levels）
             "pct_to_e": lv["pct_to_e"],
+            # 「当前 PE 恰在 E 线上」的唯一事实源（E = 区间最低 ⇒ 严格跌破不可达）：
+            # 前端据此写「已到E」，不再用 `pct_to_e <= 0` 去猜「跌破」。
+            # `pct_below_d` 不进展示行：它的分母是 D，与到 E 线的跌幅不是同一个量。
+            "at_e": bool(lv.get("at_e")),
             "pe_window": lv["window"],
             "pe_days": lv["days"],
             "pe_years": lv["years"],

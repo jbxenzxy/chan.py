@@ -115,7 +115,9 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股 + 中证系指数）
   - 成本：每票 3 次估值翻页 + 1 次日线，实测 1.2~3.0s（与单页面板取数同量级）；
     批量扫描跑在进程池 worker 里，worker 数由 `app_config.scan_pool_workers` 决定
     （自动模式上限 4、总上限 10），全 A 股 ≈ 5000 只 / 10 worker × 2s ≈ 15 分钟 ——
-    与「买/卖点」全 A 扫描同量级，不是这个模式特有的慢。
+    与「买/卖点」全 A 扫描同量级，不是这个模式特有的慢。页级重试见
+    `_VALUATION_RETRIES`：单票最坏 = 2 页成功 + 1 页「2 × 超时」≈ 9s，只在网关
+    抖动期发生；网关**整体**不可用时由 `AppScan` 的慢失败熔断挡住，不逐只白等。
 
 **不参评（计入面板的「跳过」，不是「未命中」）**的三类，都在 ``pepb_scan_levels``
 里判、都由后端给原因：最新一条 PE ≤ 0（亏损期，最新价与 PE 不可定义）、
@@ -225,7 +227,23 @@ _SCAN_MIN_DAYS = 250
 # 带线条数（价格线之外）：5 档 = 最低 / 下中 / 中位 / 上中 / 顶（五档等距）
 _BAND_COUNT = 5
 
-_RETRIES = 1
+# ── 估值翻页的**页级重试**（2026-12-06）────────────────────────────────
+# 症状：网关抖动期「一条建连被丢」的表现是**恰好等满 `_F10_TIMEOUT_SEC`**
+# （2026-12-06 实测 59 条失败，耗时全落在 4.01~4.62s 这一档），单票因此整只
+# 判死 —— 那一轮 59/71 只丢了；几分钟后同一批代码重跑 10/10 一次成功
+# （1.2~1.5s/票），说明丢的是**连接**、数据本身是好的。页请求幂等，补一次
+# 几乎必得。
+# 为什么按页不按票：3 页里通常是中间/末页挂，重试整票会把已成功的页重拉一遍
+# （每页 0.2~0.4s），按页只花「那一页 + 退避」。
+# 为什么退避只有 150ms：只需要服务端从瞬时队列里缓过来，不等它「恢复健康」
+# （那是熔断层的事，见 `AppScan._SCAN_GATE_SLOW_SEC` 与 `_gate_tripped`）。
+_VALUATION_RETRIES = 1
+_VALUATION_RETRY_BACKOFF_SEC = 0.15
+
+# 可重试的异常：按**类名**判定，不 import eltdx —— 与 `_TRANSPORT_EXC_NAMES`
+# 同一手法（测试环境的旧版 eltdx 没有这些类也要能跑）。`ProtocolError`
+# （服务端返回坏 JSON）**不在**其中：再问一次还是坏的，只会把单票耗时翻倍。
+_RETRY_EXC_NAMES = frozenset({"TransportError"})
 
 # 进程内缓存
 _CACHE_TTL_SEC = 300.0
@@ -271,6 +289,43 @@ def _f10_base_url_v4():
     return url
 
 
+def _is_retryable_transport(exc) -> bool:
+    """是否值得**原样重发一次**的传输层失败。
+
+    判定只看类名（``_RETRY_EXC_NAMES``）与 ``OSError``（``TimeoutError`` /
+    ``URLError`` 都是它子类）—— 与 `_as_fetch_error` 同一口径，避免「这里重试、
+    那里不认」的两套标准。其余异常（参数错、序列为空、坏 JSON）一律不重试。
+    """
+    return type(exc).__name__ in _RETRY_EXC_NAMES or isinstance(exc, OSError)
+
+
+def _fetch_valuation_page(client, code6: str, indicator: str, window: str, page: int):
+    """取**一页**估值行，页级重试的唯一落点（常量说明见 `_VALUATION_RETRIES`）。
+
+    重试成功后**打一行**日志：正常行（零重试）不刷任何东西，而网关抖动期这一行
+    正是「数据其实拿到了、只是第一次被丢」的唯一证据 —— 没有它，用户只会在
+    失败明细里看到「取数失败」，误以为整轮都不可用。
+    """
+    last = None
+    for attempt in range(1 + _VALUATION_RETRIES):
+        try:
+            resp = client.stock_pepb_percentile(
+                code6, indicator=indicator, window=window, period="0",
+                page=page, page_size=_PAGE_SIZE,
+            )
+        except Exception as exc:            # noqa: BLE001 —— 只收敛传输层，见上
+            if attempt >= _VALUATION_RETRIES or not _is_retryable_transport(exc):
+                raise
+            last = exc
+            time.sleep(_VALUATION_RETRY_BACKOFF_SEC)
+            continue
+        if attempt:
+            log.info("[PE/PB Band] %s 第 %d 页重试 %d 次后取到（首次: %s）",
+                     code6, page, attempt, last)
+        return resp
+    raise last                            # pragma: no cover —— 循环必 return/raise
+
+
 def _fetch_valuation_series(code6: str, indicator: str, window: str):
     """拉全单只股票的日频估值序列 → [(YYYY-MM-DD, 值), ...]（日期升序）。
 
@@ -288,10 +343,7 @@ def _fetch_valuation_series(code6: str, indicator: str, window: str):
     out = []
     total = None
     for page in range(1, _MAX_PAGES + 1):
-        resp = client.stock_pepb_percentile(
-            code6, indicator=indicator, window=window, period="0",
-            page=page, page_size=_PAGE_SIZE,
-        )
+        resp = _fetch_valuation_page(client, code6, indicator, window, page)
         tables = list(getattr(resp, "tables", ()) or ())
         rows = list(getattr(tables[0], "rows", ()) or ()) if tables else []
         if total is None and len(tables) > 1:
@@ -595,7 +647,7 @@ def _finish_payload(market: str, code: str, kind: str, window: str,
 _TRANSPORT_EXC_NAMES = frozenset({"TransportError", "ProtocolError"})
 
 
-def _as_fetch_error(exc, source):
+def _as_fetch_error(exc, source, timeout=None, retries=None):
     """eltdx 传输层异常 → ``DataFetchError``（502 结构化 JSON，不打 traceback）。
 
     之前 ``TransportError`` 直接穿透到 FrontAPI 的兜底 500：控制台糊一屏
@@ -604,11 +656,20 @@ def _as_fetch_error(exc, source):
     侧的「取数失败」日志也随之变成一行可读原因；``__cause__`` 保留原始异常
     供 debug。``TimeoutError``/``URLError`` 都是 ``OSError`` 子类，一并命中。
     非传输层异常返回 None，由调用方 bare ``raise`` 原样放行。
+
+    ``timeout`` 默认 F10 的 4s，**行情链路必须传 `_BARS_TIMEOUT_SEC`**：文案里
+    的「单地址超时 Ns」是读者判断「该不该重扫」的依据，8s 的日线链路写成 4s
+    会让人以为它比实际更快失败（2026-12-06 修正）。
+    ``retries`` = 该链路已经在**页级**重试过几次；None 表示这条链路不重试，
+    文案里就不提重试 —— 旧文案写死的「稍后重试」是句空话（没有任何重试代码），
+    2026-12-06 按实删除。
     """
     if type(exc).__name__ in _TRANSPORT_EXC_NAMES or isinstance(exc, OSError):
+        timeout = _F10_TIMEOUT_SEC if timeout is None else timeout
+        tail = "" if retries is None else "，页级重试 %d 次后仍失败" % retries
         return DataFetchError(
-            "%s连接超时/不可达（TQLEX，单地址超时 %gs），稍后重试 —— %s: %s"
-            % (source, _F10_TIMEOUT_SEC, type(exc).__name__, exc))
+            "%s连接超时/不可达（TQLEX，单地址超时 %gs%s）—— %s: %s"
+            % (source, timeout, tail, type(exc).__name__, exc))
     return None
 
 
@@ -634,14 +695,14 @@ def _stock_series(code: str, symbol: str, kind: str, window: str):
     try:
         raw_series = _fetch_valuation_series(code, _KIND_TO_INDICATOR[kind], window)
     except Exception as exc:  # noqa: BLE001 —— 传输层异常收敛为领域异常（见下）
-        err = _as_fetch_error(exc, "估值网关")
+        err = _as_fetch_error(exc, "估值网关", _F10_TIMEOUT_SEC, _VALUATION_RETRIES)
         if err is None:
             raise
         raise err from exc
     try:
         close_map = _fetch_close_map(symbol)
     except Exception as exc:  # noqa: BLE001
-        err = _as_fetch_error(exc, "行情网关")
+        err = _as_fetch_error(exc, "行情网关", _BARS_TIMEOUT_SEC)
         if err is None:
             raise
         raise err from exc
@@ -840,8 +901,17 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         分母是**当前 PE**（与「股价还要跌多少 %」逐位相同），不是 D 线、也不是 E；
         E = ``mults[0]`` 是五档里最低那条，所以它量的是**抄底后到 E 线还剩多少
         下跌空间**（用户 2026-12-06 口径）。例：PE 23.02 / E 17.6616 ⇒ 23.28%。
-        ``current_pe <= E`` 时取非正值 ⇒ 已跌破 E 线，前端写「已破E」而不是负百分比。
-        ``pct_below_d`` 保留给日志与兼容，但**不再上屏**。
+
+        **「跌破 E 线」不存在**：``current_pe`` 是这条序列自己的末值、``E`` 是它
+        的最小值，所以 ``pct_to_e`` 恒 ≥ 0（浮点取整边界之外不会为负）—— 能到
+        的最极端就是 ``== 0``，即当日 PE 就是窗口最低（新低 / 恰好压在 E 线上）。
+        这个唯一的边界由 ``at_e`` 显式给出（布尔）。前端**不再**用
+        ``pct_to_e <= 0`` 去猜：那会把「相等」读成「跌破」，国货航 sz001391 就
+        这么被误标成「已破E」—— 实测其当前 PE 20.2889 正是 1.93 年样本的最低值。
+
+        ``pct_below_d`` = ``(D − 当前PE) / D``，量的是「已在 D 线下方多少（以 D
+        为分母）」，与 ``pct_to_e`` 的分母不同、**不可并列读**；只作统计返回
+        （测试用它对账分母口径），不上屏、也不进扫描日志（日志只打 D / PE / 距E）。
 
         不参评时 ``{"ok": True, "eligible": False, "hit": False, "reason": "…"}``
         —— 用 ``ok`` 区分「算过」与「没算成」，用 ``eligible`` 区分「能不能判」。
@@ -910,6 +980,10 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         "ok": True,
         "eligible": True,
         "hit": current_pe <= d_pe,
+        # 唯一的「压线」边界：当前 PE 就是窗口最低（今日即新低，与 E 线重合）。
+        # E = 序列最小值 ⇒ 严格「跌破」不可达，前端据这个布尔区分「已到E」与
+        # 「↓x.x%」，不用 pct_to_e <= 0 去猜（见本函数 docstring）。
+        "at_e": current_pe <= mults[0],
         "current_pe": round(current_pe, 2),
         "d_pe": d_pe,
         "e_pe": mults[0],
@@ -917,7 +991,9 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         "mults": mults,
         "pe_min": round(min(values), 4),
         "pe_median": mults[2],
-        # 低于 D 线多少个百分点（正数 = 已在 D 线下方，0 = 恰好压线）：只进日志，不上屏
+        # 低于 D 线多少个百分点（正数 = 已在 D 线下方，0 = 恰好压线）：**只作统计
+        # 返回** —— 分母是 D，与 pct_to_e 的 PE 分母不同，并列读必然「对不上」
+        # （2026-12-06 601136 的日志 距D=28.25% / 距E=5.32% 即此）。故不上屏、不进日志。
         "pct_below_d": round((d_pe - current_pe) / d_pe * 100.0, 2),
         # 「E 线比当前 PE 还低多少个百分点」= 从现价跌到 E 线（五档最低）还剩多少空间。
         # 分母必须是**当前 PE**：同一交易日价格 = PE × 隐含分母，(PE−E)/PE 与

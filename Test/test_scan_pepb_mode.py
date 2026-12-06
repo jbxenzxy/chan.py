@@ -107,7 +107,7 @@ def _extract_def(src, name, indent="    "):
 def _lv(**over):
     """一份「算得出且命中」的判定结果（形状即 pepb_scan_levels 的返回）。"""
     base = {
-        "ok": True, "eligible": True, "hit": True,
+        "ok": True, "eligible": True, "hit": True, "at_e": False,
         "current_pe": 23.02, "d_pe": 24.4978, "e_pe": 17.6616, "c_pe": 31.3341,
         "mults": [17.6616, 24.4978, 31.3341, 38.1704, 45.0066],
         "pe_min": 17.6616, "pe_median": 31.3341,
@@ -177,13 +177,16 @@ def part1():
 
     check("①a 命中行：is_pepb 为真且带市场前缀（sh600519）",
           row.get("is_pepb") is True and row.get("code") == "sh600519", row)
-    check("①b 命中行带齐展示字段（当前PE / D线 / E / C / 距D / 窗口 / 年限 / 起止）",
+    check("①b 命中行带齐展示字段（当前PE / D线 / E / C / 到E跌幅 / 压线布尔 / 窗口 / 年限 / 起止）",
           row.get("current_pe") == 23.02 and row.get("d_pe") == 24.4978
           and row.get("e_pe") == 17.6616 and row.get("c_pe") == 31.3341
-          and row.get("pct_below_d") == 6.03 and row.get("pct_to_e") == 23.28
+          and row.get("pct_to_e") == 23.28 and row.get("at_e") is False
           and row.get("pe_window") == "10Y"
           and row.get("pe_years") == 9.99 and row.get("pe_start") == "2016/12/06"
           and row.get("pe_end") == "2026/12/04", row)
+    check("①b2 展示行**不带** pct_below_d（分母是 D，与到 E 线的跌幅不是同一个量，"
+          "2026-12-06 起只留在判定函数的返回里作统计）",
+          "pct_below_d" not in row, sorted(row))
     check("①c 命中行 freq 恒为 d（本模式是日频估值，不吃扫描周期）",
           row.get("freq") == "d", row.get("freq"))
     check("①d 命中行**不带** 120 日均线字段（本模式不加载 K 线，不冒充那列）",
@@ -473,11 +476,13 @@ def part2():
             restore()
         check("②g 当前 PE=%.4f ⇒ hit=%s（D=23.75 的边界两侧）" % (cur, want),
               lv3["hit"] is want, lv3.get("pct_below_d"))
-        check("②g2 PE=%.4f ⇒ pct_to_e 手算一致；PE ≤ E(20) 时取非正（已破 E）"
+        check("②g2 PE=%.4f ⇒ pct_to_e 手算一致且**恒 ≥ 0**（E = 区间最低 ⇒ 跌破不可达），"
+              "`at_e` 恰在 PE 与 E 相等时为真"
               % cur,
               lv3["pct_to_e"] == round((cur - lv3["e_pe"]) / cur * 100, 2)
-              and (lv3["pct_to_e"] <= 0) == (cur <= lv3["e_pe"]),
-              (cur, lv3["e_pe"], lv3["pct_to_e"]))
+              and lv3["pct_to_e"] >= 0
+              and bool(lv3["at_e"]) == (cur <= lv3["e_pe"]),
+              (cur, lv3["e_pe"], lv3["pct_to_e"], lv3.get("at_e")))
 
     # ── 三类不参评 ──
     s4, cm4 = _series(-8.0)
@@ -577,6 +582,54 @@ def part2():
     check("②m2 日线超时同样 ≤ 8s（7709 与 F10 是两条独立连接，任一拖慢都会拖住单票）",
           AppPEPB._BARS_TIMEOUT_SEC <= 8.0, AppPEPB._BARS_TIMEOUT_SEC)
 
+    # ── 页级重试 + 熔断门槛的不等式（2026-12-06 故障的直接护栏）──
+    # 门槛 ≥ 单地址超时 ⇒「恰好等满一个 timeout」的失败永远进不了慢失败计数 ⇒
+    # 熔断恒不触发。真实事故：59 只 × 4.0x s 全丢、账本一条都没写、日志里没有
+    # 那一行「暂停 PE-Band 判定」。这条不等式一破，闸门就只是装饰。
+    check("②n0 熔断慢失败门槛 %.2fs 必须**小于**单地址超时 %.1fs（否则熔断永不触发）"
+          % (_sc._SCAN_GATE_SLOW_SEC, AppPEPB._F10_TIMEOUT_SEC),
+          _sc._SCAN_GATE_SLOW_SEC < AppPEPB._F10_TIMEOUT_SEC,
+          (_sc._SCAN_GATE_SLOW_SEC, AppPEPB._F10_TIMEOUT_SEC))
+
+    # 页级重试的行为（不是只看常量）：第 1 次抛传输层异常、第 2 次成功 ⇒ 照样取到
+    class TransportError(Exception):            # 只借类名，与 eltdx 同名即命中
+        pass
+
+    class _FakeClient:
+        def __init__(self, fail_times, exc=None):
+            self.fail_times, self.calls = fail_times, 0
+            self.exc = exc or TransportError("TQLEX request failed for HQServ.hq_nlp_gpsj: timed out")
+
+        def stock_pepb_percentile(self, *a, **kw):
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                raise self.exc
+            return "RESP"
+
+    fc = _FakeClient(1)
+    got = AppPEPB._fetch_valuation_page(fc, "600519", "0", "10Y", 1)
+    check("②n1 页级重试：第 1 次被丢、第 2 次取到 ⇒ 返回结果（整票不再判死）",
+          got == "RESP" and fc.calls == 2, (got, fc.calls))
+
+    fc2 = _FakeClient(99)
+    raised = False
+    try:
+        AppPEPB._fetch_valuation_page(fc2, "600519", "0", "10Y", 1)
+    except TransportError:
+        raised = True
+    check("②n2 连续失败 ⇒ 只尝试 1+%d 次就抛（不无限重试、不把单票拖成 30s）"
+          % AppPEPB._VALUATION_RETRIES,
+          raised and fc2.calls == 1 + AppPEPB._VALUATION_RETRIES, fc2.calls)
+
+    fc3 = _FakeClient(99, exc=ValueError("参数错"))
+    raised = False
+    try:
+        AppPEPB._fetch_valuation_page(fc3, "600519", "0", "10Y", 1)
+    except ValueError:
+        raised = True
+    check("②n3 非传输层异常（参数/坏数据）**不重试**，一次就抛（别把真 bug 盖成网关抖动）",
+          raised and fc3.calls == 1, fc3.calls)
+
 
 # ══════════════════════════════════════════════════════════════════════
 # ③ 前端真函数（node）
@@ -584,15 +637,15 @@ def part2():
 _ROWS = [
     {"code": "sh600519", "name": "贵州茅台", "float_mc": 21000.0, "is_pepb": True,
      "current_pe": 23.02, "d_pe": 24.4978, "e_pe": 17.6616,
-     "pct_below_d": 6.03, "pct_to_e": 23.28, "pe_years": 9.99,
+     "pct_to_e": 23.28, "at_e": False, "pe_years": 9.99,
      "pe_days": 2428, "pe_window": "10Y", "pe_end": "2026/12/04"},
     {"code": "sz300750", "name": "宁德时代", "float_mc": 12000.0, "is_pepb": True,
      "current_pe": 10.82, "d_pe": 23.3745, "e_pe": 8.0,
-     "pct_below_d": 53.72, "pct_to_e": 26.06, "pe_years": 8.47,
+     "pct_to_e": 26.06, "at_e": False, "pe_years": 8.47,
      "pe_days": 2060, "pe_window": "10Y", "pe_end": "2026/12/04"},
     {"code": "sh600036", "name": "招商银行", "float_mc": 9000.0, "is_pepb": True,
      "current_pe": 6.96, "d_pe": 6.3882, "e_pe": 8.5,
-     "pct_below_d": -8.92, "pct_to_e": -22.13, "pe_years": 9.99,
+     "pct_to_e": -22.13, "at_e": False, "pe_years": 9.99,
      "pe_days": 2421, "pe_window": "10Y", "pe_end": "2026/12/04"},
 ]
 
@@ -637,6 +690,12 @@ def part3():
         "out.push('TAG0=' + JSON.stringify(buildPepbGapTagHtml(byCode('sh600519'))));\n"
         "out.push('TAG1=' + JSON.stringify(buildPepbGapTagHtml(byCode('sh600036'))));\n"
         "out.push('TAG2=' + JSON.stringify(buildPepbGapTagHtml(byCode('sz300750'))));\n"
+        # 压线（真实可达的最极端）：当前 PE 就是窗口最低，pct_to_e = 0.0。
+        #   TAG3 带后端布尔 at_e（唯一事实源），TAG4 故意不带 —— 走 gap === 0 的退路。
+        "out.push('TAG3=' + JSON.stringify(buildPepbGapTagHtml("
+        "{current_pe: 20.29, pct_to_e: 0, at_e: true})));\n"
+        "out.push('TAG4=' + JSON.stringify(buildPepbGapTagHtml("
+        "{current_pe: 20.29, pct_to_e: 0})));\n"
         "var html = _renderPepbRows(arr);\n"
         "out.push('ORDER=' + JSON.stringify(arr.map(function (r) { return r.code; })));\n"
         "out.push('YR0=' + JSON.stringify(buildPepbYearsTagHtml({pe_years: 9.99})));\n"
@@ -694,9 +753,16 @@ def part3():
           "命中行 ↓23.3% + 下行青 + tooltip 写明 E 线",
           "↓23.3%" in kv["TAG0"] and "scan-tag-down" in kv["TAG0"]
           and "E 线" in kv["TAG0"], kv["TAG0"])
-    check("③c 当前 PE 已跌破 E 线（pct_to_e<0）⇒ 写「已破E」，不出负数或 ↑",
+    check("③c 取整边界兜底：pct_to_e<0（E 是同一序列最小值，正常取数**不可达**）"
+          "仍如实写「已破E」，不出负数或 ↑",
           "已破E" in kv["TAG1"] and "↑" not in kv["TAG1"]
           and "-" not in kv["TAG1"].split(">")[-2], kv["TAG1"])
+    check("③c4 当前 PE 恰在 E 线上（pct_to_e=0）⇒ 写「已到E」而**不是**「已破E」；"
+          "带 at_e 与不带（退路 gap===0）两种入口都必须对 —— 国货航 sz001391 的"
+          "误标就出在这里（其实当前 PE 20.2889 就是 1.93 年最低）",
+          "已到E" in kv["TAG3"] and "已破E" not in kv["TAG3"]
+          and "已到E" in kv["TAG4"] and "已破E" not in kv["TAG4"],
+          (kv["TAG3"], kv["TAG4"]))
     check("③c2 深水位的 ↓ 标签照样是下行青（26.1% 不因数值大而换色）",
           "↓26.1%" in kv["TAG2"] and "scan-tag-down" in kv["TAG2"], kv["TAG2"])
     check("③c3 第 4/5 列互换：同一行里 `D 24.50` 必须出现在 `PE 23.02` 之前",

@@ -9677,7 +9677,9 @@
         //   前端不重算档位：一旦这里也算一遍，图上与列表迟早两套数。
         // 排序（用户 2026-12-06 口径）：当前 PE **降序**。
         // 列（用户 2026-12-06 口径）：`D 24.50`（阈值）在前、`PE 23.02`（当前）在后；
-        //   标签：↓ 到 E 线（五档最低）还剩多少下跌空间，再一枚年限标签。
+        //   标签：↓ 到 E 线（五档最低）还剩多少下跌空间；PE 恰为窗口最低时写
+        //   「已到E」（不是「已破E」—— 严格跌破不可达，见 `buildPepbGapTagHtml`），
+        //   再一枚年限标签。
         //   跌幅口径由后端 `pct_to_e` 给，前端**不重算**：(PE−E)/PE 与价格跌幅同解。
         // 120 日均线列**不出**（ma120:false）：本模式不加载 K 线，用 PE-Band 自己的
         //   收盘算一条会和其余模式（前复权 K 线）同名不同口径。
@@ -9695,16 +9697,30 @@
         //   `pct_to_e = (current_pe − e_pe) / current_pe × 100` 给（唯一事实源）；
         //   前端只做格式化与配色，绝不再算一遍。
         //   配色沿用面板的下行青（与「跌破 120 日线」同一个记号：还能往下走）。
-        //   pct_to_e <= 0（已跌破 E 线）写「已破E」：负的「还能跌多少」没有意义。
+        //
+        //   **「已破E」是个不存在的状态**：E = 区间最低 PE，而当前 PE 就是同一
+        //   条序列的末值 ⇒ (PE−E)/PE 恒 ≥ 0，最极端只能是 0（当日即窗口新低）。
+        //   旧写法用 `gap <= 0` 判「已破」，把**相等**读成了**跌破** —— 国货航
+        //   sz001391 就是这么被误标的（实测当前 PE 20.2889 正是 1.93 年样本的
+        //   最低值，pct_to_e = 0.0）。故：`at_e`（后端布尔）或 gap === 0 → 「已到E」；
+        //   gap < 0 只作取整边界的兜底，仍如实写「已破E」，正常取数走不到。
         function buildPepbGapTagHtml(r) {
             var gap = Number(r.pct_to_e);
             if (!isFinite(gap) || !isFinite(Number(r.current_pe))) return "";
-            var title = "到 E 线（五档最低）还有 " + Math.max(gap, 0).toFixed(1)
-                + "% 下跌空间；E 线比当前 PE 低 " + Math.max(gap, 0).toFixed(2) + "%";
-            if (gap <= 0) {
+            if (r.at_e === true || gap === 0) {
                 return '<span class="scan-bsp-tag scan-tag-up" title="'
-                    + "当前 PE 已跌破 E 线（五档最低），无剩余下跌空间" + '">已破E</span>';
+                    + "当前 PE 与 E 线（五档最低 = 窗口最低）重合：今日即区间新低，"
+                    + "下方没有更低的历史估值可比，无剩余下跌空间"
+                    + '">已到E</span>';
             }
+            if (gap < 0) {
+                // 兜底：E 是同一序列的最小值，只有浮点取整边界能落到这里。
+                return '<span class="scan-bsp-tag scan-tag-up" title="'
+                    + "pct_to_e < 0（仅取整边界可达）：当前 PE 低于 E 线"
+                    + '">已破E</span>';
+            }
+            var title = "到 E 线（五档最低）还有 " + gap.toFixed(1)
+                + "% 下跌空间；E 线比当前 PE 低 " + gap.toFixed(2) + "%";
             return '<span class="scan-bsp-tag scan-tag-down" title="' + title
                 + '">' + "↓" + gap.toFixed(1) + '%</span>';
         }
