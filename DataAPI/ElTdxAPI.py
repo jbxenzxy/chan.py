@@ -1061,7 +1061,7 @@ def _f10_cached_fetch(tag, key, fetch, cache, ttl=None):
 
 
 def get_shareholder_reduction_plans(market, code):
-    """获取某股票的「股东增减持计划」原始列表（按代码查，进程缓存 1 天）。
+    """获取某股票的「股东增减持计划」原始列表（按代码查，进程缓存 5 分钟）。
 
     返回 list[dict]，每条字段：
         announce_date, direction, holder, identity,
@@ -1155,7 +1155,7 @@ def get_shareholder_reduction_flag(market, code, today):
     若源数据错乱导致 起始 > 截止，该行跳过。
 
     注意：本函数触发 7615 网关 HTTP 调用（eltdx >= 3.2.0 IPv4-first，直连实测
-    113~133ms、超时 3s；进程内每代码缓存 1 天；失败重试 1 次 + 连续失败熔断
+    113~133ms、超时 3s；进程内每代码缓存 5 分钟；失败重试 1 次 + 连续失败熔断
     10 分钟），**可安全同步调用**——AppEngine 在 K 线主分析路径上直接调用它。
     曾经「每次 8~12s」的卡顿根因是旧版 eltdx 默认 urlopen 走了本机不通的
     IPv6（3.2.0 已在上游修复），与本函数本身的逻辑无关。

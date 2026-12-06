@@ -49,6 +49,7 @@ T003 解禁日、T004 解禁数量（万股）、T010 总股本（万股）、T0
   ㉓ 网关级兜底没丢：≥2 个数据源在同一窗口内各自触顶 → 全局位开，其它源直接跳过
    ㉔ 缓存重置口语义：清三项缓存 + tag 级冷却 / 计数 / 触顶时刻，**不清**全局位
      （这一位不对 HTTP 暴露，只供测试隔离与排障脚本；原 `?nocache=1` 已删除）
+  ㉕ 指数（含 bj 899）在 AppEngine 入口短路，不打 F10 往返；个股照常调用（反向哨兵）
 运行：python Test/test_restricted_unlock_flag.py
 """
 import os
@@ -246,6 +247,25 @@ def test_ordering_and_non_stock_filter():
     assert [e["state"] for e in flag["events"]] == ["ahead", "past"], flag["events"]
     assert _flag(MOORE_ROWS, market="hk", code="00700") == {"active": False, "events": []}
     assert _flag(MOORE_ROWS, market="sh", code="000001") == {"active": False, "events": []}
+
+
+def test_engine_index_short_circuit_no_f10():
+    """㉕ 指数（含 bj 899）在 AppEngine 入口短路，不打 F10 往返；个股照常调用"""
+    import App.AppEngine as E
+    calls = []
+    orig_r = E.get_shareholder_reduction_flag
+    orig_u = E.get_restricted_unlock_flag
+    E.get_shareholder_reduction_flag = lambda *a, **k: calls.append("r") or {}
+    E.get_restricted_unlock_flag = lambda *a, **k: calls.append("u") or {}
+    try:
+        for mkt, code in (("bj", "899050"), ("sh", "000001"), ("sz", "399001"),
+                          ("hk", "HSI"), ("sh", "600000")):
+            E._get_reduction_flag(mkt, code, "2026-12-05")
+            E._get_unlock_flag(mkt, code, "2026-12-05")
+    finally:
+        E.get_shareholder_reduction_flag = orig_r
+        E.get_restricted_unlock_flag = orig_u
+    assert calls == ["r", "u"], "指数未短路，仍打了 F10（实际调用序列 %r）" % (calls,)
 
 
 def test_frontend_badge_ratchet():
@@ -651,6 +671,8 @@ def main():
     print("[PASS] ㉓ 网关级熔断仍收口（多源同时触顶）")
     test_cache_reset_clears_tag_breaker_but_keeps_global()
     print("[PASS] ㉔ 重置口清 tag 级冷却、不清网关级全局位")
+    test_engine_index_short_circuit_no_f10()
+    print("[PASS] ㉕ 指数（含 bj 899）入口短路，零 F10 往返；个股照常调用")
     print("ALL 限售解禁徽标 TESTS PASS")
 
 

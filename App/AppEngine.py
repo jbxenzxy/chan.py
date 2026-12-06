@@ -282,13 +282,14 @@ def _get_reduction_flag(market, code, today):
 
     注意：这里取的是「减持计划」窗口（**公告日 N001 ~ 变动截止日 N010**），
     即潜在抛压区间——计划一经公告，抛压即告成立，直到窗口截止；不是已发生的
-    实际成交。N009（变动起始日）仅作 N001 缺失时的回退。
+    实际成交。N009（变动起始日）仅作 N001 缺失时的回退。指数（is_index=True，
+    含 bj 899 段）在入口短路，零网络往返。
 
     性能：底层走 eltdx >= 3.2.0 官方 F10Client（3.2.0 起 F10 默认 IPv4-first，
     直连实测 113~133ms；进程内每代码缓存 5 分钟；失败重试 1 次 + 熔断），可安全
     同步调用；曾有版本因旧版 eltdx 默认 urlopen 被本机 IPv6 黑洞拖到 8~12s/次。
     """
-    if not today:
+    if not today or is_index(market, code):
         return {"active": False, "windows": []}
     return get_shareholder_reduction_flag(market, code, today)
 
@@ -296,7 +297,8 @@ def _get_reduction_flag(market, code, today):
 def _get_unlock_flag(market, code, today):
     """获取「限售解禁」标记（委托 ElTdxAPI，读通达信 F10 股本结构 restricted）。
 
-    today 取屏幕上当前交易日（K 线最新一根日期）。与减持标记的分工：
+    today 取屏幕上当前交易日（K 线最新一根日期）；指数（is_index=True，含
+    bj 899 段）在入口短路，零网络往返。与减持标记的分工：
       减持 = 已公告的减持计划窗口（股东**已获准**卖）；
       解禁 = 限售股转为可流通（股东**刚取得**卖的权利）。
     摩尔线程 688795 / 2026-12-07 解禁 18590.6 万股（占总股本 39.55%）属后者——
@@ -306,7 +308,7 @@ def _get_unlock_flag(market, code, today):
     进程内每代码缓存 5 分钟；K 线页首次加载多约 0.7s（解禁日历 + 股本结构两次
     往返，实测 572ms + 347ms），之后走缓存。只有真要显示解禁徽标时才取股本结构。
     """
-    if not today:
+    if not today or is_index(market, code):
         return {"active": False, "events": []}
     return get_restricted_unlock_flag(market, code, today)
 
