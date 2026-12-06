@@ -944,9 +944,9 @@ def part4():
     #   node 不在位时行为 3 条降级为 1 条 SKIP（与 ③ 段同约定）。
     pepb_fn = _extract_fn(appjs, "updateScanRecentDisabled")
     check("④v1 快照状态挂函数自身（`_pepbSrc`）、不引入模块级变量"
-          "（否则其它 harness 抽段执行必 ReferenceError）",
-          "_pepbSrc" in pepb_fn
-          and not re.search(r"\bvar _pepbSrcSnapshot\b", appjs),
+          "（`_pepbSrcSnapshot` 这个名字整体禁用：模块级声明会让其它 harness"
+          " 抽段执行必 ReferenceError）",
+          "_pepbSrc" in pepb_fn and not re.search(r"\b_pepbSrcSnapshot\b", appjs),
           "状态位置不对")
     node = shutil.which("node")
     if node:

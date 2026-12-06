@@ -8220,9 +8220,10 @@
             // 进入/退出 PE-Band 的跃迁沿：采快照 / 按快照回勾。退出不回勾就是
             //   把用户勾过的来源静默丢弃（切一次模式回来必须手动重勾）。
             //   ⚠ 状态挂在**函数自身**（`updateScanRecentDisabled._pepbSrc`）而不是模块级
-            //   变量：本函数被 4 个测试以 node 抽段方式独立执行（回测 / 连涨 / RSI / PE-Band 各自的抽段段），
+            //   变量：有 3 个测试用 node 抽段**真执行**本函数（回测 / 连涨 / PE-Band），
             //   抽段契约是「只认入参与 DOM/window」——模块级变量会让别的 harness 直接
-            //   ReferenceError（2026-12-06 门禁实测：scan_backtest / scan_lianzhang 两项变红）。
+            //   ReferenceError（2026-12-06 门禁实测：未打补丁的 scan_backtest /
+            //   scan_lianzhang 两项变红）。RSI 只抽函数做静态正则、不执行，故不计入。
             //   挂函数上则无需改任何 harness。
             //   只在 非pepb → pepb 跃迁采一次：本函数在 init 与每次模式切换都会跑，
             //   无条件快照会把已清成 false 的值写回快照，退出时永远恢复不出 true。

@@ -8,9 +8,7 @@ __pycache__
 # PE-Band 熔断的跨进程「已打过提示」标记（_gate_mute_path() = 共享账本 + ".mute"）。
 # 账本 App/pepb_gate.log 被上面的 *.log 挡住，而 .log.mute 后缀**不匹配** *.log，
 # 故需单列这一条。同属运行时产物（跑一次扫描就会重写），与 scan_tasks.db 同一约定。
-# 注意：该文件**已被跟踪**，新增本条目不会自动生效，须先执行
-#     git rm --cached App/pepb_gate.log.mute
-# 并随下次提交落库。
+# 2026-12-06 已连同索引与工作区一并移除；保留本规则是为了让它**保持**不被跟踪。
 App/pepb_gate.log*
 *.db
 config.yaml
