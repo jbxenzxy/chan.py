@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import date, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +50,7 @@ sys.path.insert(0, ROOT)
 
 from App import AppPEPB                                  # noqa: E402
 from App import AppScan as _sc                           # noqa: E402
+from App import AppUtils                                 # noqa: E402
 from App.AppErrors import DataFetchError                 # noqa: E402
 
 APPJS = os.path.join(ROOT, "Frontend", "app.js")
@@ -196,6 +198,23 @@ def part1():
               r.get("skipped") is True and r.get("reason") == reason
               and r.get("is_pepb") is False and "error" not in r, r)
 
+    # ── 非个股（指数 / ETF / 可转债）：跳过，且**不**写跳过明细 ──
+    _LV_CURRENT[0] = {"ok": True, "eligible": False, "hit": False,
+                      "non_stock": True, "reason": "非个股（指数 / 基金 / 债券）"}
+    sess = _sc.new_scan_session()[1]
+    try:
+        _sc.clear_scan_skip(sess.token)
+        r_ns, _ = _run_pepb("880008", prefix="1")
+        skips_ns = _sc.scan_skip_snapshot(sess.token)
+    finally:
+        _sc.drop_scan_session(sess.token)
+    check("①j2 非个股（指数 / ETF）→ skipped=True 且**不是** error 行"
+          "（用户口径：直接跳过，不写「取数失败」）",
+          r_ns.get("skipped") is True and r_ns.get("is_pepb") is False
+          and "error" not in r_ns and "非个股" in (r_ns.get("reason") or ""), r_ns)
+    check("①j3 非个股**不进**跳过明细（全 A 股里指数/ETF 上千只，逐条会把真异常淹掉）",
+          skips_ns == [], skips_ns)
+
     # ── 港股 / 期货代码：按不参评处理，不走估值链 ──
     _LV_CURRENT[0] = _lv()
     row_hk, calls_hk = _run_pepb("00700", prefix="hk")
@@ -220,6 +239,63 @@ def part1():
           "error" in row_err and "PE-Band" in row_err["error"], row_err)
     check("①m 取数异常同时进本次扫描的跳过明细（不是静默少一只）",
           any("600519" in s and "PE-Band" in s for s in skips), skips)
+
+    # ── 熔断：网关连挂时可继续一条一条等 30s，全 A 股会拖成几小时 ──
+    #    worker 是长驻进程，模块级计数不能永久关死 ⇒ 按时间窗自愈（见 AppScan）。
+    _sc._GATE_FAILS.update({"streak": 0, "tripped_at": 0.0, "logged": False})
+    orig_lv2 = AppPEPB.pepb_scan_levels
+    orig_slow = _sc._SCAN_GATE_SLOW_SEC
+    _sc._SCAN_GATE_SLOW_SEC = 0.0      # 桩是瞬时抛异常，这里把它当作「慢失败」看
+    gate_calls = []
+
+    def _boom(market, cd, window="10Y"):
+        gate_calls.append((market, cd))
+        raise DataFetchError("TQLEX request failed for HQServ.hq_nlp_gpsj: timed out")
+
+    try:
+        AppPEPB.pepb_scan_levels = _boom
+        err_rows = [_sc.scanner.scan_one("000002", prefix="0", mode="pepb")
+                    for _ in range(_sc._SCAN_GATE_FAIL_LIMIT)]
+        n_before = len(gate_calls)
+        r_gate = _sc.scanner.scan_one("000063", prefix="0", mode="pepb")
+        n_during = len(gate_calls)
+    finally:
+        AppPEPB.pepb_scan_levels = orig_lv2
+        _sc._SCAN_GATE_SLOW_SEC = orig_slow
+    check("①n 连续 %d 只取数超时后，第 %d 只**不再打网关**（不再逐只等 30s）"
+          % (_sc._SCAN_GATE_FAIL_LIMIT, _sc._SCAN_GATE_FAIL_LIMIT + 1),
+          n_before == _sc._SCAN_GATE_FAIL_LIMIT and n_during == n_before,
+          (n_before, n_during))
+    check("①n2 熔断期那只是 skipped（计入跳过）+ reason 说明「网关连续失败」，"
+          "不是 error 行（否则前端跳过明细会刷满 5000 条）",
+          r_gate.get("skipped") is True and "error" not in r_gate
+          and "网关" in (r_gate.get("reason") or ""), r_gate)
+    check("①n3 熔断前的 %d 只仍是 error 行（真失败要留痕，不能被熔断吞掉）"
+          % _sc._SCAN_GATE_FAIL_LIMIT,
+          all("error" in r for r in err_rows), [list(r) for r in err_rows])
+
+    # 快失败（502，0.2s 就返回）**不该**计入熔断：它不浪费时间，下一只可能就通
+    _sc._GATE_FAILS.update({"streak": 0, "tripped_at": 0.0, "logged": False})
+    for _ in range(_sc._SCAN_GATE_FAIL_LIMIT * 3):
+        _sc._gate_note_fail(False)
+    check("①n3b 快失败（< %gs）连续多次也不熔断 —— 只有「慢失败」才算网关不可用"
+          % _sc._SCAN_GATE_SLOW_SEC,
+          _sc._GATE_FAILS["streak"] == 0 and _sc._gate_tripped() is False,
+          _sc._GATE_FAILS.copy())
+
+    # 自愈：窗口过期后重新试探（worker 长驻，不能永久关死）
+    _sc._GATE_FAILS.update({"streak": _sc._SCAN_GATE_FAIL_LIMIT,
+                            "tripped_at": time.time(), "logged": True})
+    check("①n4 熔断窗口内 `_gate_tripped()` 为真（按时间窗，不按调用次数）",
+          _sc._gate_tripped() is True, _sc._GATE_FAILS.copy())
+    _sc._GATE_FAILS["tripped_at"] = time.time() - _sc._GATE_HOLD_SEC - 1
+    check("①n5 熔断 %d 秒后自动解除（长驻 worker 不能把下一次扫描也关死）"
+          % int(_sc._GATE_HOLD_SEC),
+          _sc._gate_tripped() is False, _sc._GATE_FAILS.copy())
+    _sc._gate_note_ok()
+    check("①n6 一次成功即清零连续失败计数（偶发 502 不算熔断）",
+          _sc._GATE_FAILS["streak"] == 0 and _sc._gate_tripped() is False,
+          _sc._GATE_FAILS.copy())
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -335,8 +411,8 @@ def part2():
           lv6["eligible"] is False and "数据过旧" in lv6["reason"], lv6)
 
     # ── 参数与族群拒绝（零网络：都在取数之前）──
-    for args, why in ((("hk", "00700"), "港股"), (("sh", "000300"), "指数"),
-                      (("sh", "60051"), "长度"), (("sh", "abcdef"), "长度")):
+    for args, why in ((("hk", "00700"), "港股"), (("sh", "60051"), "长度"),
+                      (("sh", "abcdef"), "长度")):
         try:
             AppPEPB.pepb_scan_levels(*args)
             ok = False
@@ -344,10 +420,39 @@ def part2():
             ok = True
         check("②k 拒绝 %s（%s）—— 抛 DataFetchError，不静默返回" % (args, why), ok)
 
+    # ── 非个股：**不参评**而不是报错（指数 / ETF / 可转债）──
+    #    用户口径：指数、ETF 直接跳过，日志只写「非个股」，不写「取数失败」。
+    #    这里全是零网络（判定排在取数之前），所以可以放心逐只跑。
+    for args, why in ((("sh", "880008"), "通达信板块指数"),
+                      (("sh", "000300"), "沪深300指数"),
+                      (("sh", "520500"), "沪市 ETF"),
+                      (("sz", "159915"), "深市 ETF"),
+                      (("sz", "123456"), "深市可转债")):
+        r = AppPEPB.pepb_scan_levels(*args)
+        check("②k2 非个股 %s（%s）⇒ eligible=False + non_stock=True，不抛异常" % (args, why),
+              r.get("ok") is True and r.get("eligible") is False
+              and r.get("non_stock") is True and r.get("hit") is False, r)
+
+    check("②k3 个股不被误判成非个股（误判 = 静默漏扫，比多扫一只 ETF 严重）",
+          all(AppUtils.is_stock(m, c) for m, c in
+              (("sh", "600519"), ("sh", "688981"), ("sh", "900901"),
+               ("sz", "000001"), ("sz", "300750"), ("bj", "830799")))
+          and not any(AppUtils.is_stock(m, c) for m, c in
+                      (("sh", "880008"), ("sh", "520500"), ("sh", "019547"),
+                       ("sz", "159915"), ("bj", "899050"))),
+          "个股与非个股判定见 AppUtils.is_stock")
+
     check("②l 不参评的三个阈值都是模块常量（单一来源，且有注释说明来由）",
           isinstance(AppPEPB._SCAN_STALE_DAYS, int) and AppPEPB._SCAN_STALE_DAYS > 0
           and isinstance(AppPEPB._SCAN_MIN_DAYS, int) and AppPEPB._SCAN_MIN_DAYS >= 120,
           (AppPEPB._SCAN_STALE_DAYS, AppPEPB._SCAN_MIN_DAYS))
+
+    # ── 网关超时：单票最坏耗时 = 地址数 × 超时（IPv4-first 逐地址各给一次）──
+    #    实测 DNS 给 1 个 IPv6 + 1 个 IPv4、IPv6 恒不可达 ⇒ 15s 超时 = 单票 30s。
+    check("②m F10 超时 ≤ 8s（实测正常翻 3 页 1.2~2.6s；15s 在双地址下等于单票 30s）",
+          AppPEPB._F10_TIMEOUT_SEC <= 8.0, AppPEPB._F10_TIMEOUT_SEC)
+    check("②m2 日线超时同样 ≤ 8s（7709 与 F10 是两条独立连接，任一拖慢都会拖住单票）",
+          AppPEPB._BARS_TIMEOUT_SEC <= 8.0, AppPEPB._BARS_TIMEOUT_SEC)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -409,6 +514,8 @@ def part3():
         "out.push('ORDER=' + JSON.stringify(arr.map(function (r) { return r.code; })));\n"
         "out.push('YR0=' + JSON.stringify(buildPepbYearsTagHtml({pe_years: 9.99})));\n"
         "out.push('YR1=' + JSON.stringify(buildPepbYearsTagHtml({pe_years: 8.47})));\n"
+        "out.push('YR2=' + JSON.stringify(buildPepbYearsTagHtml({pe_years: null})));\n"
+        "out.push('TAGSFIXED=' + (html.indexOf('scan-col-tags-fixed') >= 0));\n"
         "out.push('NUM=' + JSON.stringify([_pepbNum(23.02), _pepbNum(null), _pepbNum(6.4, 1)]));\n"
         "out.push('HASMA=' + (html.indexOf('scan-col-ma') >= 0));\n"
         "out.push('HASPE=' + (html.indexOf('PE 23.02') >= 0));\n"
@@ -453,8 +560,12 @@ def part3():
           "↑8.9%" in kv["TAG1"] and "scan-tag-up" in kv["TAG1"], kv["TAG1"])
     check("③c2 深水位的 ↓ 标签照样是下行青（53.7% 不因数值大而换色）",
           "↓53.7%" in kv["TAG2"] and "scan-tag-down" in kv["TAG2"], kv["TAG2"])
-    check("③d 年限标签只在**不足 10 年**时出现（9.99 年不占位 / 8.47 年出 8.5年）",
-          kv["YR0"] == "" and "8.5年" in kv["YR1"], (kv["YR0"], kv["YR1"]))
+    check("③d 年限标签**恒出一格**（满窗口写「10年」/ 不足写实际年限 / 缺值 `--`）"
+          "—— 恒定列数才能消除「有的行 7 列、有的行 6 列」",
+          "10年" in kv["YR0"] and "8.5年" in kv["YR1"] and "--" in kv["YR2"],
+          (kv["YR0"], kv["YR1"], kv["YR2"]))
+    check("③d2 标签列带定宽类 `scan-col-tags-fixed`（列边界逐行对齐的前提）",
+          kv["TAGSFIXED"] is True, kv["TAGSFIXED"])
     check("③e 数值格式：两位小数，缺值出 --（不写 0）",
           kv["NUM"] == ["23.02", "--", "6.4"], kv["NUM"])
     check("③f 行里**不出** 120 日均线列（ma120:false 生效）", kv["HASMA"] is False, kv["HASMA"])
@@ -464,6 +575,10 @@ def part3():
     check("③i 口径行写明判据与三类不参评",
           "最新 PE ≤ D 线" in kv["CAL"] and "亏损期" in kv["CAL"]
           and "250" in kv["CAL"], kv["CAL"])
+    check("③i2 口径行**不再**复述窗口与档位定义（用户裁定：窗口标题已有、"
+          "E/C 定义不该挤占判据位置）",
+          "10Y 窗口" not in kv["CAL"] and "E=区间最低" not in kv["CAL"]
+          and "C=区间中位数" not in kv["CAL"], kv["CAL"])
     check("③j 终态汇总：`PE 低于 D 线 N 只` + 市场分布 + 口径行都在",
           "PE 低于 D 线" in kv["FIN"] and "3</span> 只" in kv["FIN"]
           and "最新 PE ≤ D 线" in kv["FIN"] and "上海" in kv["FIN"], kv["FIN"][:400])
@@ -543,10 +658,30 @@ def part4():
           and "_band_mults(values)" in _extract_def(pepb_src, "pepb_scan_levels", ""),
           "未复用面板链路")
 
-    # ── CSS ──
-    check("④q CSS 有 `.scan-col-pe` / `.scan-col-dpe` 两列（右对齐 + tabular-nums）",
-          ".scan-col-pe {" in css and ".scan-col-dpe {" in css
-          and css.count("font-variant-numeric: tabular-nums") >= 2, "样式缺失")
+    # ── CSS：数值列左对齐 + 标签列定宽（列边界对齐的两条前提）──
+    pe_css = css[css.index(".scan-col-pe {"):css.index(".scan-col-pe {") + 320]
+    dpe_css = css[css.index(".scan-col-dpe {"):css.index(".scan-col-dpe {") + 320]
+    check("④q `.scan-col-pe` / `.scan-col-dpe` 两列**左对齐** + tabular-nums"
+          "（右对齐时位数不同 ⇒ 行首 `PE ` 前缀各占一位，逐行犬牙交错）",
+          "text-align: left" in pe_css and "text-align: left" in dpe_css
+          and "text-align: right" not in pe_css and "text-align: right" not in dpe_css
+          and "tabular-nums" in pe_css and "tabular-nums" in dpe_css, (pe_css, dpe_css))
+    fix_css = css[css.index(".scan-col-tags-fixed {"):]
+    check("④q2 `.scan-col-tags-fixed` 定宽 96px + 左对齐，且定义在 `.scan-col-tags` **之后**"
+          "（同优先级 `!important`，写在前面会被父类的 flex:0 1 auto 覆盖）",
+          "flex: 0 0 96px" in fix_css[:200] and "text-align: left" in fix_css[:200]
+          and "justify-content: flex-start" in fix_css[:200]
+          and css.index(".scan-col-tags-fixed {") > css.index(".scan-col-tags {"),
+          "定宽规则缺失或被父类覆盖")
+
+    # ── 非个股的日志文案（用户点名的控制台输出）──
+    ns_body = _extract_def(scan_src, "_scan_one_pepb", "    ")
+    check("④s 非个股日志 = 「[耗时-扫描-PE-Band] {code} 非个股，"
+          "PE-Band 扫描只针对个股」，且**不带**耗时/「取数失败」",
+          '[耗时-扫描-PE-Band] {code} 非个股，' in ns_body
+          and 'PE-Band 扫描只针对个股")' in ns_body,
+          ns_body[ns_body.index("非个股") - 40:ns_body.index("非个股") + 80]
+          if "非个股" in ns_body else "文案缺失")
 
     # ── 前端不重算档位 ──
     for f in ("_renderPepbRows", "buildPepbGapTagHtml"):

@@ -62,6 +62,52 @@ _RSI_BAD_THRESHOLD_WARNED = False
 # 反向依赖估值模块的内部实现 —— 两边都只是「市场代码词表」，由本注释钉住同源。
 _A_SHARE_MARKETS = ("sh", "sz", "bj")
 
+# ── 估值网关（7615 F10）连续失败熔断 ──────────────────────────────────
+# 为什么需要：PE-Band 单票要打 1~3 次 F10 估值请求，而网关抖动时一次请求的
+# 最坏耗时有**两个**连接超时叠加（IPv4-first 对 DNS 的每个地址各给一次超时，
+# 实测 IPv6 恒不可达 ⇒ 单票 30s+）。全 A 股 5000 票 × 30s，即使 10 个 worker
+# 也要 4 小时 —— 网关明明已经不可用，扫描却还在一条一条地等。
+#
+# 阈值 3：**只统计慢失败**（单只 ≥5s，见 `_SCAN_GATE_SLOW_SEC`）—— 502 那种
+# 0.2s 的快失败不熔断：它不浪费时间，而且下一只很可能就通。连着 3 只都要等
+# 一个连接超时，才说明是「网关/链路整体不可用」，而不是某只票取不到数。
+# 熔断后**不永久关死**（见 `_GATE_HOLD_SEC`）：worker 进程是长驻的，模块级状态
+# 会跨任务残留，只靠「清零」会在下一次扫描一开始就全线跳过 —— 所以按时间窗
+# 自愈，2 分钟后重新试探（再探 3 只不通就再熔断 2 分钟）。
+_SCAN_GATE_FAIL_LIMIT = 3
+_SCAN_GATE_SLOW_SEC = 5.0
+_GATE_HOLD_SEC = 120.0
+_GATE_FAILS = {"streak": 0, "tripped_at": 0.0, "logged": False}
+
+
+def _gate_tripped():
+    """当前是否处于熔断窗口内（进程内状态，各 worker 独立计数）。"""
+    if _GATE_FAILS["streak"] < _SCAN_GATE_FAIL_LIMIT:
+        return False
+    return (time.time() - _GATE_FAILS["tripped_at"]) < _GATE_HOLD_SEC
+
+
+def _gate_note_fail(slow):
+    """记一次取数失败；``slow`` 为假时不计入熔断计数（快失败不当成网关不可用）。
+
+    跨过阈值时打**一行**日志（不按票刷 —— 与 `_RSI_BAD_THRESHOLD_WARNED` 同理：
+    全 A 股会刷出几千条同文，把真正的问题日志淹掉）。
+    """
+    if not slow:
+        return
+    _GATE_FAILS["streak"] += 1
+    if _GATE_FAILS["streak"] >= _SCAN_GATE_FAIL_LIMIT and not _GATE_FAILS["logged"]:
+        _GATE_FAILS["tripped_at"] = time.time()
+        _GATE_FAILS["logged"] = True
+        log.info(f"[耗时-扫描-PE-Band] 估值网关连续 {_SCAN_GATE_FAIL_LIMIT} 只取数超时，"
+                 f"暂停 PE-Band 判定 {int(_GATE_HOLD_SEC)}s（期间票计入跳过，网关恢复后需重扫）")
+
+
+def _gate_note_ok():
+    """一次成功就把计数清零 —— 网关是好的，前面的失败只是抖动。"""
+    _GATE_FAILS["streak"] = 0
+    _GATE_FAILS["logged"] = False
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # 扫描态 + 预过滤 / 行业索引读取
@@ -1432,10 +1478,17 @@ class Scanner:
         四类结果（与其余模式同一套「命中 / 未命中 / 跳过 / 出错」形状）：
           · 命中（``最新 PE ≤ D 线``）→ 带齐展示字段的行，进结果列表；
           · 未命中 → ``is_pepb=False``，静默（与连涨 / RSI 同约定，不刷日志）；
-          · **不参评**（亏损期 / 数据过旧 / 历史不足 / 港股）→ ``skipped=True``
-            + ``reason``，由前端计入「跳过」；**不**写 append_scan_skip ——
-            全 A 股里亏损股上千只，逐条进跳过明细会把真正的异常淹掉；
-          · 取数 / 参数异常 → 既有 error 行 + 跳过明细（那是「算不出来」）。
+          · **不参评**（亏损期 / 数据过旧 / 历史不足 / 港股 / 非个股）→
+            ``skipped=True`` + ``reason``，由前端计入「跳过」；**不**写
+            append_scan_skip —— 全 A 股里亏损股上千只，逐条进跳过明细会把真正的
+            异常淹掉；
+          · **非个股**（指数 / ETF / 可转债，`AppUtils.is_stock` 判定）→ 同为
+            不参评，但日志单列一行「非个股，PE-Band 扫描只针对个股」且不带耗时：
+            它根本没取数，写成「取数失败」会被读成数据故障；
+          · 取数 / 参数异常 → 既有 error 行 + 跳过明细（那是「算不出来」）；
+          · **熔断窗口内**（网关连续失败 ≥ `_SCAN_GATE_FAIL_LIMIT` 只）→ 同样
+            计跳过，**不再逐只等网关**：单票最坏 30s+（IPv6/IPv4 各一次连接
+            超时），全 A 股会从几分钟拖成几小时，而失败早已注定。
 
         展示列：名称 · 代码 · 市值 · 当前 PE · D 线 · 距 D 线 · 标签。
         **不带 120 日均线列**（前端 `_scanRowHtml` 的 `ma120:false`）：本模式不
@@ -1451,17 +1504,37 @@ class Scanner:
             return {"code": qualified, "is_pepb": False, "skipped": True,
                     "reason": f"{market.upper() or '未知'} 无 A 股口径 PE"}
 
+        # 熔断窗口内**不再逐只等网关**（单票最坏 30s+，见模块级
+        # `_SCAN_GATE_FAIL_LIMIT`）：直接计跳过，让整轮扫描尽快收尾。
+        if _gate_tripped():
+            return {"code": qualified, "is_pepb": False, "skipped": True,
+                    "reason": (f"估值网关连续失败（>{_SCAN_GATE_FAIL_LIMIT} 只），"
+                               f"本票未判定；熔断 {int(_GATE_HOLD_SEC)}s 后自愈")}
+
         try:
             from App.AppPEPB import pepb_scan_levels
             lv = pepb_scan_levels(market, code, "10Y")
         except Exception as exc:  # noqa: BLE001 —— 单票取数失败收敛为「跳过」
+            _gate_note_fail((time.time() - t0) >= _SCAN_GATE_SLOW_SEC)
             append_scan_skip(f"{code} - PE-Band: {exc}")
             log.info(f"[耗时-扫描-PE-Band] {code} 取数失败: {exc}, "
                      f"总{time.time() - t0:.3f}s")
             return {"error": f"PE-Band: {exc}"}
+        else:
+            # 非个股的判定排在取数之前，**没碰网关** —— 不能当成「网关恢复」的证据，
+            # 否则一屏指数/ETF 就能把连续失败计数清零，熔断形同虚设。
+            if not lv.get("non_stock"):
+                _gate_note_ok()
 
         if not lv.get("eligible"):
-            # 不参评：不写 errno 级错误，只带原因回前端（计入「跳过」）
+            # 不参评：不写 errno 级错误，只带原因回前端（计入「跳过」）。
+            # 非个股（指数 / ETF / 可转债）单列一行、且**不带耗时**：它根本没取数，
+            # 「取数失败 … 总0.000s」会被读成数据故障，与「这只标的不该扫」语义相反。
+            if lv.get("non_stock"):
+                log.info(f"[耗时-扫描-PE-Band] {code} 非个股，"
+                         f"PE-Band 扫描只针对个股")
+                return {"code": qualified, "is_pepb": False, "skipped": True,
+                        "reason": lv.get("reason", "非个股")}
             return {"code": qualified, "is_pepb": False, "skipped": True,
                     "reason": lv.get("reason", "")}
 

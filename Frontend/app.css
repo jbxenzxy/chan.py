@@ -639,21 +639,25 @@
             color: rgba(0, 240, 240, 0.6) !important;
         }
         /* PE-Band 扫描结果列：当前 PE（排序键）+ D 线（阈值）。
-           两列都是**数值比较列**，故右对齐 + tabular-nums —— 比例字体下 "5.44" 与
-           "198.03" 目视长度差一倍，小数点/整数位对不齐就比不出大小。
+           对齐 = **左对齐**（与整面板其余列一致）：右对齐时 "PE 152.49" 与
+           "PE 35.72" 因为数字位数不同，行首那个 "PE" 前缀会各占一个位置，逐行
+           看上去就是一排犬牙交错 —— 面板没有表头行，前缀本身就是列标签，它必须
+           钉在列首。tabular-nums 保留（等宽数字让 "152.49" 与 "35.72" 的字符格
+           一致，竖着扫数字不跳）。min-width 58/52 = 实测 "PE 152.49" ~55px +
+           3px 余量；再宽会挤掉名称列（480 面板下 7 列刚好铺满）。
            两列都带 `PE ` / `D ` 前缀：面板没有表头行（其余模式的列靠格式自解释），
            光秃秃的 "23.02 24.50" 读者分不清哪个是当前值、哪个是阈值。
            当前 PE 用正文灰（#a8b2d1，比其余列亮一档）：它是排序键，也是用户扫
            结果时唯一要横向比的数；D 线是"门槛"，退一档灰即可。 */
         .scan-col-pe {
-            flex: 0.86 1 0 !important; min-width: 62px !important;
-            text-align: right !important; color: #a8b2d1 !important;
+            flex: 0.86 1 0 !important; min-width: 58px !important;
+            text-align: left !important; color: #a8b2d1 !important;
             font-size: 11px !important; white-space: nowrap !important;
             font-variant-numeric: tabular-nums !important;
         }
         .scan-col-dpe {
-            flex: 0.76 1 0 !important; min-width: 56px !important;
-            text-align: right !important; color: #8892b0 !important;
+            flex: 0.76 1 0 !important; min-width: 52px !important;
+            text-align: left !important; color: #8892b0 !important;
             font-size: 11px !important; white-space: nowrap !important;
             font-variant-numeric: tabular-nums !important;
         }
@@ -691,6 +695,19 @@
             display: flex !important; justify-content: flex-end !important;
             gap: 2px !important; flex-wrap: nowrap !important;
             overflow: hidden !important;
+        }
+        /* PE-Band 面板专用：标签列**定宽**且左对齐（必须写在 `.scan-col-tags`
+           之后 —— 两条规则同优先级、都带 `!important`，后者覆盖前者；上一版
+           写在前面时定宽全被 `flex: 0 1 auto` 覆盖，实测 tags 宽 56/62.8px
+           逐行不同，前面每列跟着漂 1.4~6.8px，正是"犬牙交错"）。
+           定宽 96px 后，权重列的摊分基数逐行相同 ⇒ 列边界才可能严格对齐；
+           `min-width` 必须与 basis 同宽，否则窄面板下浏览器收缩各行不一致，
+           对齐又没了。96px = 最长 "↓100.0%"（~48px）+ gap 2 + "10年"（~27px）
+           + 余量；`max-width` 必须覆盖父类给的 96px 上限，否则第二个标签被切。 */
+        .scan-col-tags-fixed {
+            flex: 0 0 96px !important; min-width: 96px !important;
+            max-width: 96px !important;
+            justify-content: flex-start !important; text-align: left !important;
         }
         .scan-bsp-tags {
             display: inline-flex !important; gap: 2px !important;

@@ -149,7 +149,12 @@ log = get_logger(__name__)
 # 常量
 # ═══════════════════════════════════════════════════════════════════════
 
-_F10_TIMEOUT_SEC = 15.0
+# 7615 F10 网关超时。**不是**单次请求的时长 —— eltdx 的 IPv4-first 连接器会对
+# DNS 返回的每个地址各给一次超时：static.tdx.com.cn 同时解析出 1 个 IPv6 与
+# 1 个 IPv4（实测 IPv6 恒不可达），网关抖动时两次连接超时叠加，所以「一只票
+# 30.2s」= 2 × 15s，而不是 15s。6s 的依据：正常翻 3 页实测 1.2~2.6s（单页
+# <1s），6s 已是 2 倍余量；最坏 2 个地址也只要 12s，比 30s 少一半以上。
+_F10_TIMEOUT_SEC = 6.0
 _BARS_TIMEOUT_SEC = 8.0
 
 # eltdx 仅服务 A 股个股（7709 的 Market 枚举只有 SZ/SH/BJ；港股 F10 另走 hk_*）
@@ -731,8 +736,13 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
 
         不参评时 ``{"ok": True, "eligible": False, "hit": False, "reason": "…"}``
         —— 用 ``ok`` 区分「算过」与「没算成」，用 ``eligible`` 区分「能不能判」。
+
+        四类不参评：亏损期 / 数据过旧 / 历史不足，以及**非个股**（指数 / 基金 /
+        债券，见 `AppUtils.is_stock`）。非个股额外带 ``"non_stock": True``，让
+        调用方把它和前三类区分开 —— 它不是「这只票判不了」，而是「这只标的
+        本来就不该扫进来」，日志文案也不同（不写「取数失败」，以免读成数据故障）。
     """
-    from App.AppUtils import is_index
+    from App.AppUtils import is_stock
 
     market = (market or "").lower().strip()
     code = (code or "").strip()
@@ -746,10 +756,12 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
             f"（仅 A 股个股：沪深京）")
     if len(code) != 6 or not code.isdigit():
         raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
-    if is_index(market, code):
-        # 指数另有官方 PE 链（中证系），但扫描来源只能是股票 —— 明确拒绝，
-        # 免得 ds932000 这类代码混进来后走个股链拿到「估值序列为空」的错误文案。
-        raise DataFetchError(f"{code} 是指数，PE-Band 扫描只针对个股")
+    if not is_stock(market, code):
+        # 指数 / ETF / 可转债混进扫描来源时**不参评**，而不是报错：它们没有
+        # 「每股盈利」口径，走取数只会拿到「估值序列为空」—— 日志读起来像数据
+        # 故障。调用方据 ``non_stock`` 打一行「非个股」并计入跳过（不算异常）。
+        return {"ok": True, "eligible": False, "hit": False, "non_stock": True,
+                "reason": "非个股（指数 / 基金 / 债券）"}
 
     symbol = market + code
     dates, _closes, values, _denoms, dropped, (raw_date, raw_pe) = _stock_series(

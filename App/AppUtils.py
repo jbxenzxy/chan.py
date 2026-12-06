@@ -214,6 +214,48 @@ def is_index(market, code):
     return False
 
 
+def is_stock(market, code):
+    """是否为**个股**（指数 / 基金 / 债券一律 False）。
+
+    PE-Band 扫描（`AppPEPB.pepb_scan_levels`）只对个股做判定：指数另有中证官方
+    PE 链、ETF/LOF 没有「每股盈利」口径、可转债更没有 PE。这些标的混进扫描来源
+    时（自选股里常有 510300、520500，板块指数 880xxx 也常被一起勾上），照常走
+    取数只会拿到「估值序列为空」—— 日志读起来像数据故障，看不出是「这只标的
+    本来就不该扫」。
+
+    **默认按个股处理，只排除「确定不是个股」的段**：A 股代码段会新增（北交所
+    92xxxx、科创 689xxx 都是后来才有的），纯白名单一旦漏段就是**漏扫真个股**
+    （静默发生，比多扫一只 ETF 严重得多）。唯一例外是沪市 —— 沪市股票段只有
+    6xxxxx 与 900xxx，且国债段在 0 上（019547），排除法会漏，故「认 6 / 900」
+    反而是更稳的那一侧。
+
+    指数判定**复用 `is_index`**（页面级 SSOT），不复制一遍 88xx/399xxx/899xxx 的
+    分段 —— 两份规则必然漂移。
+
+    与 `is_index` 同样只接受小写 market（调用方负责规范化）。
+    """
+    if not market or not isinstance(code, str):
+        return False
+    if is_index(market, code):
+        return False
+    if market == "sh":
+        # 沪市个股**只有** 6xxxxx（600/601/603/605/688/689）与 900xxx（B 股）：
+        #   0xxxxx = 国债 / 地方债（019547 记账式国债、010107 等），
+        #   1xxxxx = 企业债 / 可转债（110/113），5xxxxx = 基金（50/51/52/56/58），
+        #   000/88/99 是指数（已由 is_index 拦下）。
+        # 这里反过来**认 6 与 900**，不写「排除 1/5」：国债段在 0 上，排除法漏它。
+        return code[:1] == "6" or code[:3] == "900"
+    if market == "sz":
+        # 深市：15/16/18 = 基金（159 ETF / 16x LOF / 18x 封闭式），
+        #       10/11/12 = 债券（12x 可转债为主）。
+        # 深市个股为 000/001/002/003/300/301 与 200(B 股)，无 1 开头。
+        return code[:2] not in ("15", "16", "18", "10", "11", "12")
+    if market == "bj":
+        # 北交所：43/83/87/88/92 为个股；899 指数已由 is_index 拦下，无基金/债券段。
+        return True
+    return False
+
+
 def _get_market_code(code):
     """
     解析代码，返回 (market, code)

@@ -8743,7 +8743,15 @@
             html += (o.cols || "");
             // 标签列没有内容就**不输出**（回测模式无标签）：空 span 仍会按
             //   min-width 占 36px，等于在行尾白留一列。
-            if (o.tags) { html += '<span class="scan-col-tags">' + o.tags + '</span>'; }
+            // `tagsFixed`：标签列改**定宽**（`flex: 0 0 96px`，不参与剩余空间摊分）。
+            //   默认的按内容宽（`flex: 0 1 auto`）会让列宽逐行浮动 —— 同一面板里
+            //   "↓22.4% 1.7年" 与 "↓25.4% 10年" 差 20px，前面每个权重列都跟着挪，
+            //   整行像被横向抖了一下（表现为列边界犬牙交错）。PE-Band 面板用它。
+            if (o.tags) {
+                html += '<span class="scan-col-tags'
+                    + (o.tagsFixed ? ' scan-col-tags-fixed' : '') + '">'
+                    + o.tags + '</span>';
+            }
             html += '</div>';
             return html;
         }
@@ -9690,12 +9698,23 @@
                 + '">' + (gap >= 0 ? "↓" : "↑") + Math.abs(gap).toFixed(1) + '%</span>';
         }
 
-        // 历史年限标签：只在**明显不足 10 年**时出现（>= 9.5 年不占位）——
-        //   满窗口是常态，人人挂一枚"10.0年"只会把标签列挤满。
+        // 历史年限标签：**恒出一格**（满窗口写 "10年"，不足写实际年限）。
+        //   原先只在不足 10 年时出现 —— 同一面板里有的行 7 列、有的 6 列，标签
+        //   起点也跟着漂移，用户看到的就是一排"犬牙交错"。恒定一格才能让列
+        //   边界逐行严格一致（配合 `.scan-col-tags-fixed` 的定宽）。
+        //   不足 10 年仍要标出来：样本短 → 五档的 min/median 只覆盖上市以来的
+        //   行情，看着"距 D 线 22%"其实只是它自己 1.7 年的低点，参考性打折。
         function buildPepbYearsTagHtml(r) {
-            var y = Number(r.pe_years);
-            if (!isFinite(y) || y >= 9.5) return "";
-            return '<span class="scan-bsp-tag scan-bsp-more">' + y.toFixed(1) + '年</span>';
+            var y = (r || {}).pe_years;
+            // 缺值出 `--`，不写 "0.0年"：Number(null) === 0，会渲染成"上市不足
+            //   一年"—— 比"没有数据"更误导（与 `_pepbNum` 同一条约定）。
+            var txt;
+            if (y === null || y === undefined || y === "" || !isFinite(Number(y))) {
+                txt = "--";
+            } else {
+                txt = Number(y) >= 9.5 ? "10年" : Number(y).toFixed(1) + "年";
+            }
+            return '<span class="scan-bsp-tag scan-bsp-more">' + txt + '</span>';
         }
 
         function _renderPepbRows(results) {
@@ -9711,6 +9730,7 @@
                 html += _scanRowHtml(r, {
                     checked: true,                  // 每行都已满足判据，命中即勾
                     ma120: false,                   // 本模式不加载 K 线（见上方注释）
+                    tagsFixed: true,                // 标签列定宽 → 列边界逐行对齐
                     cols: '<span class="scan-col-pe">PE ' + _pepbNum(r.current_pe) + '</span>'
                         + '<span class="scan-col-dpe">D ' + _pepbNum(r.d_pe) + '</span>',
                     tags: buildPepbGapTagHtml(r) + buildPepbYearsTagHtml(r)
@@ -9722,10 +9742,12 @@
         // 口径披露行：判据一句话（含「价格 ≤ D线 ⟺ PE ≤ D」的等价关系），
         //   外加**不参评三类**——它们是「跳过 N 只」里最容易被误读的部分，
         //   不写出来用户会以为漏扫。
+        //   窗口（10Y）不在这里重复：面板标题已经是 `PE-Band · 10Y`，同一条
+        //   信息写两遍只会挤掉判据的位置（用户口径：只说判据与不参评三类）。
         function _pepbCaliberHtml(rows) {
             return '<div class="scan-summary" style="font-size:10px;color:#7a8399;">'
-                + '10Y 窗口 · 判据：最新 PE ≤ D 线（五档带线倒数第二低；E=区间最低、'
-                + 'C=区间中位数）· 同一交易日「股价 ≤ D线」与「PE ≤ D」等价'
+                + '判据：最新 PE ≤ D 线（五档带线倒数第二低）'
+                + ' · 同一交易日「股价 ≤ D线」与「PE ≤ D」等价'
                 + ' · 亏损期 / 数据过旧 / 不足 250 个交易日 不参评（计入跳过）</div>';
         }
 
