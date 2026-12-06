@@ -108,7 +108,7 @@ def _lv(**over):
         "current_pe": 23.02, "d_pe": 24.4978, "e_pe": 17.6616, "c_pe": 31.3341,
         "mults": [17.6616, 24.4978, 31.3341, 38.1704, 45.0066],
         "pe_min": 17.6616, "pe_median": 31.3341,
-        "pct_below_d": 6.03, "days": 2428, "dropped": 0,
+        "pct_below_d": 6.03, "pct_to_e": 23.28, "days": 2428, "dropped": 0,
         "start_date": "2016/12/06", "end_date": "2026/12/04",
         "years": 9.99, "window": "10Y",
     }
@@ -174,7 +174,8 @@ def part1():
     check("①b 命中行带齐展示字段（当前PE / D线 / E / C / 距D / 窗口 / 年限 / 起止）",
           row.get("current_pe") == 23.02 and row.get("d_pe") == 24.4978
           and row.get("e_pe") == 17.6616 and row.get("c_pe") == 31.3341
-          and row.get("pct_below_d") == 6.03 and row.get("pe_window") == "10Y"
+          and row.get("pct_below_d") == 6.03 and row.get("pct_to_e") == 23.28
+          and row.get("pe_window") == "10Y"
           and row.get("pe_years") == 9.99 and row.get("pe_start") == "2016/12/06"
           and row.get("pe_end") == "2026/12/04", row)
     check("①c 命中行 freq 恒为 d（本模式是日频估值，不吃扫描周期）",
@@ -428,6 +429,13 @@ def part2():
           (lv["d_pe"], lv["c_pe"], lv["mults"][3]))
     check("②c 恰好压线（PE == D）算命中（判据是「≤」不是「<」）",
           lv["hit"] is True and lv["pct_below_d"] == 0.0, lv)
+    # 跌幅口径：D=23.75、五档 [20, 23.75, 27.5, 31.25, 35] ⇒ E=20，
+    # (23.75-20)/23.75 = 15.79%。分母是**当前 PE**，不是 D、也不是 E。
+    check("②c2 pct_to_e = (当前PE − E)/当前PE（分母是 PE，与股价到 E 线的跌幅同解）",
+          lv["e_pe"] == 20.0 and lv["pct_to_e"] == round((23.75 - 20.0) / 23.75 * 100, 2)
+          and abs(lv["pct_to_e"] - 15.79) < 0.01, (lv["e_pe"], lv["pct_to_e"]))
+    check("②c3 恰好压线时 pct_to_e 仍以 E 为参照，不退化成 pct_below_d",
+          lv["pct_to_e"] != lv["pct_below_d"], (lv["pct_to_e"], lv["pct_below_d"]))
 
     # ── 与面板 payload 的同解性（判据等价的核心）──
     s2, cm2 = _series(23.75)
@@ -459,6 +467,11 @@ def part2():
             restore()
         check("②g 当前 PE=%.4f ⇒ hit=%s（D=23.75 的边界两侧）" % (cur, want),
               lv3["hit"] is want, lv3.get("pct_below_d"))
+        check("②g2 PE=%.4f ⇒ pct_to_e 手算一致；PE ≤ E(20) 时取非正（已破 E）"
+              % cur,
+              lv3["pct_to_e"] == round((cur - lv3["e_pe"]) / cur * 100, 2)
+              and (lv3["pct_to_e"] <= 0) == (cur <= lv3["e_pe"]),
+              (cur, lv3["e_pe"], lv3["pct_to_e"]))
 
     # ── 三类不参评 ──
     s4, cm4 = _series(-8.0)
@@ -564,13 +577,16 @@ def part2():
 # ══════════════════════════════════════════════════════════════════════
 _ROWS = [
     {"code": "sh600519", "name": "贵州茅台", "float_mc": 21000.0, "is_pepb": True,
-     "current_pe": 23.02, "d_pe": 24.4978, "pct_below_d": 6.03, "pe_years": 9.99,
+     "current_pe": 23.02, "d_pe": 24.4978, "e_pe": 17.6616,
+     "pct_below_d": 6.03, "pct_to_e": 23.28, "pe_years": 9.99,
      "pe_days": 2428, "pe_window": "10Y", "pe_end": "2026/12/04"},
     {"code": "sz300750", "name": "宁德时代", "float_mc": 12000.0, "is_pepb": True,
-     "current_pe": 10.82, "d_pe": 23.3745, "pct_below_d": 53.72, "pe_years": 8.47,
+     "current_pe": 10.82, "d_pe": 23.3745, "e_pe": 8.0,
+     "pct_below_d": 53.72, "pct_to_e": 26.06, "pe_years": 8.47,
      "pe_days": 2060, "pe_window": "10Y", "pe_end": "2026/12/04"},
     {"code": "sh600036", "name": "招商银行", "float_mc": 9000.0, "is_pepb": True,
-     "current_pe": 6.96, "d_pe": 6.3882, "pct_below_d": -8.92, "pe_years": 9.99,
+     "current_pe": 6.96, "d_pe": 6.3882, "e_pe": 8.5,
+     "pct_below_d": -8.92, "pct_to_e": -22.13, "pe_years": 9.99,
      "pe_days": 2421, "pe_window": "10Y", "pe_end": "2026/12/04"},
 ]
 
@@ -629,6 +645,9 @@ def part3():
         "out.push('TAGSFIXED=' + (html.indexOf('scan-col-tags-fixed') >= 0));\n"
         "out.push('NUM=' + JSON.stringify([_pepbNum(23.02), _pepbNum(null), _pepbNum(6.4, 1)]));\n"
         "out.push('HASMA=' + (html.indexOf('scan-col-ma') >= 0));\n"
+        "out.push('COLORDER=' + (html.indexOf('D 24.50') >= 0"
+        " && html.indexOf('PE 23.02') >= 0"
+        " && html.indexOf('D 24.50') < html.indexOf('PE 23.02')));\n"
         "out.push('HASPE=' + (html.indexOf('PE 23.02') >= 0));\n"
         "out.push('HASD=' + (html.indexOf('D 24.50') >= 0));\n"
         "out.push('CHK=' + (html.indexOf('<chk:sh600519>') >= 0));\n"
@@ -665,12 +684,17 @@ def part3():
 
     check("③a 排序 = 当前 PE **降序**（23.02 → 10.82 → 6.96）",
           kv["ORDER"] == ["sh600519", "sz300750", "sh600036"], kv["ORDER"])
-    check("③b 距 D 线标签：命中行带 ↓ 与下行青（低于某条线同一记号）",
-          "↓6.0%" in kv["TAG0"] and "scan-tag-down" in kv["TAG0"], kv["TAG0"])
-    check("③c 距 D 线为负（在 D 线上方，理论上不进结果）时转 ↑ 与上行红",
-          "↑8.9%" in kv["TAG1"] and "scan-tag-up" in kv["TAG1"], kv["TAG1"])
-    check("③c2 深水位的 ↓ 标签照样是下行青（53.7% 不因数值大而换色）",
-          "↓53.7%" in kv["TAG2"] and "scan-tag-down" in kv["TAG2"], kv["TAG2"])
+    check("③b 跌幅标签 = 到 E 线剩余空间（读 pct_to_e，不是 pct_below_d）："
+          "命中行 ↓23.3% + 下行青 + tooltip 写明 E 线",
+          "↓23.3%" in kv["TAG0"] and "scan-tag-down" in kv["TAG0"]
+          and "E 线" in kv["TAG0"], kv["TAG0"])
+    check("③c 当前 PE 已跌破 E 线（pct_to_e<0）⇒ 写「已破E」，不出负数或 ↑",
+          "已破E" in kv["TAG1"] and "↑" not in kv["TAG1"]
+          and "-" not in kv["TAG1"].split(">")[-2], kv["TAG1"])
+    check("③c2 深水位的 ↓ 标签照样是下行青（26.1% 不因数值大而换色）",
+          "↓26.1%" in kv["TAG2"] and "scan-tag-down" in kv["TAG2"], kv["TAG2"])
+    check("③c3 第 4/5 列互换：同一行里 `D 24.50` 必须出现在 `PE 23.02` 之前",
+          kv["COLORDER"] is True, kv.get("COLORDER"))
     check("③d 年限标签**恒出一格**（满窗口写「10年」/ 不足写「PE x.x年」/ 缺值 `--`）"
           "—— 恒定列数才能消除「有的行 7 列、有的行 6 列」",
           "10年" in kv["YR0"] and "PE 8.5年" in kv["YR1"] and "--" in kv["YR2"],
@@ -696,6 +720,7 @@ def part3():
     check("③i 口径行写明判据、三类不参评，以及**年限 = 正 PE 样本**（不是上市年限）",
           "最新 PE ≤ D 线" in kv["CAL"] and "亏损期" in kv["CAL"]
           and "250" in kv["CAL"] and "正 PE 样本" in kv["CAL"]
+          and "到 E 线" in kv["CAL"]
           and "非上市年限" in kv["CAL"], kv["CAL"])
     check("③i2 口径行**不再**复述窗口与档位定义（用户裁定：窗口标题已有、"
           "E/C 定义不该挤占判据位置）",
@@ -809,6 +834,22 @@ def part4():
           and 'PE-Band 扫描只针对个股")' in ns_body,
           ns_body[ns_body.index("非个股") - 40:ns_body.index("非个股") + 80]
           if "非个股" in ns_body else "文案缺失")
+
+    # ── 跌幅口径的唯一事实源：后端算、前端只渲染 ──
+    gap_body = _extract_fn(appjs, "buildPepbGapTagHtml")
+    check("④t 前端跌幅标签读 `pct_to_e`，不读 `pct_below_d`，也不自己算 (PE−E)/PE",
+          "r.pct_to_e" in gap_body and "pct_below_d" not in gap_body
+          and "current_pe -" not in gap_body and "e_pe" not in gap_body, gap_body)
+    check("④t2 `pepb_scan_levels` 用当前 PE 作分母产出 pct_to_e（不是 D / E 作分母）",
+          '"pct_to_e": round((current_pe - mults[0]) / current_pe * 100.0, 2)'
+          in pepb_src, "pct_to_e 缺失或口径被改")
+    scan_body = _extract_def(scan_src, "_scan_one_pepb", "    ")
+    check("④t3 worker 层把 pct_to_e 透传到结果行（前端才拿得到）",
+          '"pct_to_e": lv["pct_to_e"]' in scan_body, "未透传")
+    cols_body = _extract_fn(appjs, "_renderPepbRows")
+    check("④t4 `_renderPepbRows` 的列序是 D 在前、PE 在后",
+          cols_body.index("scan-col-dpe") < cols_body.index("scan-col-pe"),
+          cols_body[cols_body.index("cols:"):cols_body.index("cols:") + 260])
 
     # ── 前端不重算档位 ──
     for f in ("_renderPepbRows", "buildPepbGapTagHtml"):

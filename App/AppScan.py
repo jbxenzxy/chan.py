@@ -1579,7 +1579,7 @@ class Scanner:
             计跳过，**不再逐只等网关**：单票最坏 30s+（IPv6/IPv4 各一次连接
             超时），全 A 股会从几分钟拖成几小时，而失败早已注定。
 
-        展示列：名称 · 代码 · 市值 · 当前 PE · D 线 · 距 D 线 · 标签。
+        展示列：名称 · 代码 · 市值 · D 线 · 当前 PE · 到 E 线跌幅 · 标签。
         **不带 120 日均线列**（前端 `_scanRowHtml` 的 `ma120:false`）：本模式不
         加载 K 线，用 PE-Band 自己的收盘算一条 MA120 会与其余模式（按前复权 K 线
         算）变成同名不同口径 —— 宁可这一列缺席，也不给两套数。
@@ -1640,7 +1640,8 @@ class Scanner:
 
         log.info(f"[耗时-扫描-PE-Band] {code} 总{time.time() - t0:.3f}s "
                  f"PE={lv['current_pe']} D线={lv['d_pe']} "
-                 f"距D={lv['pct_below_d']}% 区间{lv['start_date']}~{lv['end_date']}")
+                 f"距D={lv['pct_below_d']}% 距E={lv['pct_to_e']}% "
+                 f"区间{lv['start_date']}~{lv['end_date']}")
         return {
             "code": qualified,
             "name": name or code,
@@ -1651,6 +1652,8 @@ class Scanner:
             "e_pe": lv["e_pe"],
             "c_pe": lv["c_pe"],
             "pct_below_d": lv["pct_below_d"],
+            # 跌幅列的唯一事实源：前端只渲染，不重算（见 AppPEPB.pepb_scan_levels）
+            "pct_to_e": lv["pct_to_e"],
             "pe_window": lv["window"],
             "pe_days": lv["days"],
             "pe_years": lv["years"],

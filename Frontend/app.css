@@ -648,7 +648,9 @@
            两列都带 `PE ` / `D ` 前缀：面板没有表头行（其余模式的列靠格式自解释），
            光秃秃的 "23.02 24.50" 读者分不清哪个是当前值、哪个是阈值。
            当前 PE 用正文灰（#a8b2d1，比其余列亮一档）：它是排序键，也是用户扫
-           结果时唯一要横向比的数；D 线是"门槛"，退一档灰即可。 */
+           结果时唯一要横向比的数；D 线是"门槛"，退一档灰即可。
+           列序由 `_renderPepbRows` 决定（D 在前、PE 在后）；下面两条规则只定
+           宽度与配色，不含顺序 —— 换列序不需要动 CSS。 */
         .scan-col-pe {
             flex: 0.86 1 0 !important; min-width: 58px !important;
             text-align: left !important; color: #a8b2d1 !important;

@@ -748,6 +748,7 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
          "current_pe": 13.13, "d_pe": 14.69, "e_pe": 10.1, "c_pe": 13.16,
          "mults": [E, D, C, C+step, A], "pe_min":…, "pe_median":…,
          "pct_below_d": 10.6,        # >0 = 低于 D 线多少个百分点
+         "pct_to_e": 23.28,         # E 线比当前 PE 低多少 %（= 到 E 线还剩多少跌幅）
          "days": 2428, "end_date": "2026/12/04", "start_date": "2016/12/06",
          "years": 9.95, "window": "10Y", "dropped": 0,
          "raw_days": 2428,           # 原始估值条数（未剔除）
@@ -758,6 +759,13 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         样本 —— 寒武纪 2020-07 上市，原始 1548 条里 1138 条为负，正 PE 只剩
         410 条 / 1.68 年。前端标签必须写「正 PE」前缀并带 tooltip 给原始条数，
         否则用户会拿上市年限来质疑这个数字（已经真实发生过一次）。
+
+        命中行的「跌幅标签」用 ``pct_to_e`` = ``(当前PE − E) / 当前PE × 100``：
+        分母是**当前 PE**（与「股价还要跌多少 %」逐位相同），不是 D 线、也不是 E；
+        E = ``mults[0]`` 是五档里最低那条，所以它量的是**抄底后到 E 线还剩多少
+        下跌空间**（用户 2026-12-06 口径）。例：PE 23.02 / E 17.6616 ⇒ 23.28%。
+        ``current_pe <= E`` 时取非正值 ⇒ 已跌破 E 线，前端写「已破E」而不是负百分比。
+        ``pct_below_d`` 保留给日志与兼容，但**不再上屏**。
 
         不参评时 ``{"ok": True, "eligible": False, "hit": False, "reason": "…"}``
         —— 用 ``ok`` 区分「算过」与「没算成」，用 ``eligible`` 区分「能不能判」。
@@ -833,8 +841,13 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         "mults": mults,
         "pe_min": round(min(values), 4),
         "pe_median": mults[2],
-        # 低于 D 线多少个百分点（正数 = 已在 D 线下方，0 = 恰好压线）
+        # 低于 D 线多少个百分点（正数 = 已在 D 线下方，0 = 恰好压线）：只进日志，不上屏
         "pct_below_d": round((d_pe - current_pe) / d_pe * 100.0, 2),
+        # 「E 线比当前 PE 还低多少个百分点」= 从现价跌到 E 线（五档最低）还剩多少空间。
+        # 分母必须是**当前 PE**：同一交易日价格 = PE × 隐含分母，(PE−E)/PE 与
+        # (现价−E线价格)/现价 逐位相等，用户读到的就是「还能跌多少 %」。
+        # 用未 round 的 values[-1] 算，避免与展示用的两位小数二次取整产生漂移。
+        "pct_to_e": round((current_pe - mults[0]) / current_pe * 100.0, 2),
         "days": len(values),
         "dropped": dropped,
         "raw_days": drop_info["raw"],

@@ -9676,8 +9676,9 @@
         //   「白线最新值 ≤ D 线最新值」与「PE ≤ D」是**同一个判定**，不是近似。
         //   前端不重算档位：一旦这里也算一遍，图上与列表迟早两套数。
         // 排序（用户 2026-12-06 口径）：当前 PE **降序**。
-        // 列：`PE 23.02`（当前）· `D 24.50`（阈值）；标签：↓ 低于 D 线几个百分点，
-        //   历史不足 10 年时再补一枚年限标签（短窗口的通道说服力弱，必须让用户看见）。
+        // 列（用户 2026-12-06 口径）：`D 24.50`（阈值）在前、`PE 23.02`（当前）在后；
+        //   标签：↓ 到 E 线（五档最低）还剩多少下跌空间，再一枚年限标签。
+        //   跌幅口径由后端 `pct_to_e` 给，前端**不重算**：(PE−E)/PE 与价格跌幅同解。
         // 120 日均线列**不出**（ma120:false）：本模式不加载 K 线，用 PE-Band 自己的
         //   收盘算一条会和其余模式（前复权 K 线）同名不同口径。
         function _pepbNum(v, digits) {
@@ -9689,13 +9690,23 @@
             return n.toFixed(digits == null ? 2 : digits);
         }
 
-        // 距 D 线的百分比标签：命中行的 pct_below_d 恒 >= 0（>0 = 在 D 线下方），
-        //   配色沿用面板的下行青（与「跌破 120 日线」同一个记号：低于某条线）。
+        // 跌幅标签（用户 2026-12-06 口径）：**E 线比当前 PE 还低多少 %**，
+        //   即从现价抄底后到 E 线（五档最低）还剩多少下跌空间。数值由后端
+        //   `pct_to_e = (current_pe − e_pe) / current_pe × 100` 给（唯一事实源）；
+        //   前端只做格式化与配色，绝不再算一遍。
+        //   配色沿用面板的下行青（与「跌破 120 日线」同一个记号：还能往下走）。
+        //   pct_to_e <= 0（已跌破 E 线）写「已破E」：负的「还能跌多少」没有意义。
         function buildPepbGapTagHtml(r) {
-            var gap = Number(r.pct_below_d);
-            if (!isFinite(gap)) return "";
-            return '<span class="scan-bsp-tag ' + (gap >= 0 ? "scan-tag-down" : "scan-tag-up")
-                + '">' + (gap >= 0 ? "↓" : "↑") + Math.abs(gap).toFixed(1) + '%</span>';
+            var gap = Number(r.pct_to_e);
+            if (!isFinite(gap) || !isFinite(Number(r.current_pe))) return "";
+            var title = "到 E 线（五档最低）还有 " + Math.max(gap, 0).toFixed(1)
+                + "% 下跌空间；E 线比当前 PE 低 " + Math.max(gap, 0).toFixed(2) + "%";
+            if (gap <= 0) {
+                return '<span class="scan-bsp-tag scan-tag-up" title="'
+                    + "当前 PE 已跌破 E 线（五档最低），无剩余下跌空间" + '">已破E</span>';
+            }
+            return '<span class="scan-bsp-tag scan-tag-down" title="' + title
+                + '">' + "↓" + gap.toFixed(1) + '%</span>';
         }
 
         // 历史年限标签：**恒出一格**（满窗口写 "10年"，不足写 "PE x.x年"）。
@@ -9750,8 +9761,9 @@
                     checked: true,                  // 每行都已满足判据，命中即勾
                     ma120: false,                   // 本模式不加载 K 线（见上方注释）
                     tagsFixed: true,                // 标签列定宽 → 列边界逐行对齐
-                    cols: '<span class="scan-col-pe">PE ' + _pepbNum(r.current_pe) + '</span>'
-                        + '<span class="scan-col-dpe">D ' + _pepbNum(r.d_pe) + '</span>',
+                    // 用户口径：先 `D xxx`（阈值）再 `PE xxx`（当前值）
+                    cols: '<span class="scan-col-dpe">D ' + _pepbNum(r.d_pe) + '</span>'
+                        + '<span class="scan-col-pe">PE ' + _pepbNum(r.current_pe) + '</span>',
                     tags: buildPepbGapTagHtml(r) + buildPepbYearsTagHtml(r)
                 });
             }
@@ -9765,12 +9777,15 @@
         //   信息写两遍只会挤掉判据的位置（用户口径：只说判据与不参评三类）。
         //   「年限 = 正 PE 样本」必须写出来：标签上的 "PE 1.7年" 只看一眼仍会被
         //   读成上市年限（已发生过一次），而 tooltip 在扫结果时不会去悬停。
+        //   跌幅标签同样要写明基准是 E 线：列的 ↓x.x% 不是「低于 D 线」，而是
+        //   「到 E 线还有多少下跌空间」，光看箭头会读成前者。
         function _pepbCaliberHtml(rows) {
             return '<div class="scan-summary" style="font-size:10px;color:#7a8399;">'
                 + '判据：最新 PE ≤ D 线（五档带线倒数第二低）'
                 + ' · 同一交易日「股价 ≤ D线」与「PE ≤ D」等价'
                 + ' · 亏损期 / 数据过旧 / 不足 250 个交易日 不参评（计入跳过）'
-                + ' · 标签年限 = 正 PE 样本跨度（亏损期不计，非上市年限）</div>';
+                + ' · 标签年限 = 正 PE 样本跨度（亏损期不计，非上市年限）'
+                + ' · 跌幅标签 = 到 E 线（五档最低）还剩多少下跌空间</div>';
         }
 
         function renderPepbScanResults(results, total, skipped, interrupted) {
