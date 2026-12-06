@@ -164,7 +164,7 @@ CI / 迁移每阶段的验收门禁）。
                                                     优先 / 真浏览器：切换后
                                                     直接以目标日为右端加载
                                                     / 方式C 仅提示
- 42. 扫描面板版式归一 test_scan_panel_layout.py 8 种扫描模式的结果面板共用
+ 42. 扫描面板版式归一 test_scan_panel_layout.py 9 种扫描模式的结果面板共用
                                                     同一套版式：列序唯一构造
                                                     （_scanRowHtml，含流通
                                                     市值列）/ 块序唯一装配
@@ -173,7 +173,7 @@ CI / 迁移每阶段的验收门禁）。
                                                     Final）/ 标题表 _SCAN_TITLE
                                                     两套风格（可设「最新 N
                                                     根」的 4 个带窗口，不设
-                                                    的 3 个不带）/ 买卖点
+                                                    的 4 个不带）/ 买卖点
                                                     复合串只认 0-3 / 440 面板
                                                     列宽预算实测
  43. 保存链路真浏览器  test_scan_panel_e2e.py   真 app.html + 真 app.js + Edge
@@ -184,6 +184,13 @@ CI / 迁移每阶段的验收门禁）。
                                                     形态 / 500 与 5xx-非JSON
                                                     必须判失败 / 取消只发 1 次
                                                     请求 / finish 交回 onclick
+ 44. PE-Band 扫描模式   test_scan_pepb_mode.py   扫描模式「PE-Band」（插在
+                                                    「买/卖点」之前）：最新 PE
+                                                    ≤ D 线（五档带线倒数第二
+                                                    低）即命中；来源 自选股 /
+                                                    成分股 / 全A股；周期与
+                                                    「最近N根」全灰化；结果按
+                                                    当前 PE 降序
 每组件独立子进程执行，超时 300s 按失败终止（防死循环挂死）。
 
 登记在 `CLEAN_CREDENTIALS_COMPONENTS` 的组件（当前 p20 / p60）额外**清空凭据
@@ -1068,6 +1075,29 @@ COMPONENTS = [
     #   [真渲染] 无头 Chrome 量取 rect 按 top 分行 == 恰好 2 行，且不折行、不越出盒子。
     ("scan_dialog_layout",
      [sys.executable, os.path.join("Test", "test_scan_dialog_layout.py")]),
+    # PE-Band 扫描（扫描模式 "pepb"，2026-12-06 需求）：个股 PE-Band（10Y）里
+    #   **最新股价（白线最新值）≤ D 线最新值**即命中 —— D = 五档带线里倒数第二低
+    #   那条（mults[1]，**不是**中位数、也不是 mults[3]）。判据成立的前提是一条
+    #   代数等价：同一交易日 D线价格 = mults[1] × 收盘/PE，而 收盘 = PE × 收盘/PE
+    #   ⇒「收盘 ≤ D线价格」⟺「PE ≤ mults[1]」，所以扫描只在 PE 轴上判定，与「白线
+    #   压在 D 线下」**严格同解**（②e 用面板 payload 验证，不是近似）。
+    #   本模式是唯一**不建 K 线**的模式（不调 analyze_stock），故周期与「最近N根」
+    #   一律灰化；结果按**当前 PE 降序**。
+    #   四段守护 ——
+    #   ① worker 层（打桩判定、跑真 scan_one）：命中行字段 / 未命中 / 三类不参评
+    #      （亏损期 · 数据过旧 · 历史不足）/ 港股不参评 / 取数异常进跳过明细 /
+    #      两条模式级护栏（analyze_stock 零调用、freq 与 recent 传什么都不改判据）；
+    #   ② 判据与档位（打桩取数、跑真 pepb_scan_levels）：五档定义 / D=mults[1] /
+    #      边界含「≤」/ 与面板 mults **逐位相等** / 与面板 payload 判定同解 / 三类
+    #      不参评阈值 / 参数与族群拒绝（港股 · 指数 · 非 6 位码）；
+    #   ③ 前端真函数（node 抽段）：PE 降序 / `PE …`+`D …` 两列 / `↓x.x%` 与
+    #      `↑x.x%` 双向标签 / 年限标签只在不足 10 年时出现 / 缺值出 `--` 不写 0 /
+    #      **不出** 120 日均线列 / 口径行与空态；
+    #   ④ 接线与 DOM：选项落位（底分型之后、买/卖点之前）/ 标题「PE-Band · 10Y」/
+    #      updateScanRecentDisabled 同时灰周期与最近N根并灰掉行业指数来源 /
+    #      持久化白名单 / 后端分流点在 analyze_stock **之前** / CSS 两列。
+    ("scan_pepb",
+     [sys.executable, os.path.join("Test", "test_scan_pepb_mode.py")]),
     # RSI 超买 / 超卖阈值可配置（2026-10-13 第四轮）：设置抽屉「RSI 阈值」一对值
     #   （默认 80 / 20，留空 = 用默认）**同管两路** ——
     #     · 显示侧：_applyRsiThresholds() 单源重算四件派生值（参考线 RSI_REF_VALUES /

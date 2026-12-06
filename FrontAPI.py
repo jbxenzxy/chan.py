@@ -463,6 +463,8 @@ async def api_stocks_scan_submit(stocks: list = Body(...),
     rsi_over / rsi_under：rsi 扫描的超买 / 超卖阈值（页面「设置 → RSI 阈值」，
     仅显式配置过才传）。缺省 None ⇒ 后端回退 AppUtils 默认；非法整对回退默认
     （防御见 App/AppScan.py 的 rsi 分支）。
+    mode="pepb"：PE-Band 触底扫描（判据 = 最新 PE ≤ D 线）。该模式**不读 freq 与
+    recent**（弹窗里两者已置灰，前端固定发 freq="d"），也不消费 bsp_types / rsi_*。
     """
     if not stocks:
         return _json_response({"error": "股票列表为空"}, 400)

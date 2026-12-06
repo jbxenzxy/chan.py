@@ -393,7 +393,7 @@
 
         let _scanTaskId = null; // 当前批量扫描 task_id（中止时立即经 /api/stocks/scan/{task_id}/cancel 传播）
 
-        let _scanMode = "ann"; // "ann" = 标注扫描, "ma" = 均线分类扫描, "fangliang" = 放量扫描, "lianzhang" = 连涨扫描, "rsi" = RSI 超买超卖扫描, "fx_d" = 底分型扫描, "bsp" = 买卖点扫描, "backtest" = 回测扫描
+        let _scanMode = "ann"; // "ann" = 标注扫描, "ma" = 均线分类扫描, "fangliang" = 放量扫描, "lianzhang" = 连涨扫描, "rsi" = RSI 超买超卖扫描, "fx_d" = 底分型扫描, "pepb" = PE-Band 触底扫描, "bsp" = 买卖点扫描, "backtest" = 回测扫描
 
         let _scanRecentDays = 1; // 最近N根K线，默认1
 
@@ -8162,6 +8162,10 @@
         // 均线分类扫描：按最新收盘价分类，与日期无关，输入框置灰；扫描来源可用
         // 回测扫描：整条加载序列参与回测，与"最近N根"无关，输入框置灰；
         //           扫描来源与扫描周期**都可用**（回测必须知道扫谁、按什么周期扫）
+        // PE-Band 扫描：判据只吃「PE 日频序列」（窗口恒 10Y、日频），与 K 线周期
+        //           和"最近N根"都无关 —— 两者**都置灰**（用户 2026-12-06 口径）；
+        //           来源只留自选股/成分股/全A股（板块指数2/3 是行业指数，没有个股
+        //           PE 序列，选中只会扫出一片"跳过"），故一并置灰并取消勾选。
         // 买卖点/放量/连涨/RSI 扫描：需要按最近N根K线过滤，输入框可用
         function updateScanRecentDisabled() {
             var row = document.getElementById("scan-recent-row");
@@ -8174,8 +8178,9 @@
             var isBacktest = selected && selected.value === "backtest";
             var isLianzhang = selected && selected.value === "lianzhang";
             var isRsi = selected && selected.value === "rsi";
+            var isPepb = selected && selected.value === "pepb";
             if (row && input) {
-                if (isAnn || isMa || isFxD || isBacktest) {
+                if (isAnn || isMa || isFxD || isBacktest || isPepb) {
                     row.style.opacity = "0.35";
                     row.style.pointerEvents = "none";
                     input.disabled = true;
@@ -8191,8 +8196,8 @@
                 }
             }
             if (freqRow) {
-                if (isAnn) {
-                    // 标注扫描：周期也置灰
+                if (isAnn || isPepb) {
+                    // 标注扫描与 PE-Band 扫描：周期也置灰（两者的判据都不吃 K 线周期）
                     freqRow.style.opacity = "0.35";
                     freqRow.style.pointerEvents = "none";
                 } else {
@@ -8212,6 +8217,23 @@
                     srcSection.style.pointerEvents = "";
                 }
             }
+            // PE-Band 模式单独灰化「板块指数2 / 板块指数3」（行业指数没有个股 PE 序列）。
+            //   只灰这两项而非整个来源区：自选股/成分股/全A股 三个来源正是本模式要的。
+            //   取消勾选是必须的 —— 只把 pointer-events 关掉的话，用户看不见却仍提交，
+            //   后端会把 881xxx 行业指数当个股去取估值，得回一片「跳过」。
+            ["tdxhy2", "tdxhy3"].forEach(function (val) {
+                var cb = document.querySelector('input[name="scan-source"][value="' + val + '"]');
+                if (!cb) return;
+                var label = cb.closest ? cb.closest("label") : null;
+                if (isPepb) {
+                    cb.checked = false;
+                    cb.disabled = true;
+                    if (label) { label.style.opacity = "0.35"; label.style.pointerEvents = "none"; }
+                } else {
+                    cb.disabled = false;
+                    if (label) { label.style.opacity = "1"; label.style.pointerEvents = ""; }
+                }
+            });
         }
 
         window.updateScanRecentDisabled = updateScanRecentDisabled;
@@ -8355,7 +8377,10 @@
         //   ① 判据里带「最新 N 根」的 4 个模式（放量/连涨/RSI/买-卖点）：
         //        `周期 · 最新 N 根 · 模式名`  —— N 是判据的一部分，必须上标题，
         //        否则同一张图换个 N 重扫，标题一模一样、结果不同。
-        //   ② 判据与 N 无关的 3 个模式（均线/底分型/回测）：`周期 · 模式名`
+        //   ② 判据与 N 无关的 4 个模式（均线/底分型/回测/PE-Band）：`周期 · 模式名`
+        //      例外：PE-Band **不按 K 线周期扫**（周期控件置灰），标题里改挂它真正的
+        //      口径 —— `PE-Band · 10Y`（窗口），否则会写成「日K · PE-Band」这种
+        //      看着像"按日K扫出来的"的假信息。
         //   ③ 标注：查的是全周期标注库、与当前周期无关，**不套上面两套**，保持原文案。
         // 历史形态（2026-10-31 前）：8 个模式 8 种写法 —— 买/卖点用 innerHTML 拼
         //   13px/11px 混排，连涨写成 "日K 3连涨"、RSI 写成 "日K 3根RSI"、放量却
@@ -8367,6 +8392,7 @@
             rsi:       { name: "RSI",    window: true },
             ma:        { name: "均线",   window: false },
             fx_d:      { name: "底分型", window: false },
+            pepb:      { name: "PE-Band", window: false },
             backtest:  { name: "回测",   window: false }
         };
 
@@ -8375,6 +8401,11 @@
             if (_scanMode === "ann") {
                 // 标注扫描：全周期，不显示当前周期
                 el.textContent = "全周期 标注";
+                return;
+            }
+            if (_scanMode === "pepb") {
+                // PE-Band：窗口是判据的一部分（10Y 定版），而 K 线周期不是
+                el.textContent = "PE-Band · 10Y";
                 return;
             }
             var freqLabels = {"d": "日K", "w": "周K", "30m": "30分", "15m": "15分", "5m": "5分"};
@@ -8406,7 +8437,7 @@
             // 从 localStorage 恢复上次的选择
             try {
                 var savedMode = localStorage.getItem("scan_mode");
-                if (savedMode === "bsp" || savedMode === "ann" || savedMode === "ma" || savedMode === "fx_d" || savedMode === "fangliang" || savedMode === "lianzhang" || savedMode === "rsi" || savedMode === "backtest") {
+                if (savedMode === "bsp" || savedMode === "ann" || savedMode === "ma" || savedMode === "fx_d" || savedMode === "fangliang" || savedMode === "lianzhang" || savedMode === "rsi" || savedMode === "backtest" || savedMode === "pepb") {
                     _scanMode = savedMode;
                     var radio = document.querySelector('input[name="scan-mode"][value="' + savedMode + '"]');
                     if (radio) radio.checked = true;
@@ -8794,7 +8825,10 @@
             _setScanRunning(true);
             _scanAborted = false;
 
-            var freq = _scanFreq;
+            // PE-Band 扫描恒按日频估值取数（周期控件已置灰）：这里显式发 "d"，
+            //   一是候选目录（全A股）要按 lday 枚举，二是提交体里不带一个会误导
+            //   后人的 "5m"。后端对该模式另有兜底（AppScan._scan_one 分流时不看 freq）。
+            var freq = (_scanMode === "pepb") ? "d" : _scanFreq;
             updateScanTitle();
             status.textContent = "";
 
@@ -9166,6 +9200,34 @@
                     emptyText: "当前周期下未发现 RSI 超买/超卖标的",
                     renderFinal: function(results, total, skipped, interrupted) {
                         renderRsiScanResults(results, total, skipped, interrupted);
+                    }
+                });
+                return;
+            }
+
+            // pepb：PE-Band 触底扫描 —— 找出「最新 PE ≤ D 线」的个股。
+            //   判据与档位全在后端 App/AppPEPB.pepb_scan_levels（与面板「PE/PB
+            //   BAND」同一条取数链、同一个分档函数），前端只排序与渲染，**不重算
+            //   档位** —— 重算一份必然与图上画的漂移。
+            //   本模式不消费 bsp_types / rsi_*；recent 传 "1" 只是满足提交体形态
+            //   （弹窗里该输入框已置灰，后端也不读）。
+            if (_scanMode === "pepb") {
+                runScan({
+                    mode: "pepb",
+                    recent: "1",
+                    errLabel: "PE-Band 扫描",
+                    initialSummary: function(preSkipped, total) {
+                        return '<div class="scan-loading"><div class="spinner"></div><br>正在扫描 0/' + total + '，跳过 ' + preSkipped + ' 只，PE 低于 D 线 0 只</div>';
+                    },
+                    progressLine: function(completed, total, preSkipped, skipped, results) {
+                        return '<div class="scan-loading"><div class="spinner"></div><br>正在扫描 ' + (completed + "/" + total) + '，跳过 ' + (preSkipped + skipped) + ' 只，PE 低于 D 线 ' + results.length + ' 只</div>';
+                    },
+                    classify: function(data) { return !!data.is_pepb; },
+                    renderRows: _renderPepbRows,
+                    caliber: _pepbCaliberHtml,
+                    emptyText: "未发现 PE 低于 D 线的个股",
+                    renderFinal: function(results, total, skipped, interrupted) {
+                        renderPepbScanResults(results, total, skipped, interrupted);
                     }
                 });
                 return;
@@ -9597,6 +9659,81 @@
             _paintScanFinal('超卖 <span class="scan-num">' + underCount + '</span> 只，超买 <span class="scan-num">' + overCount + '</span> 只',
                 _rsiCaliberHtml(results), results, _renderRsiRows,
                 "当前周期下未发现 RSI 超买/超卖标的", total, skipped, interrupted);
+        }
+
+        // ── PE-Band 触底扫描（pepb 模式）───────────────────────────────
+        // 判据（后端唯一事实源 `App/AppPEPB.pepb_scan_levels`）：最新一条 PE ≤
+        //   **D 线** —— 五档带线里**倒数第二低**的那条（E = 区间最低 = mults[0]、
+        //   D = E + step = mults[1]）。同一交易日上 D 线价格 = D × 收盘/PE，所以
+        //   「白线最新值 ≤ D 线最新值」与「PE ≤ D」是**同一个判定**，不是近似。
+        //   前端不重算档位：一旦这里也算一遍，图上与列表迟早两套数。
+        // 排序（用户 2026-12-06 口径）：当前 PE **降序**。
+        // 列：`PE 23.02`（当前）· `D 24.50`（阈值）；标签：↓ 低于 D 线几个百分点，
+        //   历史不足 10 年时再补一枚年限标签（短窗口的通道说服力弱，必须让用户看见）。
+        // 120 日均线列**不出**（ma120:false）：本模式不加载 K 线，用 PE-Band 自己的
+        //   收盘算一条会和其余模式（前复权 K 线）同名不同口径。
+        function _pepbNum(v, digits) {
+            // 缺值出 `--`，**不写 0.00**：0 是一个会被当成"PE 为零"的真实数值
+            // （与 `_fmtFloatMc` 同一条约定）。Number(null) === 0 是这个坑的来源。
+            if (v === null || v === undefined || v === "") return "--";
+            var n = Number(v);
+            if (!isFinite(n)) return "--";
+            return n.toFixed(digits == null ? 2 : digits);
+        }
+
+        // 距 D 线的百分比标签：命中行的 pct_below_d 恒 >= 0（>0 = 在 D 线下方），
+        //   配色沿用面板的下行青（与「跌破 120 日线」同一个记号：低于某条线）。
+        function buildPepbGapTagHtml(r) {
+            var gap = Number(r.pct_below_d);
+            if (!isFinite(gap)) return "";
+            return '<span class="scan-bsp-tag ' + (gap >= 0 ? "scan-tag-down" : "scan-tag-up")
+                + '">' + (gap >= 0 ? "↓" : "↑") + Math.abs(gap).toFixed(1) + '%</span>';
+        }
+
+        // 历史年限标签：只在**明显不足 10 年**时出现（>= 9.5 年不占位）——
+        //   满窗口是常态，人人挂一枚"10.0年"只会把标签列挤满。
+        function buildPepbYearsTagHtml(r) {
+            var y = Number(r.pe_years);
+            if (!isFinite(y) || y >= 9.5) return "";
+            return '<span class="scan-bsp-tag scan-bsp-more">' + y.toFixed(1) + '年</span>';
+        }
+
+        function _renderPepbRows(results) {
+            results.sort(function(a, b) {
+                var x = Number(a.current_pe), y = Number(b.current_pe);
+                if (!isFinite(x)) { x = -Infinity; }
+                if (!isFinite(y)) { y = -Infinity; }
+                return y - x;                       // 当前 PE 降序
+            });
+            var html = "";
+            for (var i = 0; i < results.length; i++) {
+                var r = results[i];
+                html += _scanRowHtml(r, {
+                    checked: true,                  // 每行都已满足判据，命中即勾
+                    ma120: false,                   // 本模式不加载 K 线（见上方注释）
+                    cols: '<span class="scan-col-pe">PE ' + _pepbNum(r.current_pe) + '</span>'
+                        + '<span class="scan-col-dpe">D ' + _pepbNum(r.d_pe) + '</span>',
+                    tags: buildPepbGapTagHtml(r) + buildPepbYearsTagHtml(r)
+                });
+            }
+            return html;
+        }
+
+        // 口径披露行：判据一句话（含「价格 ≤ D线 ⟺ PE ≤ D」的等价关系），
+        //   外加**不参评三类**——它们是「跳过 N 只」里最容易被误读的部分，
+        //   不写出来用户会以为漏扫。
+        function _pepbCaliberHtml(rows) {
+            return '<div class="scan-summary" style="font-size:10px;color:#7a8399;">'
+                + '10Y 窗口 · 判据：最新 PE ≤ D 线（五档带线倒数第二低；E=区间最低、'
+                + 'C=区间中位数）· 同一交易日「股价 ≤ D线」与「PE ≤ D」等价'
+                + ' · 亏损期 / 数据过旧 / 不足 250 个交易日 不参评（计入跳过）</div>';
+        }
+
+        function renderPepbScanResults(results, total, skipped, interrupted) {
+            // 空结果同样给披露行（口径不该只在有票时才出现）—— 与放量/RSI 同约定。
+            _paintScanFinal('PE 低于 D 线 <span class="scan-num">' + results.length + '</span> 只',
+                _pepbCaliberHtml(results), results, _renderPepbRows,
+                "未发现 PE 低于 D 线的个股", total, skipped, interrupted);
         }
 
         // ── 回测扫描（backtest 模式）────────────────────────────────────

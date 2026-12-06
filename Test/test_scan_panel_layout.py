@@ -59,7 +59,7 @@ APPJS = os.path.join(ROOT, "Frontend", "app.js")
 APPCSS = os.path.join(ROOT, "Frontend", "app.css")
 APPSCAN = os.path.join(ROOT, "App", "AppScan.py")
 
-# 模式 → (行渲染函数, 终态渲染函数)。顺序无关，仅用于"8 个模式都接线"的穷举断言。
+# 模式 → (行渲染函数, 终态渲染函数)。顺序无关，仅用于"9 个模式都接线"的穷举断言。
 MODES = [
     ("买/卖点", "_renderBspRows", "renderScanResults"),
     ("底分型", "_renderFxDRows", "renderFxDScanResults"),
@@ -67,6 +67,7 @@ MODES = [
     ("放量", "_renderFangliangRows", "renderFangliangScanResults"),
     ("连涨", "_renderLianzhangRows", "renderLianzhangScanResults"),
     ("RSI", "_renderRsiRows", "renderRsiScanResults"),
+    ("PE-Band", "_renderPepbRows", "renderPepbScanResults"),
     ("回测", "_renderBacktestRows", "renderBacktestScanResults"),
 ]
 
@@ -241,7 +242,7 @@ def part2(appjs):
           'class="scan-stock-row"' in body, body[:160])
 
     missing = [fn for _, fn, _ in MODES if fn + "(" not in appjs]
-    check("②c 7 个行渲染函数都存在（4 列固定 + 3 列自带）",
+    check("②c 8 个行渲染函数都存在（4 列固定 + 3~4 列自带）",
           not missing, missing)
     bad = []
     for label, fn, _ in MODES:
@@ -253,9 +254,10 @@ def part2(appjs):
     # 终态：6 个适配器都走 _paintScanFinal（统计定义处之外的出现次数）
     n_paint_def = appjs.count("function _paintScanFinal(")
     n_paint_call = len(re.findall(r"(?<!function )_paintScanFinal\(", appjs)) - 0
-    # 7 个模式 = 买/卖点 + 底分型 + 均线 + 放量 + 连涨 + RSI + 回测（标注走独立分支）
-    check("②e `_paintScanFinal` 定义 1 处、被 7 个模式的终态渲染各调 1 次",
-          n_paint_def == 1 and n_paint_call == 7, (n_paint_def, n_paint_call))
+    # 8 个模式 = 买/卖点 + 底分型 + 均线 + 放量 + 连涨 + RSI + PE-Band + 回测
+    # （标注走独立分支）
+    check("②e `_paintScanFinal` 定义 1 处、被 8 个模式的终态渲染各调 1 次",
+          n_paint_def == 1 and n_paint_call == 8, (n_paint_def, n_paint_call))
 
     # 装配器：进度期与终态都必须经过它
     n_panel_def = appjs.count("function _scanPanelHtml(")
@@ -289,8 +291,10 @@ def part2(appjs):
     check("②k 120 日均线列夹在「市值」与「模式专属列」之间（列序固定）",
           row_code.index("buildFloatMcHtml(") < row_code.index("buildMa120Html(")
           < row_code.index("o.cols"), "列序不符")
-    check("②l 标注模式用 ma120:false 关掉该列（它已有 7 列，标注文字是唯一可压列）",
-          "ma120: false" in appjs, "标注未关列")
+    check("②l 标注与 PE-Band 两个模式用 ma120:false 关掉该列"
+          "（标注：列数已满；PE-Band：不加载 K 线，用估值链的收盘算 MA120 会与"
+          "其余模式前复权 K 线同名不同口径）",
+          appjs.count("ma120: false") >= 2, appjs.count("ma120: false"))
 
     dup = []
     for label, fn, _ in MODES:
@@ -646,7 +650,8 @@ def part5(appjs):
                "var _scanFreq = 'd';\nvar _scanRecentDays = 3;\nvar _scanMode = 'bsp';\n"
                "var _el = { textContent: '', innerHTML: '' };\n"
                "var document = { getElementById: function () { return _el; } };\n")
-    modes = ["bsp", "fangliang", "lianzhang", "rsi", "ma", "fx_d", "backtest", "ann"]
+    modes = ["bsp", "fangliang", "lianzhang", "rsi", "ma", "fx_d", "pepb",
+             "backtest", "ann"]
     driver = ""
     for m in modes:
         driver += ("_scanMode = %s; _el.textContent = ''; _el.innerHTML = '__UNSET__';\n"
@@ -683,9 +688,13 @@ def part5(appjs):
           kv["ma"]["t"] == "日K · 均线" and kv["fx_d"]["t"] == "日K · 底分型"
           and kv["backtest"]["t"] == "日K · 回测",
           {m: kv[m]["t"] for m in ("ma", "fx_d", "backtest")})
+    # PE-Band 不按 K 线周期扫（周期控件置灰），标题里挂的是它真正的口径窗口，
+    # 写成「日K · PE-Band」会暗示"按日K扫出来的"，是假信息。
+    check("⑤c2 PE-Band 标题挂窗口而非周期：`PE-Band · 10Y`",
+          kv["pepb"]["t"] == "PE-Band · 10Y", kv["pepb"]["t"])
     check("⑤d 标注保持原文案 `全周期 标注`（不套两套风格）",
           kv["ann"]["t"] == "全周期 标注", kv["ann"]["t"])
-    check("⑤e 8 个模式全部走 textContent，**零 innerHTML**（统一 13px，不再混排）",
+    check("⑤e 9 个模式全部走 textContent，**零 innerHTML**（统一 13px，不再混排）",
           all(kv[m]["h"] == "__UNSET__" for m in modes),
           {m: kv[m]["h"] for m in modes if kv[m]["h"] != "__UNSET__"})
     check("⑤f 标题里不再出现旧写法（3连涨 / 3根RSI / [最近 … 根]）",

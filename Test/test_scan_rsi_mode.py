@@ -650,8 +650,17 @@ def part4():
           "var isRsi = selected && selected.value === \"rsi\";" in appjs
           and "(isLianzhang || isRsi) && (parseInt(input.value, 10) || 0) < 2" in appjs,
           "\u81ea\u52a8\u8865 3 \u672a\u63a5")
-    check("④ 「最近N根」灰化名单**不含** rsi（ann/ma/fx_d/backtest 才灰）",
-          "if (isAnn || isMa || isFxD || isBacktest) {" in appjs, "\u7070\u5316\u5224\u636e\u5df2\u53d8")
+    # 原先这里断言「整条 if 条件逐字相等」——与上面白名单同型的写死，2026-12-06
+    #   新增 PE-Band（它也灰「最近N根」）时果然假红。改成从函数体里解析那个含
+    #   isFxD 的灰化分支，取集合后断言 rsi **不在**里面：真正的契约是「rsi 的
+    #   「最近N根」可用」，不是「灰化名单恰好只有这 4 个模式」。
+    _gray_fn = _extract_any_fn(appjs, "updateScanRecentDisabled")
+    _gray_sets = [m.group(1).split(" || ") for m in re.finditer(
+        r"if \(((?:is\w+)(?: \|\| is\w+)+)\) \{", _gray_fn)]
+    _gray = next((c for c in _gray_sets if "isFxD" in c), [])
+    check("④ 「最近N根」灰化名单**不含** rsi（ann/ma/fx_d/backtest/PE-Band 才灰）",
+          bool(_gray) and "isAnn" in _gray and "isRsi" not in _gray,
+          "灰化名单=" + str(_gray))
     check("④ 标题表收录 rsi 且带 window 标记（统一成「最新 N 根」风格）",
           _title_row(appjs, "rsi", "RSI") == "true",
           "标题表未含 rsi / window 标记")

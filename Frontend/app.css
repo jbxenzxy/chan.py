@@ -638,6 +638,25 @@
         .scan-col-mv.low {
             color: rgba(0, 240, 240, 0.6) !important;
         }
+        /* PE-Band 扫描结果列：当前 PE（排序键）+ D 线（阈值）。
+           两列都是**数值比较列**，故右对齐 + tabular-nums —— 比例字体下 "5.44" 与
+           "198.03" 目视长度差一倍，小数点/整数位对不齐就比不出大小。
+           两列都带 `PE ` / `D ` 前缀：面板没有表头行（其余模式的列靠格式自解释），
+           光秃秃的 "23.02 24.50" 读者分不清哪个是当前值、哪个是阈值。
+           当前 PE 用正文灰（#a8b2d1，比其余列亮一档）：它是排序键，也是用户扫
+           结果时唯一要横向比的数；D 线是"门槛"，退一档灰即可。 */
+        .scan-col-pe {
+            flex: 0.86 1 0 !important; min-width: 62px !important;
+            text-align: right !important; color: #a8b2d1 !important;
+            font-size: 11px !important; white-space: nowrap !important;
+            font-variant-numeric: tabular-nums !important;
+        }
+        .scan-col-dpe {
+            flex: 0.76 1 0 !important; min-width: 56px !important;
+            text-align: right !important; color: #8892b0 !important;
+            font-size: 11px !important; white-space: nowrap !important;
+            font-variant-numeric: tabular-nums !important;
+        }
         /* 回测扫描结果列：笔数 + 期望值(%/笔)。
            期望值列右对齐 + tabular-nums —— 比例字体下 "3.21%" 与 "11.05%"
            的目视长度不一致，小数点对不齐会让人误判大小（这一列就是拿来比大小的）。 */

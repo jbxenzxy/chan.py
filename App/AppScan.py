@@ -56,6 +56,12 @@ log = get_logger(__name__)
 #   闸门后，进程池场景下最多 worker 数条，且首批就能看到原始入参。
 _RSI_BAD_THRESHOLD_WARNED = False
 
+# A 股个股市场白名单（扫描侧）—— 与 `AppPEPB._ELTDX_MARKETS` 同集合：PE-Band
+# 扫描（mode="pepb"）走 eltdx 估值链，只覆盖沪深京个股；港股（hk）只有 A 股以外
+# 的 F10 口径，本模式按「不参评」处理。此处不 import 那个私有常量，避免扫描层
+# 反向依赖估值模块的内部实现 —— 两边都只是「市场代码词表」，由本注释钉住同源。
+_A_SHARE_MARKETS = ("sh", "sz", "bj")
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # 扫描态 + 预过滤 / 行业索引读取
@@ -375,8 +381,10 @@ def _row_float_mc(code):
 def _row_ma120(klines):
     """120 日均线值与「是否收在其下方」—— 扫描结果行的跨模式展示列。
 
-    这一列原先只有买/卖点模式算（在其分支里现算现发），现在 7 个模式的面板
-    都要显示，故上提为共用口径：**全模式同一份算法**，前端只负责画 ↑/↓。
+    这一列原先只有买/卖点模式算（在其分支里现算现发），现在**除标注与
+    PE-Band 之外的所有模式**都要显示，故上提为共用口径：这两类缺席的原因
+    各不相同，都不是遗漏 —— 标注行的列数已满（用户裁定），PE-Band 根本不
+    加载 K 线（模式运行在估值序列上，见 `_scan_one_pepb`）。
 
     口径与买/卖点分支被替换掉的那段**逐字一致**：收盘均值 `sum(closes[-120:])/120`
     四舍五入 2 位；末根收盘**严格小于**均值才算"下方"（等于算上方，与 K 线
@@ -962,6 +970,12 @@ class Scanner:
         RSI 阈值」；仅显式配置过才随请求传参）。`None` = 未传 ⇒ 回退本模块默认
         （RSI_OVERBOUGHT / RSI_OVERSOLD）。非法组合（不满足 0 < 超卖 < 超买
         < 100）整对回退默认并告警 —— 前端已同口径校验，此处兜底非法客户端。
+
+        模式枚举（本函数的 if 链顺序即判定顺序）：`""` 买/卖点（默认）·
+        `"fx_d"` 底分型 · `"ma"` 均线分类 · `"fangliang"` 放量 · `"lianzhang"`
+        连涨 · `"rsi"` RSI · `"backtest"` 回测 · `"pepb"` PE-Band 触底。
+        **只有 `"pepb"` 不开 K 线**（在 `analyze_stock` 之前分流到
+        `_scan_one_pepb`），其余模式都要 K 线与缠论结果。
         """
         t_scan_start = time.time()
         try:
@@ -978,6 +992,14 @@ class Scanner:
             market_prefix = _PREFIX_MAP.get(prefix, "")
             qualified_code = (market_prefix + code) if market_prefix else code
             market = market_prefix.lower() if market_prefix else ""
+
+            # ── PE-Band 扫描模式（mode="pepb"）──
+            # 与其他七个模式的根本差别：**不建 K 线 / 缠论**。判据只吃估值序列
+            # （PE 日频），「扫描周期」（周K/30分…）与「最近 N 根」对它没有意义，
+            # 前端那两个控件在本模式下直接置灰。故在 `analyze_stock` 之前分流，
+            # 少一次 CChan 构建（每票 1~3s），也不给无效参数任何影响结果的机会。
+            if mode == "pepb":
+                return self._scan_one_pepb(market, code)
 
             # cache_chan=False：扫描模式不缓存 CChan 对象与 K 线 records
             # （内存大头），只留轻量 result；配合扫描完成即销毁进程池
@@ -997,8 +1019,8 @@ class Scanner:
             bsps = result.get("bsps", [])
             stock_name = result.get("meta", {}).get("name", f"{code}")
             klines = result.get("klines", [])
-            # 120 日均线：**7 个模式的面板都要显示这一列**，所以在这里算一次、
-            #   由各模式的「命中 return」带出去（未命中行不渲染，不必带）。
+            # 120 日均线：**除标注与 PE-Band 外的模式都要显示这一列**，所以在这里
+            #   算一次、由各模式的「命中 return」带出去（未命中行不渲染，不必带）。
             #   放在这里而非 scan_one 收口：收口拿不到 klines，而 klines 属于
             #   本函数的分析产物；再取一次等于对同一票做两次取数。
             ma120_fields = _row_ma120(klines)
@@ -1398,6 +1420,79 @@ class Scanner:
             t_total = time.time() - t_scan_start
             log.info(f"[耗时-扫描] {code} 异常: {exc}, 总耗时{t_total:.3f}s")
             return {"error": str(exc)}
+
+    def _scan_one_pepb(self, market, code):
+        """PE-Band 触底扫描的单票判定（``mode="pepb"``；唯一调用方 `_scan_one`）。
+
+        判据与口径**全部在 `App.AppPEPB.pepb_scan_levels`**：它走与面板
+        「PE/PB BAND」同一条取数链、同一个分档函数，返回的 ``d_pe`` 就是图上
+        D 线（五档里倒数第二低）。本函数只做扫描行的组装与跳过归类，**不重算
+        任何档位** —— 重算一份必然与图上画的漂移。
+
+        四类结果（与其余模式同一套「命中 / 未命中 / 跳过 / 出错」形状）：
+          · 命中（``最新 PE ≤ D 线``）→ 带齐展示字段的行，进结果列表；
+          · 未命中 → ``is_pepb=False``，静默（与连涨 / RSI 同约定，不刷日志）；
+          · **不参评**（亏损期 / 数据过旧 / 历史不足 / 港股）→ ``skipped=True``
+            + ``reason``，由前端计入「跳过」；**不**写 append_scan_skip ——
+            全 A 股里亏损股上千只，逐条进跳过明细会把真正的异常淹掉；
+          · 取数 / 参数异常 → 既有 error 行 + 跳过明细（那是「算不出来」）。
+
+        展示列：名称 · 代码 · 市值 · 当前 PE · D 线 · 距 D 线 · 标签。
+        **不带 120 日均线列**（前端 `_scanRowHtml` 的 `ma120:false`）：本模式不
+        加载 K 线，用 PE-Band 自己的收盘算一条 MA120 会与其余模式（按前复权 K 线
+        算）变成同名不同口径 —— 宁可这一列缺席，也不给两套数。
+        """
+        qualified = (market + code) if market else code
+        t0 = time.time()
+
+        if market not in _A_SHARE_MARKETS:
+            # 港股 / 期货代码混进自选股：本模式只有 A 股估值链，按「不参评」处理
+            # （不是错误 —— 用户的自选股本来就允许有港股）。
+            return {"code": qualified, "is_pepb": False, "skipped": True,
+                    "reason": f"{market.upper() or '未知'} 无 A 股口径 PE"}
+
+        try:
+            from App.AppPEPB import pepb_scan_levels
+            lv = pepb_scan_levels(market, code, "10Y")
+        except Exception as exc:  # noqa: BLE001 —— 单票取数失败收敛为「跳过」
+            append_scan_skip(f"{code} - PE-Band: {exc}")
+            log.info(f"[耗时-扫描-PE-Band] {code} 取数失败: {exc}, "
+                     f"总{time.time() - t0:.3f}s")
+            return {"error": f"PE-Band: {exc}"}
+
+        if not lv.get("eligible"):
+            # 不参评：不写 errno 级错误，只带原因回前端（计入「跳过」）
+            return {"code": qualified, "is_pepb": False, "skipped": True,
+                    "reason": lv.get("reason", "")}
+
+        if not lv["hit"]:
+            return {"code": qualified, "is_pepb": False}
+
+        name = ""
+        try:
+            name = app_data.get_stock_name(market, code) or ""
+        except Exception as exc:  # noqa: BLE001 —— 名称取不到不影响命中判定
+            log.info(f"[耗时-扫描-PE-Band] {code} 名称取数失败: {type(exc).__name__}: {exc}")
+
+        log.info(f"[耗时-扫描-PE-Band] {code} 总{time.time() - t0:.3f}s "
+                 f"PE={lv['current_pe']} D线={lv['d_pe']} "
+                 f"距D={lv['pct_below_d']}% 区间{lv['start_date']}~{lv['end_date']}")
+        return {
+            "code": qualified,
+            "name": name or code,
+            "is_pepb": True,
+            "freq": "d",              # 本模式恒为日频估值（周期控件已置灰）
+            "current_pe": lv["current_pe"],
+            "d_pe": lv["d_pe"],
+            "e_pe": lv["e_pe"],
+            "c_pe": lv["c_pe"],
+            "pct_below_d": lv["pct_below_d"],
+            "pe_window": lv["window"],
+            "pe_days": lv["days"],
+            "pe_years": lv["years"],
+            "pe_start": lv["start_date"],
+            "pe_end": lv["end_date"],
+        }
 
     # ── 扫描生命周期 ─────────────────────────────────────────────────
     def start(self, page_index_code=None):

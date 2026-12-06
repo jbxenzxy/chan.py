@@ -236,7 +236,7 @@ def part3(appjs):
 # ④ 六模式接线
 # ══════════════════════════════════════════════════════════════════════
 def part4(appjs):
-    print("══ ④ 接线：8 个模式都拿到市场摘要（装配器单点）══")
+    print("══ ④ 接线：9 个模式都拿到市场摘要（装配器单点）══")
     # 2026-10-31 重构后：市场分布行由**装配器** `_scanPanelHtml` 统一产出，
     # 各模式不再各调一次 —— 原先 6 处调用点（外加 3 个内联 renderRows 首行）
     # 正是"进度期/终态各拼一份"的温床，放量/底分型/买卖点的市场分布行因此
@@ -254,7 +254,8 @@ def part4(appjs):
 
     # 各模式的行函数**不再**自己挂摘要（否则又回到两份副本）
     for fn in ("_renderLianzhangRows", "_renderRsiRows", "_renderBacktestRows",
-               "_renderBspRows", "_renderFxDRows", "_renderMaRows", "_renderFangliangRows"):
+               "_renderBspRows", "_renderFxDRows", "_renderMaRows", "_renderFangliangRows",
+               "_renderPepbRows"):
         body = _extract_fn(appjs, fn)
         check("④c `%s` 内不得再挂市场摘要（块序归装配器）" % fn,
               "_scanMarketSummaryHtml" not in body, "仍自行挂摘要")
@@ -262,7 +263,7 @@ def part4(appjs):
     # 所有模式的终态都经 _paintScanFinal → _scanPanelHtml；进度期经 _doUpdatePanel → _scanPanelHtml
     n_paint = len([ln for ln in appjs.split("\n")
                    if "_paintScanFinal(" in ln and "function " not in ln])
-    check("④d 7 个模式的终态渲染都经 `_paintScanFinal`", n_paint == 7, n_paint)
+    check("④d 8 个模式的终态渲染都经 `_paintScanFinal`", n_paint == 8, n_paint)
     upd = _extract_fn(appjs, "_doUpdatePanel")
     check("④e 进度期面板经同一个装配器（`_doUpdatePanel` 内调 `_scanPanelHtml`）",
           "_scanPanelHtml(" in upd, "进度期另拼了一份")

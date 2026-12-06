@@ -97,6 +97,32 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股 + 中证系指数）
 指数侧不存在这件事：指数无分红除权，用的是官方**点位**（与官方 PE 同源同日），
 天然满足「分子分母同口径」。
 
+## 扫描选股（PE-Band 触底，``pepb_scan_levels``）
+「股票扫描 → PE-Band」模式（`App/AppScan.py` 的 ``mode="pepb"``）只回答一个问题：
+**最新一条 PE 是否落在五档带线的 D 线（倒数第二低档）之下**。判据与面板逐位同解，
+不是另起一套近似：
+  - 五档升序为 ``E / D / C / C+step / A``（E = 区间最低、C = 区间中位数），
+    ``D = mults[1]``，即用户口径的「倒数第二低」；
+  - 同一交易日上 ``D线价格 = mults[1] × (收盘 / PE)``，而 ``收盘 = PE × (收盘 / PE)``
+    ⇒ **``收盘 ≤ D线价格`` ⟺ ``PE ≤ mults[1]``**（两边同时除以同一个正数）。
+    所以扫描**不需要取价格序列**，判据也不会因为「取不到价 / 价与估值差一天」
+    而变形 —— 这正是「白线最新值 ≤ D线最新值」的字面含义。
+  - 取数与面板**同一条链**（`_stock_series`）：同一批剔除（无收盘 / PE≤0）、
+    同一个分档函数（`_band_mults`）。曾试过「只翻服务端 t1 统计（Min/Mid）省掉
+    翻页」—— 实测**不成立**：t1 含缺收盘日的估值，面板剔了它们（601127 缺 25 天、
+    000651 缺 7 天），中位数差 0.44% / 0.24%，档位末两位随之不同 ⇒ 会出现
+    「图上没到 D 线、扫描却报了」。宁可每票多花约 1 秒，也不让判据漂。
+  - 成本：每票 3 次估值翻页 + 1 次日线，实测 1.2~3.0s（与单页面板取数同量级）；
+    批量扫描跑在进程池 worker 里，worker 数由 `app_config.scan_pool_workers` 决定
+    （自动模式上限 4、总上限 10），全 A 股 ≈ 5000 只 / 10 worker × 2s ≈ 15 分钟 ——
+    与「买/卖点」全 A 扫描同量级，不是这个模式特有的慢。
+
+**不参评（计入面板的「跳过」，不是「未命中」）**的三类，都在 ``pepb_scan_levels``
+里判、都由后端给原因：最新一条 PE ≤ 0（亏损期，最新价与 PE 不可定义）、
+序列过旧（``end_date`` 距今超过 ``_SCAN_STALE_DAYS``，停牌/退市票的 PE 会冻在
+停牌前，不当「触底」报）、有效天数不足 ``_SCAN_MIN_DAYS``（次新股几个月的
+min/median 撑不起通道，样本越少越容易全员命中）。
+
 ## 缓存
 模块级进程内 TTL 缓存（``_CACHE``，默认 300s、上限 8 条）：一次取数实测约
 1.3~1.9s（估值 3 页 + 日线一次），而面板会被「PE/PB 切换」「关掉再开」「切回
@@ -163,6 +189,16 @@ _TRUNC_TOL_DAYS = 30
 # 单页 1000 是实测上限（2000 起服务端返回结构异常，eltdx 抛 IndexError）
 _PAGE_SIZE = 1000
 _MAX_PAGES = 12
+
+# ── 扫描选股（mode="pepb"）专用阈值 ────────────────────────────────────
+# 序列过旧 ⇒ 不参评：停牌 / 退市票的最后一条 PE 会冻在停牌前，若照常判「触底」，
+# 扫出来的是「已经不能买」的票。20 天与「全A股候选新鲜度闸门」
+# （`AppScan.STALE_KLINE_DAYS`）同量级：覆盖春节长假 + 两端周末仍有余量。
+_SCAN_STALE_DAYS = 20
+# 有效点数下限 ⇒ 不参评：上市几个月的票 min≈median，五档几乎重合，任何票都会
+# 「≤ D 线」。250 ≈ 一个交易年，够撑起一条能读的通道（面板本身不设此下限 ——
+# 单看一只票时用户自己看得见起点，扫描是批量下结论，必须设门槛）。
+_SCAN_MIN_DAYS = 250
 
 # 带线条数（价格线之外）：5 档 = 最低 / 下中 / 中位 / 上中 / 顶（五档等距）
 _BAND_COUNT = 5
@@ -407,7 +443,7 @@ def _coverage(dates, window: str):
 
 
 def _band_mults(values):
-    """窗口估值 → 5 档倍数（Wind PE-Band 口径：E=区间最低、C=区间中位数、五档等距）。
+    """窗口估值序列 → 5 档倍数（Wind PE-Band 口径：E=区间最低、C=区间中位数、五档等距）。
 
     ``E = min(values)``、``C = median(values)``、``step = (C-E)/2``，
     五档为 ``E / E+step / C / C+step / 2C-E``。
@@ -416,6 +452,9 @@ def _band_mults(values):
 
     中线取**中位数**而非均值：个股估值右偏（长尾），均值被少数极值拉高会让
     中线偏高；中位数才是「一半时间比它便宜」的分界，与图注的水位口径一致。
+
+    **面板（`_finish_payload`）与扫描（`pepb_scan_levels`）共用这一个函数**：
+    扫描的「D 线」就是这里的 ``mults[1]`` —— 两处各写一份五等分必然漂移。
     """
     if not values:
         raise DataFetchError("估值序列为空，无法分档")
@@ -499,11 +538,19 @@ def _finish_payload(market: str, code: str, kind: str, window: str,
     }
 
 
-def _build_payload(market: str, code: str, kind: str, window: str):
-    """个股：F10 估值序列 + 7709 日线按日期对齐 + 反算隐含分母 + 算统计。"""
-    symbol = market + code
-    label = _KIND_LABEL[kind]
+def _stock_series(code: str, symbol: str, kind: str, window: str):
+    """个股：估值序列 + 日线对齐 + 反算隐含分母 → (dates, closes, values, denoms,
+    dropped, raw_tail)。
 
+    **面板（`_build_payload`）与扫描（`pepb_scan_levels`）共用这一份对齐口径**：
+    哪些日子被剔除（无收盘 / 估值非正）、按哪一天的价、分母怎么反算，只有这里
+    一处实现 —— 分成两份的话，日后改口径必然改漏一边，而扫描一旦与面板分叉，
+    用户点开图就会看到「图上没到 D 线、扫描却报了」。
+
+    ``raw_tail`` = 未过滤序列的最后一条 ``(YYYY-MM-DD, 原始估值)``：扫描要用它
+    判「最新一条是不是亏损期」（PE ≤ 0）—— 过滤后的 ``values[-1]`` 给出的是
+    **上一个正值日**，拿它判「当前是否亏损」会得到几年前的答案。
+    """
     raw_series = _fetch_valuation_series(code, _KIND_TO_INDICATOR[kind], window)
     close_map = _fetch_close_map(symbol)
 
@@ -523,11 +570,22 @@ def _build_payload(market: str, code: str, kind: str, window: str):
         values.append(round(value, 4))
         denoms.append(round(close / value, 6))
 
+    return dates, closes, values, denoms, dropped, raw_series[-1]
+
+
+def _build_payload(market: str, code: str, kind: str, window: str):
+    """个股：F10 估值序列 + 7709 日线按日期对齐 + 反算隐含分母 + 算统计。"""
+    symbol = market + code
+    label = _KIND_LABEL[kind]
+
+    dates, closes, values, denoms, dropped, _raw = _stock_series(
+        code, symbol, kind, window)
     return _finish_payload(
         market, code, kind, window, dates, closes, values, denoms, dropped,
         is_index=False, source="eltdx", dropped_reason="亏损/无价",
         empty_error=(f"{symbol} 在 {window} 窗口内没有可用的 {label} 序列"
                      f"（剔除 {dropped} 个无价/非正值交易日）"))
+
 
 
 def _build_index_payload(market: str, code: str, kind: str, window: str):
@@ -643,3 +701,111 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
              payload["stats"]["end_date"], payload["stats"]["dropped"],
              time.time() - t0)
     return payload
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 扫描选股（mode="pepb"）：最新 PE 是否落在 D 线（倒数第二低档）之下
+# ═══════════════════════════════════════════════════════════════════════
+
+def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
+    """扫描判定（个股）：最新 PE 是否 ≤ D 线（五档里**倒数第二低**）。
+
+    判据与面板 `call_pepb` 逐位同解（推导见模块 docstring）：同一交易日上
+    ``D线价格 = mults[1] × 收盘/PE``，于是 ``收盘 ≤ D线价格 ⟺ PE ≤ mults[1]``。
+    判据因此落在 PE 轴上，与「白线最新值 ≤ D线最新值」完全等价。
+
+    取数走 `_stock_series` —— **与面板同一份对齐口径**（同一批剔除、同一批
+    分母）。这里曾试过「只翻服务端 t1 统计（Min/Mid）省掉翻页」，实测不成立：
+    t1 的统计含**缺收盘日**的估值，而面板把那些日子剔了（601127 缺 25 天、
+    000651 缺 7 天，中位数差 0.44% / 0.24%，档位末两位也随之不同）⇒ 会有
+    「图上没到 D 线、扫描却报了」的边角。宁可每票多花 1 秒，也不让判据漂。
+
+    返回（**不抛**业务性不参评，只抛取数/参数错误）::
+
+        {"ok": True, "eligible": True, "hit": bool,
+         "current_pe": 13.13, "d_pe": 14.69, "e_pe": 10.1, "c_pe": 13.16,
+         "mults": [E, D, C, C+step, A], "pe_min":…, "pe_median":…,
+         "pct_below_d": 10.6,        # >0 = 低于 D 线多少个百分点
+         "days": 2428, "end_date": "2026/12/04", "start_date": "2016/12/06",
+         "years": 9.95, "window": "10Y", "dropped": 0}
+
+        不参评时 ``{"ok": True, "eligible": False, "hit": False, "reason": "…"}``
+        —— 用 ``ok`` 区分「算过」与「没算成」，用 ``eligible`` 区分「能不能判」。
+    """
+    from App.AppUtils import is_index
+
+    market = (market or "").lower().strip()
+    code = (code or "").strip()
+    window = (window or _WINDOW).upper().strip()
+
+    if window not in _WINDOWS:
+        raise DataFetchError(f"未知窗口: {window}（仅支持 {'/'.join(_WINDOWS)}）")
+    if market not in _ELTDX_MARKETS:
+        raise DataFetchError(
+            f"暂不支持 {market.upper() or '未知'} 个股的 PE-Band 扫描"
+            f"（仅 A 股个股：沪深京）")
+    if len(code) != 6 or not code.isdigit():
+        raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
+    if is_index(market, code):
+        # 指数另有官方 PE 链（中证系），但扫描来源只能是股票 —— 明确拒绝，
+        # 免得 ds932000 这类代码混进来后走个股链拿到「估值序列为空」的错误文案。
+        raise DataFetchError(f"{code} 是指数，PE-Band 扫描只针对个股")
+
+    symbol = market + code
+    dates, _closes, values, _denoms, dropped, (raw_date, raw_pe) = _stock_series(
+        code, symbol, "pe", window)
+
+    # ① 亏损期：看**原始序列最后一条**（不是过滤后的 values[-1] —— 那是上一个
+    #    正值日，可能已是几年前）。PE ≤ 0 时「最新股价 ≤ D 线」无从定义。
+    if raw_pe <= 0:
+        return {"ok": True, "eligible": False, "hit": False,
+                "reason": f"亏损期（最新 PE {raw_pe:g} ≤ 0）",
+                "end_date": raw_date.replace("-", "/")}
+
+    if not dates:
+        raise DataFetchError(
+            f"{symbol} 在 {window} 窗口内没有可用的 PE 序列"
+            f"（剔除 {dropped} 个无价/非正值交易日）")
+
+    end_date = datetime.strptime(dates[-1], "%Y-%m-%d").date()
+    # ② 数据过旧：停牌 / 退市票的最后一条 PE 冻在停牌前，照常判会把「已不能买」
+    #    的票报成触底。门槛见 `_SCAN_STALE_DAYS`。
+    if (date.today() - end_date).days > _SCAN_STALE_DAYS:
+        return {"ok": True, "eligible": False, "hit": False,
+                "reason": f"数据过旧（最后一条 {end_date:%Y/%m/%d}）",
+                "end_date": end_date.strftime("%Y/%m/%d")}
+
+    # ③ 历史不足：min≈median 时五档几乎重合，任何票都会「≤ D 线」。见
+    #    `_SCAN_MIN_DAYS`（面板不设此门槛 —— 单看一只票时用户看得见起点）。
+    if len(values) < _SCAN_MIN_DAYS:
+        return {"ok": True, "eligible": False, "hit": False,
+                "reason": f"历史不足（{len(values)} 个交易日 < {_SCAN_MIN_DAYS}）",
+                "end_date": end_date.strftime("%Y/%m/%d")}
+
+    mults = _band_mults(values)          # 与面板同一个分档函数
+    d_pe = mults[1]
+    current_pe = values[-1]
+    return {
+        "ok": True,
+        "eligible": True,
+        "hit": current_pe <= d_pe,
+        "current_pe": round(current_pe, 2),
+        "d_pe": d_pe,
+        "e_pe": mults[0],
+        "c_pe": mults[2],
+        "mults": mults,
+        "pe_min": round(min(values), 4),
+        "pe_median": mults[2],
+        # 低于 D 线多少个百分点（正数 = 已在 D 线下方，0 = 恰好压线）
+        "pct_below_d": round((d_pe - current_pe) / d_pe * 100.0, 2),
+        "days": len(values),
+        "dropped": dropped,
+        "start_date": dates[0].replace("-", "/"),
+        "end_date": end_date.strftime("%Y/%m/%d"),
+        # 实际年限按真实日期算（与面板 coverage.actual_years 同法），不按条数折算
+        "years": round((end_date - datetime.strptime(dates[0], "%Y-%m-%d").date()).days
+                       / 365.25, 2),
+        "window": window,
+    }
+
+

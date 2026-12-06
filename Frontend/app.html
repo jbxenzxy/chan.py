@@ -415,7 +415,8 @@
                 <span>根</span>
             </div>
             <div style="margin-bottom:10px;font-size:12px;color:#e94560;">扫描模式</div>
-            <!-- 扫描模式两行布局：第1行 标注 均线 放量 连涨 RSI；第2行 底分型 买/卖点 回测（5 列网格） -->
+            <!-- 扫描模式两行布局：第1行 标注 均线 放量 连涨 RSI；
+                 第2行 底分型 PE-Band 买/卖点 回测（5 列网格，DOM 顺序即落位顺序） -->
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr 1fr;gap:8px 16px;font-size:13px;color:#a8b2d1;margin-bottom:14px;">
                 <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="ann" checked="" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">标注</label>
                 <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="ma" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">均线</label>
@@ -428,6 +429,13 @@
                      需要「最近N根」。归类与排序见 app.js 的 renderRsiScanResults。 -->
                 <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="rsi" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">RSI</label>
                 <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="fx_d" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">底分型</label>
+                <!-- PE-Band 扫描（2026-12-06）：判据 = 最新 PE ≤ D 线（五档带线里倒数
+                     第二低那条），即「白线最新值 ≤ D线最新值」—— PE 轴上等价（同一
+                     交易日两者同比例）。它是**唯一不加载 K 线**的模式：扫描周期与
+                     「最近N根」都没有意义，勾选后两者自动置灰（见 updateScanRecentDisabled）；
+                     来源也只剩自选股/成分股/全A股（板块指数2/3 是行业指数，无个股估值）。
+                     窗口恒为 10Y，判据与口径见 App/AppPEPB.py 的 pepb_scan_levels。 -->
+                <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="pepb" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">PE-Band</label>
                 <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="bsp" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">买/卖点</label>
                 <!-- 回测扫描：对来源内每票跑一遍与页面「回测」按钮同一套内核，
                      结果按期望值(%/笔)降序。用不到「最近N根」（整条序列参与
