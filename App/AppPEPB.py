@@ -15,8 +15,10 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股 + 中证系指数）
     （见 `_index_pe_source`）。
 
 个股数据源（在线，无本地兜底）：
-  - 估值序列：eltdx 7615 F10（TQLEX，HTTP POST）`F10Client.stock_pepb_percentile`，
-    底层 Entry ``HQServ.hq_nlp_gpsj``、ReqId ``200124``。
+  - 估值序列：eltdx 7615 F10（TQLEX，HTTP POST），Entry ``HQServ.hq_nlp_gpsj``、
+    ReqId ``200124``。**传输**走本模块的 `_KeepAliveValuation`（每线程一条长
+    连接，报文与 `F10Client.stock_pepb_percentile` 逐字段一致，理由见该类的
+    注释），**解析**仍交回 eltdx 的 `parse_tqlex_response`，模型层不复制一份。
     参数 ``indicator`` 0=PE(TTM) / 1=PB(MRQ)，``window`` 1Y/3Y/5Y/10Y，
     ``period`` 0=日 / 1=周 / 2=月。每行 ``N001`` 交易日(YYYYMMDD)、
     ``N002`` 指标值；``t1`` 给区间统计 TotalNum / Min / Mid。
@@ -137,11 +139,14 @@ min/median 撑不起通道，样本越少越容易全员命中）。
 ``_CACHE`` 的读写在同一进程的 GIL 下以「整条赋值 / 整条读取」方式进行，
 最坏情况是两次并发请求各拉一次数据，不会产生半条缓存。
 """
+import json
 import math
 import socket
+import threading
 import time
 from datetime import date, datetime, timedelta
-from urllib.parse import urlsplit, urlunsplit
+from http.client import HTTPConnection, HTTPException
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from App.AppErrors import DataFetchError
 from App.AppLog import get_logger
@@ -159,9 +164,10 @@ log = get_logger(__name__)
 # timeout：旧日志「一只票 12.5s」= 2 × 6s、「30.2s」= 2 × 15s 就是这么来的。
 #
 # v5 起白等段被砍掉：`_f10_base_url_v4()` 在**我们的调用侧**把域名解析成 IPv4
-# 字面量、经 `F10Client(base_url=…)` 这个官方参数直连（实测 Host 头为 IP 时
-# 服务端照常应答、返回与域名形式一致；eltdx 包本体不动），地址数从 2 变 1 ——
-# 最坏耗时 = 1 × timeout。
+# 字面量、由 `_KeepAliveValuation` 直连（实测 Host 头为 IP 时服务端照常应答、
+# 返回与域名形式一致；eltdx 包本体不动），地址数从 2 变 1 —— 最坏耗时 =
+# 1 × timeout。v6 起这条 IPv4 字面量同时是长连接的 host（见
+# `_KeepAliveValuation`），不会再出现「每请求重新解析一次域名」。
 #
 # 4s 的依据：IPv4 正常 connect 实测 0.03s，整个单票（3 页估值 + 1 次日线）
 # 1.2~2.6s，单次 connect 的 4s 已有 100 倍余量；最快失败也要 4s 才放弃。再往
@@ -264,8 +270,8 @@ def _f10_base_url_v4():
 
     `F10Client` 的 IPv4-first 只是**排序**：IPv4 连不上仍会按序试 IPv6 ——
     本机无 IPv6 出口时，那段是恒 1×timeout 的白等，网关抖动时把单票最坏耗时
-    翻倍（12.5s/8s 的另一半）。这里在调用侧把域名解析成 IPv4 字面量，经
-    `F10Client(base_url=…)` 这个官方参数传进去，eltdx 包本体不动。解析失败
+    翻倍（12.5s/8s 的另一半）。这里在调用侧把域名解析成 IPv4 字面量，交给
+    `_KeepAliveValuation` 当长连接的 host，eltdx 包本体不动。解析失败
     （DNS 挂 / 无 A 记录）回退域名形式且**不缓存失败**，不放大故障。
     """
     now = time.time()
@@ -297,6 +303,181 @@ def _is_retryable_transport(exc) -> bool:
     那里不认」的两套标准。其余异常（参数错、序列为空、坏 JSON）一律不重试。
     """
     return type(exc).__name__ in _RETRY_EXC_NAMES or isinstance(exc, OSError)
+
+
+# ── 估值网关的**长连接**传输层（v6，2026-12-06）─────────────────────────
+# 定量依据：同一分钟、同一网关、10 线程各 1200 次真实请求（page_size=1000、
+# IPv4 直连）对照 ——
+#   · eltdx 现状（每请求 `build_opener()` 新建）：建连 1199 次，失败 1 次，
+#     p = 0.083%，TPS 31.2，中位 0.285s；
+#   · 每线程复用一条 `HTTPConnection`：建连 10 次，失败 0，TPS 45.9，中位 0.191s。
+# 唯一那次失败耗时 4.05s、落在 connect 阶段，是 SYN 被丢的形状；链路本身健康
+# （显式 IPv4 并发 1→16 全 0 失败）。真正的放大器是**乘法**：每票 3 页 ×
+# 5000 票 ≈ 15000 次建连，把 0.083% 放大成 12.5 次 ≈ 每轮必有 4~8 只票判死 ——
+# 用户日志里「每次扫描都有几条取数失败」就是这道乘法，不是那几只票有问题。
+# 建连数降三个数量级后乘法项消失（服务端 keep-alive 实测可用：同一连接串行
+# 8 次 8/8 成功），顺带吞吐 +47%。
+# 只换传输、不动解析：报文与 `F10Client.stock_pepb_percentile` 逐字段一致，响应
+# 仍交回 eltdx 的 `parse_tqlex_response`（模型层不复制；⑥a 有字节级护栏）。
+_F10_ENTRY = "HQServ.hq_nlp_gpsj"
+_F10_HEADERS = {
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "User-Agent": "eltdx/1.0",
+}
+# 闲置多久就主动弃用连接。服务端空闲回收阈值未知（30s 内实测仍可用），宁可
+# 提前换一条也不赌它还没被回收 —— 赌错的代价是下一个请求白失败一次。
+_F10_KEEPALIVE_IDLE_SEC = 25.0
+
+
+def _tqlex_transport_error(message: str):
+    """→ eltdx 的 `TransportError`（文案沿用库内写法）。
+
+    特意复用 eltdx 的异常类型而不是自定义：`_as_fetch_error` 与
+    `_is_retryable_transport` 都按**类名** ``TransportError`` 识别，换个类名会让
+    既有的「收敛成 502 结构化 JSON」和「页级重试」同时失效。
+    """
+    from eltdx.exceptions import TransportError
+
+    return TransportError(message)
+
+
+class _KeepAliveValuation:
+    """进程内**每线程一条** TQLEX 长连接，替掉「每个请求新建一个 opener」。
+
+    接口与 `F10Client.stock_pepb_percentile` 同名同参，所以 `_fetch_valuation_page`
+    的页级重试、`_fetch_valuation_series` 的翻页判停一行都不用改 —— 换掉的只是
+    底下「每请求一条新连接」这件事本身。
+    """
+
+    def __init__(self):
+        self._base_url = None
+        self._host = None
+        self._port = 80
+        self._path = "/TQLEX"
+        self._conn = None
+        self._at = 0.0
+        self._pin(_f10_base_url_v4())
+
+    def _pin(self, url):
+        """按 base_url 定下 host/port/path，并弃用旧连接。"""
+        parts = urlsplit(url)
+        self._host = parts.hostname
+        self._port = parts.port or 80
+        self._path = "%s?%s" % (parts.path or "/TQLEX",
+                                urlencode({"Entry": _F10_ENTRY}))
+        self._base_url = url
+        self.close()
+
+    def _follow_base_url(self):
+        """解析结果变了（`_F10_BASE_V4` 的 60s TTL 到期后换了 IP）⇒ 换连接。
+
+        旧实现每个请求都过一次 `_f10_base_url_v4()`，长驻进程能在 60s 内跟上
+        网关 IP 变化；长连接若把 host 固定在「进程级」，就退化成「IP 变了只能
+        重启进程」。这一行就是那 60s 时效的落点。
+        """
+        url = _f10_base_url_v4()
+        if url != self._base_url:
+            self._pin(url)
+
+    def close(self):
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:          # pragma: no cover —— 关不掉也只能放弃
+                pass
+
+    def _send(self, body):
+        """POST 一次 → 原始响应体；**陈旧连接**自动换一条重发。
+
+        `TimeoutError` 故意**不**走这条静默重连：它代表 SYN 被丢（真网关抖动），
+        该由页级重试去退避、去记日志。在这里再赌一次只会把单票最坏耗时翻倍，
+        还把「重试过」这件事藏起来 —— 用户看到的就只剩一条 8s 的失败。
+        """
+        retried = False
+        while True:
+            self._follow_base_url()
+            if self._conn is not None and \
+                    time.monotonic() - self._at > _F10_KEEPALIVE_IDLE_SEC:
+                self.close()
+            reused = self._conn is not None
+            if not reused:
+                self._conn = HTTPConnection(self._host, self._port,
+                                            timeout=_F10_TIMEOUT_SEC)
+            try:
+                self._conn.request("POST", self._path, body=body,
+                                   headers=_F10_HEADERS)
+                resp = self._conn.getresponse()
+                status = resp.status
+                data = resp.read()
+            except (HTTPException, OSError) as exc:
+                self.close()
+                # 复用的连接被服务端回收：本机看到的是 EOF/重置，`reused` 就是
+                # 「这条连接是上一个请求留下的」这一事实，据此判定可以静默重发。
+                if reused and not retried and not isinstance(exc, TimeoutError):
+                    retried = True
+                    continue
+                raise _tqlex_transport_error(
+                    "TQLEX request failed for %s: %s" % (_F10_ENTRY, exc)) from exc
+            if status >= 400:
+                self.close()
+                raise _tqlex_transport_error(
+                    "TQLEX HTTP error %d for %s" % (status, _F10_ENTRY))
+            if resp.will_close:
+                self.close()          # 服务端要求关，下个请求重新建连
+            else:
+                self._at = time.monotonic()
+            return data
+
+    def stock_pepb_percentile(self, code, indicator="0", *, window="1Y",
+                              period="0", page=1, page_size=300):
+        """个股 PE/PB 历史与分位（ReqId 200124），报文与 eltdx 逐字段一致。"""
+        from eltdx.exceptions import ProtocolError
+        from eltdx.f10 import parse_tqlex_response
+        from eltdx.protocol.unit import split_code
+
+        market_id, _, code6 = split_code(code)
+        payload = {
+            "ReqId": "200124",
+            "code": code6,
+            "setcode": str(market_id),
+            "sjfw": window,
+            "sdate": "",
+            "edate": "",
+            "zb": indicator,
+            "hqzq": period,
+            "cwppgz": 1,
+            "jglx": 0,
+            "Page": page if page != 0 else 1,
+            "PageSize": str(page_size),
+            "modname": "mod_gpsj.dll",
+        }
+        body = json.dumps([payload], ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+        raw = self._send(body)
+        try:
+            parsed = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProtocolError(
+                "TQLEX returned invalid JSON for %s" % _F10_ENTRY) from exc
+        if not isinstance(parsed, dict):
+            raise ProtocolError(
+                "TQLEX returned non-object JSON for %s" % _F10_ENTRY)
+        return parse_tqlex_response(_F10_ENTRY, [payload], parsed)
+
+
+# 每线程一条：进程池 worker 是单线程，天然一条；将来若改成线程池，也不会两个
+# 线程同时往同一条 `HTTPConnection` 上写（它不线程安全）。
+_TLS = threading.local()
+
+
+def _valuation_client():
+    """当前线程的估值传输层（连接随线程/进程结束由 OS 回收，无需手工疏散）。"""
+    client = getattr(_TLS, "valuation", None)
+    if client is None:
+        client = _TLS.valuation = _KeepAliveValuation()
+    return client
 
 
 def _fetch_valuation_page(client, code6: str, indicator: str, window: str, page: int):
@@ -337,9 +518,7 @@ def _fetch_valuation_series(code6: str, indicator: str, window: str):
     前缀的写法 —— 实测带前缀返回 ``TotalNum=0``（不是报错，是空结果），
     极易被误判成「该票没有估值历史」。市场校验由调用方先做。
     """
-    from eltdx import F10Client
-
-    client = F10Client(timeout=_F10_TIMEOUT_SEC, base_url=_f10_base_url_v4())
+    client = _valuation_client()          # 每线程一条长连接，见 `_KeepAliveValuation`
     out = []
     total = None
     for page in range(1, _MAX_PAGES + 1):

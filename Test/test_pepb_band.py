@@ -419,8 +419,11 @@ def test_no_persistence():
     src_path = os.path.join(REPO_ROOT, "App", "AppPEPB.py")
     with io.open(src_path, encoding="utf-8") as f:
         src = f.read()
+    # `json.dump(` 才算落盘：`json.dumps(` 是内存序列化（v6 的长连接要把请求体
+    # 编成 bytes，量词用 substring 会把它误判成写文件）。
     suspicious = [ln.strip() for ln in src.splitlines()
-                  if ("open(" in ln or ".write(" in ln or "json.dump" in ln)
+                  if ("open(" in ln or ".write(" in ln
+                      or re.search(r"json\.dump\(", ln))
                   and not ln.strip().startswith("#")]
     _check(not suspicious,
            f"⑪ AppPEPB 不应写任何文件（缓存只在内存）: {suspicious[:3]}")

@@ -14,7 +14,7 @@
   ⇒ ``收盘 ≤ D线价格`` **⟺** ``PE ≤ mults[1]``。所以扫描只需 PE 一侧的数，
   与「白线压在 D 线下方」是同一个判定，不是近似（②d 用面板 payload 逐票验证）。
 
-五段守护
+六段守护
 --------------------------------------------------------------------
   ① 后端 worker 层（打桩 `pepb_scan_levels`，跑真 `scanner.scan_one`）：
      命中行字段 / 未命中 / 不参评（skipped + reason）/ 港股 / 取数异常，
@@ -33,6 +33,10 @@
   ⑤ v5 加固：`F10Client(base_url=…)` IPv4 直连（TTL 缓存 + DNS 失败回退不缓存）、
      传输层异常（TransportError/TimeoutError）收敛为 `DataFetchError` 且真 bug
      原样穿透、熔断「暂停 120s」提示经 `.mute` 独占标记跨进程只打一行。
+  ⑥ v6 加固：估值网关走**长连接**（每线程一条 `HTTPConnection`）。报文与
+     `F10Client.stock_pepb_percentile` 逐字节一致、一票 3 页 = 1 次建连、
+     陈旧连接静默换新、timeout **不**静默重连（交页级重试）、HTTP 5xx 归可重试、
+     闲置超阈值换连接、两线程各一条、取数入口不再自建 F10Client。
 
 样本：合成 10Y 序列（min=20 / 中位数=27.5 ⇒ 五档 20/23.75/27.5/31.25/35）。
 跑法：`python Test/test_scan_pepb_mode.py`（退出码 0/1 即判决）
@@ -45,6 +49,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import date, timedelta
 
@@ -940,9 +945,13 @@ def part5():
     scan_src = io.open(APPSCAN, encoding="utf-8").read()
 
     # ── IPv4 直连 base_url ──
-    check("⑤1 `F10Client` 经官方 `base_url` 参数拿 IPv4 直连地址（不动第三方包）",
-          "client = F10Client(timeout=_F10_TIMEOUT_SEC, base_url=_f10_base_url_v4())"
-          in pepb_src, "base_url 未接")
+    # v6 起这条 IPv4 字面量不再经 `F10Client(base_url=…)` 传，而是给长连接当
+    # host（见 `_KeepAliveValuation._pin`）—— 契约没变：仍是「用 eltdx 解析出的
+    # 默认地址、在调用侧换成 IPv4 字面量、不改第三方包」。
+    check("⑤1 IPv4 直连地址仍由 `_f10_base_url_v4()` 提供，长连接据此定 host"
+          "（不动第三方包）",
+          "self._pin(_f10_base_url_v4())" in pepb_src
+          and "self._host = parts.hostname" in pepb_src, "base_url 未接")
     check("⑤2 `_f10_base_url_v4` 的默认值 SSOT 仍是 eltdx（不硬编码域名/IP）",
           "from eltdx.f10.client import DEFAULT_TQLEX_BASE_URL" in pepb_src,
           "SSOT 断链")
@@ -1110,6 +1119,254 @@ def part5():
         _reset_gate()
 
 
+# ══════════════════════════════════════════════════════════════════════
+# ⑥ v6 加固：估值网关走**长连接**（每线程一条），替掉「每请求新建 opener」
+# ══════════════════════════════════════════════════════════════════════
+# 为什么钉这一组：上游 0.083% 的偶发丢 SYN 消不掉，能消掉的是**乘法** ——
+# 每票 3 页 × 5000 票 ≈ 15000 次建连，把 0.083% 放大成「每轮必有 4~8 只票判死」。
+# 下面 ⑥a 钉「换传输不换报文」，⑥b/⑥f/⑥h 钉「连接数」，⑥c/⑥d/⑥i 钉
+# 「哪些失败该静默重发、哪些必须交给页级重试」—— 后者错了会把网关抖动藏起来。
+_OK_BODY = json.dumps({
+    "ResultSets": [
+        {"ResultSetKey": "t0", "ColName": ["N001", "N002"],
+         "Content": [["20261204", "20.29"]]},
+        {"ResultSetKey": "t1", "ColName": ["TotalNum"], "Content": [[1]]},
+    ],
+    "ErrorCode": 0,
+}, ensure_ascii=False).encode("utf-8")
+
+
+class _FakeResp:
+    def __init__(self, body, status=200, will_close=False):
+        self._body, self.status, self.will_close = body, status, will_close
+
+    def read(self):
+        return self._body
+
+
+def _reset_tls():
+    """丢掉当前线程的长连接（用例间隔离：上一个用例的连接与 host 不许带进来）。"""
+    try:
+        del AppPEPB._TLS.valuation
+    except AttributeError:
+        pass
+
+
+def _install_fake_conn(fail=None, status=200):
+    """换掉 `AppPEPB.HTTPConnection` 与 base_url 解析，返回 (状态, 还原函数)。
+
+    ``fail`` 是**按请求顺序**弹出的异常脚本（``None`` 表示该次正常）—— 用顺序
+    而不是「每次连接一个脚本」，因为「陈旧连接」说的正是**复用的那条**上第一次
+    请求失败，第二次重发成功。
+    """
+    state = {"conns": [], "fail": list(fail or [])}
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None):
+            self.host, self.port, self.timeout = host, port, timeout
+            self.reqs = []
+            self.closed = False
+            state["conns"].append(self)
+
+        def request(self, method, path, body=None, headers=None):
+            self.reqs.append({"method": method, "path": path,
+                              "body": body, "headers": headers})
+            if state["fail"]:
+                exc = state["fail"].pop(0)
+                if exc is not None:
+                    raise exc
+
+        def getresponse(self):
+            return _FakeResp(_OK_BODY, status=status)
+
+        def close(self):
+            self.closed = True
+
+    orig_conn, orig_url = AppPEPB.HTTPConnection, AppPEPB._f10_base_url_v4
+    AppPEPB.HTTPConnection = FakeConn
+    AppPEPB._f10_base_url_v4 = lambda: "http://127.0.0.1:7615/TQLEX"
+
+    def restore():
+        AppPEPB.HTTPConnection, AppPEPB._f10_base_url_v4 = orig_conn, orig_url
+        _reset_tls()
+
+    _reset_tls()
+    return state, restore
+
+
+def _three_pages(tr, code="600519"):
+    """一票 3 页（真实扫描的形状）。"""
+    for page in (1, 2, 3):
+        tr.stock_pepb_percentile(code, indicator="0", window="10Y",
+                                 period="0", page=page, page_size=1000)
+
+
+def part6():
+    print("══ ⑥ v6 加固：估值网关长连接（每票 3 页 = 1 条 TCP）══")
+
+    # ── ⑥a 报文与 eltdx 逐字节一致（换传输不换协议）──
+    from eltdx import F10Client
+
+    class _Boom(Exception):
+        pass
+
+    lib_seen = []
+    orig_post = F10Client._post
+
+    def _fake_post(self, entry, body):
+        lib_seen.append((entry, body))
+        raise _Boom
+
+    F10Client._post = _fake_post
+    try:
+        for code in ("600519", "001391"):
+            try:
+                F10Client().stock_pepb_percentile(
+                    code, indicator="0", window="10Y", period="0",
+                    page=2, page_size=1000)
+            except _Boom:
+                pass
+    finally:
+        F10Client._post = orig_post
+
+    ours = []
+    state, restore = _install_fake_conn()
+    try:
+        tr = AppPEPB._KeepAliveValuation()
+        tr._send = lambda body: (ours.append(body), b'{"ResultSets": []}')[1]
+        for code in ("600519", "001391"):
+            tr.stock_pepb_percentile(code, indicator="0", window="10Y",
+                                     period="0", page=2, page_size=1000)
+    finally:
+        restore()
+
+    lib_bodies = [json.dumps(e[1], ensure_ascii=False, separators=(",", ":"))
+                  for e in lib_seen]
+    check("⑥a 报文与 `F10Client.stock_pepb_percentile` 逐字节一致"
+          "（含 Entry 与 sh/sz 的 setcode）",
+          len(lib_seen) == 2 and len(ours) == 2
+          and all(e[0] == AppPEPB._F10_ENTRY for e in lib_seen)
+          and [b.decode("utf-8") for b in ours] == lib_bodies,
+          (lib_seen, [b.decode("utf-8")[:120] for b in ours]))
+
+    # ── ⑥b 一票 3 页只建 1 条连接 ──
+    state, restore = _install_fake_conn()
+    try:
+        tr = AppPEPB._KeepAliveValuation()
+        _three_pages(tr)
+        conns, reqs = list(state["conns"]), state["conns"][0].reqs
+    finally:
+        restore()
+    check("⑥b 一票 3 页 = **1 次建连**（旧实现 3 次），且请求落在同一条连接上",
+          len(conns) == 1 and len(reqs) == 3
+          and all(r["method"] == "POST" for r in reqs), (len(conns), len(reqs)))
+    check("⑥c 请求行与头与库内一致（Entry 在 query、JSON + 同一个 UA）",
+          reqs[0]["path"] == "/TQLEX?Entry=HQServ.hq_nlp_gpsj"
+          and reqs[0]["headers"] == AppPEPB._F10_HEADERS
+          and json.loads(reqs[0]["body"].decode("utf-8"))[0]["Page"] == 1,
+          (reqs[0]["path"], reqs[0]["headers"]))
+
+    # ── ⑥d 复用连接被服务端回收 → 静默换一条重发，**不进**页级重试 ──
+    from http.client import RemoteDisconnected
+
+    state, restore = _install_fake_conn()
+    try:
+        tr = AppPEPB._KeepAliveValuation()
+        _three_pages(tr)                    # 先把连接用热：下一次请求才是「复用」
+        state["fail"] = [RemoteDisconnected(
+            "Remote end closed connection without response")]
+        resp = tr.stock_pepb_percentile("600519", indicator="0", window="10Y",
+                                        period="0", page=1, page_size=1000)
+        n_conns = len(state["conns"])
+    finally:
+        restore()
+    check("⑥d 陈旧连接（服务端已回收）→ 换一条重发一次即成功"
+          "（多建 1 条连接、不惊动页级重试、不写「重试 1 次」日志）",
+          n_conns == 2 and resp.ok and resp.tables and resp.tables[0].rows,
+          (n_conns, resp.ok))
+
+    # ── ⑥e 真丢包（timeout）**不**静默重连：交给页级重试去退避记日志 ──
+    state, restore = _install_fake_conn()
+    try:
+        tr = AppPEPB._KeepAliveValuation()
+        _three_pages(tr)                    # 同为「复用中的连接」，排除「新连接」这一差别
+        state["fail"] = [TimeoutError("timed out")]
+        exc = None
+        try:
+            tr.stock_pepb_percentile("600519", indicator="0", window="10Y",
+                                     period="0", page=1, page_size=1000)
+        except Exception as e:      # noqa: BLE001 —— 被测的就是这个异常
+            exc = e
+        n_conns = len(state["conns"])
+    finally:
+        restore()
+    check("⑥e 复用连接上 timeout 也不静默重连（建连总数仍是 1）且抛 TransportError"
+          " —— 否则单票最坏耗时翻倍、还把「重试过」藏起来",
+          n_conns == 1 and type(exc).__name__ == "TransportError"
+          and AppPEPB._is_retryable_transport(exc)
+          and "timed out" in str(exc),
+          (n_conns, type(exc).__name__, str(exc)))
+
+    # ── ⑥f HTTP 5xx 归到可重试的 TransportError（不是不可重试的 ProtocolError）──
+    state, restore = _install_fake_conn(status=503)
+    try:
+        tr = AppPEPB._KeepAliveValuation()
+        exc = None
+        try:
+            tr.stock_pepb_percentile("600519", indicator="0", window="10Y",
+                                     period="0", page=1, page_size=1000)
+        except Exception as e:      # noqa: BLE001
+            exc = e
+    finally:
+        restore()
+    check("⑥f HTTP 503 → TransportError（可重试），不是 ProtocolError（不可重试）",
+          type(exc).__name__ == "TransportError"
+          and AppPEPB._is_retryable_transport(exc) and "503" in str(exc),
+          (type(exc).__name__, str(exc)))
+
+    # ── ⑥g 闲置超过阈值 → 主动换连接（不赌服务端还没回收）──
+    state, restore = _install_fake_conn()
+    try:
+        tr = AppPEPB._KeepAliveValuation()
+        _three_pages(tr)
+        tr._at -= AppPEPB._F10_KEEPALIVE_IDLE_SEC + 1.0     # 假装闲置了一阵
+        _three_pages(tr)
+        n_conns = len(state["conns"])
+    finally:
+        restore()
+    check("⑥g 闲置 > `_F10_KEEPALIVE_IDLE_SEC`（%.0fs）主动换连接"
+          % AppPEPB._F10_KEEPALIVE_IDLE_SEC,
+          n_conns == 2, n_conns)
+
+    # ── ⑥h 两个线程各一条（`HTTPConnection` 非线程安全）──
+    state, restore = _install_fake_conn()
+    try:
+        def _work():
+            for _ in range(2):
+                _three_pages(AppPEPB._valuation_client())
+        threads = [threading.Thread(target=_work) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        n_conns = len(state["conns"])
+        per_thread_reqs = [len(c.reqs) for c in state["conns"]]
+    finally:
+        restore()
+    check("⑥h 两个线程各自一条连接（不共用非线程安全的 HTTPConnection）",
+          n_conns == 2 and sorted(per_thread_reqs) == [6, 6],
+          (n_conns, per_thread_reqs))
+
+    # ── ⑥i 源码护栏：取数入口不再自建 `F10Client` ──
+    with io.open(APP_PEPB, encoding="utf-8") as fh:
+        src = fh.read()
+    body_src = _extract_def(src, "_fetch_valuation_series", indent="")
+    check("⑥i `_fetch_valuation_series` 走 `_valuation_client()`，不再自建 F10Client"
+          "（自建 ⇒ 每请求一条新连接，本组就白改了）",
+          "_valuation_client()" in body_src and "F10Client(" not in body_src,
+          body_src[:200])
+
+
 def main():
     print("=" * 68)
     print("「PE-Band」扫描模式（scan mode = pepb）护栏")
@@ -1126,6 +1383,7 @@ def main():
         part3()
         part4()
         part5()
+        part6()
     finally:
         if old_gate_env is None:
             os.environ.pop(_sc._GATE_SHARED_ENV, None)
