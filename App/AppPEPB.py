@@ -574,7 +574,7 @@ def clear_cache():
 
     曾由 `FrontAPI` 的 `nocache=1` 分支经 AppOrch 转发调用，2026-12-06 随该
     参数一并删除：前端 `_pepbCache` 还有一层 300s 会话缓存，清了后端也看不到
-    新值。正常路径靠 `_CACHE_TTL`（300s）自动过期即可。
+    新值。正常路径靠 `_CACHE_TTL_SEC`（300s）自动过期即可。
     """
     _CACHE.clear()
 

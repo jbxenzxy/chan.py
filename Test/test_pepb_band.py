@@ -29,7 +29,10 @@ PE/PB Band（App/AppPEPB.py）行为护栏
      按钮 DOM 位置在「股票扫描」**之前**（2026-12-05 用户口径）；
      切换签文案为 PE(TTM) / PB(MRQ) 而非常识性的 PE / PB；
      默认窗口 10Y，且请求参数与缓存键都必须带上 window；
-     会话缓存（_pepbCache）必须带 ts 且按 300s 过期（2026-12-06 复审 P2-2）
+     会话缓存（_pepbCache）必须带 ts 且按 300s 过期（2026-12-06 复审 P2-2），
+     且前端 `_PEB_CACHE_TTL`(ms) 必须等于后端 `_CACHE_TTL_SEC`(s) × 1000 ——
+     两侧各写一个数、只改一边会静默错位，判据直接对齐两个文件；
+     数据不足窗口时图注必须照实写「请求 X / 实际 N.NN 年 / 按全部显示」
   ⑩ 路由注册：/api/pepb/read 存在于 FrontAPI router
   ⑪ 无落盘：模块源码不含任何 open(...,"w"/"a") 写文件调用
   ⑫ canvas 真渲染（node 抽真函数跑）：6 条曲线 + 左轴 5 档**价格刻度** +
@@ -369,12 +372,21 @@ def test_frontend_contract():
            "⑨ 前端会话缓存必须记写入时间戳，读时按 TTL 判过期")
     _check("_pepbCache[key] = { ts: Date.now()" in js,
            "⑨ 写入会话缓存时必须连 ts 一起写（只存返回体会让 TTL 判据失效）")
-    ttl_m = re.search(r"var\s+_PEB_CACHE_TTL\s*=\s*(\d+)\s*;", js)
+    # 数值分隔符容错：JS 的 300_000 / Python 的 300_000.0 都是合法写法，
+    # (\d+) 只会截到 300 —— 判据不报「写法非法」而是报「TTL 不对齐」，
+    # 排查方向直接跑偏。两端都允许下划线，取值前统一剥掉。
+    ttl_m = re.search(r"var\s+_PEB_CACHE_TTL\s*=\s*(\d[\d_]*)\s*;", js)
     pb_src = io.open(os.path.join(REPO_ROOT, "App", "AppPEPB.py"), encoding="utf-8").read()
-    srv_m = re.search(r"_CACHE_TTL_SEC\s*=\s*([\d.]+)", pb_src)
-    _check(ttl_m is not None and srv_m is not None
-           and int(ttl_m.group(1)) == float(srv_m.group(1)) * 1000,
-           "⑨ 前端会话缓存 TTL 必须与后端 _CACHE_TTL_SEC 对齐（ms = s × 1000）")
+    srv_m = re.search(r"_CACHE_TTL_SEC\s*=\s*([\d_.]+)", pb_src)
+    # 解析失败 ≠ 数值不对齐：用 _check 的返回值做守卫。常量换写法（科学
+    # 计数法、类型注解、改名）都会让 re.search 落空，若与对齐判据混在一条
+    # 或并行报出，错误会指向「TTL 不一致」，把人引到错的文件里去。
+    if _check(ttl_m is not None and srv_m is not None,
+              "⑨ 没解析到 TTL 常量——前端需 `var _PEB_CACHE_TTL = <数字>;`，"
+              "后端需 `_CACHE_TTL_SEC = <数字>`"):
+        _check(int(ttl_m.group(1).replace("_", ""))
+               == float(srv_m.group(1).replace("_", "")) * 1000,
+               "⑨ 前端会话缓存 TTL 必须与后端 _CACHE_TTL_SEC 对齐（ms = s × 1000）")
     print("[PASS] ⑨ 前端契约")
 
 
