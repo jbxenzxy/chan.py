@@ -156,7 +156,6 @@ STOCKS_LOOKBACK_CONFIG = app_config.stocks_lookback_config
 from DataAPI.TqSdkAPI import resolve_lookback_bars
 from DataAPI.ElTdxAPI import (
     ELTDX_MARKETS,
-    clear_risk_flag_caches as _eltdx_clear_risk_caches,
     fetch_pe_ttm_single as _eltdx_fetch_pe_ttm_single,
     get_restricted_unlock_flag,
     get_shareholder_reduction_flag,
@@ -340,16 +339,6 @@ def _refresh_risk_flags(result, market, code, include_extra):
     fresh = dict(result)
     fresh["meta"] = meta
     return fresh
-
-
-def clear_risk_flag_caches():
-    """清空「风险徽标」三项进程缓存（减持 / 解禁 / 股本结构），供 `?nocache=1` 强刷。
-
-    放在 Engine 而不是图表功能域：**数据源装配点白名单只有 Engine/SSE/Refresh/
-    Scan/utils**（Test/test_phase4_guards ⑩ 守护），功能域直连 DataAPI 会被门禁
-    判红。缓存归数据源持有，清理也在 DataAPI 实现，本函数只做转发。
-    """
-    return _eltdx_clear_risk_caches()
 
 
 def _get_index_belong(market, code):

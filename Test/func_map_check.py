@@ -104,7 +104,6 @@ TARGET_FUNCS = {
     "_get_reduction_flag":          ("ORCH_F", "股东减持计划窗口标记取数（委托 ElTdxAPI F10；无当日/非A股/失败 → active=False）"),
     "_get_unlock_flag":             ("ORCH_F", "限售解禁时间表取数（委托 ElTdxAPI F10 股本结构 restricted；事前供给信号，与减持并列）"),
     "_refresh_risk_flags":          ("ORCH_F", "命中分析结果 LRU 时重判两行风险徽标（只换 meta 浅拷贝；include_extra=False 直接透传）"),
-    "clear_risk_flag_caches":       ("ORCH_F", "清空减持/解禁/股本三项进程缓存 + 数据源级熔断冷却（?nocache=1 强刷；不清网关级全局位）"),
 
     # ── AppData：统一缓存三件套 ──
     "_cache_put":                   ("DATA", "✓4 兼容壳 → app_data.cache_put（LRU）"),

@@ -253,21 +253,18 @@ async def api_stocks_analyze(
     sub_start_time: str = Query(None),
     dual: bool = Query(False),
     sub_freq: str = Query(None),
-    nocache: bool = Query(False),
 ):
     """获取股票缠论分析数据（orch.call_analysis）
     sub_start_time：双窗下窗独立选点起点（dual=1 时消费）
-    nocache=1：**直接请求本接口时**才生效的查询参数（页面 URL 上带它不会传到这里，
-    前端那 10 处 /analyze 拼接都不带该参数）。作用：①清「风险徽标」三项进程缓存
-    （减持 / 解禁 / 股本结构，TTL 各 5 分钟）+ 数据源级熔断冷却；②清 PE/PB Band
-    的进程缓存（AppPEPB._CACHE，TTL 5 分钟）——盘后刚发公告、想立刻看到时用。
-    缠论结果的 LRU 不受影响（那两行标记本来就已从 LRU 解耦，命中缓存也会重判，
-    见 AppEngine._refresh_risk_flags）。网关级熔断位不清（见 clear_risk_flag_caches）。"""
+
+    **不提供强刷参数**：风险徽标与 PE/PB Band 各有 300s 进程缓存自动过期。曾有
+    一个 `?nocache=1`，2026-12-06 删除——前端 10 处 /analyze 拼接都不带它（页面
+    无从触发），而它声称能清的 PE/PB 缓存另有一层前端会话缓存（`_pepbCache`,
+    300s）挡着，清了后端也看不到新值，属有承诺无兑现。缠论结果 LRU 本就不受
+    影响：两行风险徽标已从 LRU 解耦，命中缓存也会重判（AppEngine._refresh_risk_flags）。
+    """
     if not code:
         raise HTTPException(status_code=400, detail="请输入股票代码")
-    if nocache:
-        orch.clear_risk_flag_caches()      # 三项 F10 缓存 + 数据源级冷却
-        orch.clear_pepb_cache()            # PE/PB Band 估值序列缓存（同一屏两块数据）
     try:
         result = await run_in_threadpool(orch.call_analysis, code, freq=freq,
                                          end_date=end_date, start_time=start_time,

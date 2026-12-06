@@ -47,8 +47,8 @@ T003 解禁日、T004 解禁数量（万股）、T010 总股本（万股）、T0
      全局位保持关闭（1205 是全局单值，会连带锁死既有减持徽标 600s）
   ㉒ 失败负缓存：同 key 在 _F10_NEG_TTL 内不再打网关（每次失败实付 1+1 次超时）
   ㉓ 网关级兜底没丢：≥2 个数据源在同一窗口内各自触顶 → 全局位开，其它源直接跳过
-  ㉔ ?nocache=1 语义：清三项缓存 + tag 级冷却 / 计数 / 触顶时刻，**不清**全局位
-  ㉕ 强刷接线：nocache 分支同时清 F10 三项与 PEPB 缓存（AppOrch 两个 re-export）
+   ㉔ 缓存重置口语义：清三项缓存 + tag 级冷却 / 计数 / 触顶时刻，**不清**全局位
+     （这一位不对 HTTP 暴露，只供测试隔离与排障脚本；原 `?nocache=1` 已删除）
 运行：python Test/test_restricted_unlock_flag.py
 """
 import os
@@ -575,8 +575,8 @@ def test_gateway_breaker_still_trips_on_multi_source_failure():
         assert calls["float"] == before["float"], "网关级熔断期内仍在打网关"
 
 
-def test_nocache_clears_tag_breaker_but_keeps_global():
-    """㉔ ?nocache=1 清到哪一层：tag 级冷却 / 计数 / 负缓存都清，全局位不清"""
+def test_cache_reset_clears_tag_breaker_but_keeps_global():
+    """㉔ 重置口清到哪一层：tag 级冷却 / 计数 / 负缓存都清，全局位不清"""
     with _F10State() as st:
         ElTdxAPI._F10_CB_FAILS["股本结构"] = 2
         ElTdxAPI._F10_CB_OPEN["限售解禁"] = st.clock.t + 500
@@ -585,28 +585,13 @@ def test_nocache_clears_tag_breaker_but_keeps_global():
         ElTdxAPI._UNLOCK_CACHE["sh688795"] = (st.clock.t, [{"T003": 20261207}])
         ElTdxAPI._FLOAT_CACHE["sh688795"] = (st.clock.t, [], 30)
         ElTdxAPI.clear_risk_flag_caches()
-        assert not ElTdxAPI._F10_CB_FAILS, "tag 级计数没清：用户没有手动逃生口"
+        assert not ElTdxAPI._F10_CB_FAILS, "tag 级计数没清：排障时没有重置口"
         assert not ElTdxAPI._F10_CB_OPEN, "tag 级冷却没清：强刷仍会被自己的冷却挡回 []"
         assert not ElTdxAPI._F10_CB_TRIPPED, "触顶时刻没清：下一次触顶会被算进同一窗口"
         assert ElTdxAPI._F10_CB_GLOBAL_OPEN == st.clock.t + 400, (
             "网关级全局位被强刷清零了——一次强刷就白等一轮超时，还掩盖真实网关故障")
         assert not (ElTdxAPI._REDUCTION_CACHE or ElTdxAPI._UNLOCK_CACHE
                     or ElTdxAPI._FLOAT_CACHE), "三项缓存没清干净（含失败负缓存）"
-
-
-def test_nocache_wiring_covers_risk_and_pepb():
-    """㉕ 强刷接线棘轮：nocache 分支要同时清「三项 F10 缓存」与「PEPB 缓存」"""
-    api = open(os.path.join(REPO_ROOT, "FrontAPI.py"), encoding="utf-8").read()
-    i = api.find("if nocache:")
-    assert i > 0, "FrontAPI 里找不到 nocache 分支（强刷契约断了）"
-    block = api[i: i + 400]
-    assert "clear_risk_flag_caches()" in block, "nocache 不再清风险徽标三项缓存"
-    assert "clear_pepb_cache()" in block, (
-        "nocache 没清 PE/PB Band 缓存——前端会话缓存到期后仍会命中后端旧序列")
-
-    orch = open(os.path.join(REPO_ROOT, "App", "AppOrch.py"), encoding="utf-8").read()
-    for name in ("clear_risk_flag_caches", "clear_pepb_cache"):
-        assert '"%s"' % (name,) in orch, "AppOrch 未在 __all__ 登记 %s" % (name,)
 
 
 def main():
@@ -664,10 +649,8 @@ def main():
     print("[PASS] ㉒ 失败负缓存挡住重复打网关")
     test_gateway_breaker_still_trips_on_multi_source_failure()
     print("[PASS] ㉓ 网关级熔断仍收口（多源同时触顶）")
-    test_nocache_clears_tag_breaker_but_keeps_global()
-    print("[PASS] ㉔ 强刷清 tag 级冷却、不清网关级全局位")
-    test_nocache_wiring_covers_risk_and_pepb()
-    print("[PASS] ㉕ nocache 接线同时覆盖 F10 三项与 PEPB 缓存")
+    test_cache_reset_clears_tag_breaker_but_keeps_global()
+    print("[PASS] ㉔ 重置口清 tag 级冷却、不清网关级全局位")
     print("ALL 限售解禁徽标 TESTS PASS")
 
 

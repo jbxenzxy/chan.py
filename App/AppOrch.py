@@ -30,7 +30,7 @@ AppRefresh / DataAPI）按资源持有，登记表见 SHARED_RESOURCE_REGISTRY�
 """
 # ── 各功能域 re-export ─────────────────────────────────────────────────
 from App.AppChart import (
-    call_analysis, analyze_stock, clear_risk_flag_caches,
+    call_analysis, analyze_stock,
     call_manual_select_point, call_futures_manual_select_point,
     call_compute_red_range_zs,
     stock_manual_select_point, futures_manual_select_point, compute_red_range_zs,
@@ -58,9 +58,7 @@ from App.AppAMO import call_amo
 # 预测量能（AppEnergy）：盘中实时口径，走 eltdx 7709（与市场量能的本地日线口径不同源）
 from App.AppEnergy import call_energy
 # PE/PB Band（AppPEPB）：个股 10Y 日频估值序列 + 同日不复权收盘，eltdx 7615/7709
-# clear_pepb_cache：?nocache=1 强刷时连它一起清（原名 clear_cache，窄名会与
-#   各处 Scanner.clear_cache 混淆，对外一律用带域名的名字）
-from App.AppPEPB import call_pepb, clear_cache as clear_pepb_cache
+from App.AppPEPB import call_pepb
 # 自动下单（AppTrader）：进程托管单例 + 三个 call_* 漏斗（API 层只认 orch.*）
 from App.AppTrader import AppTrader, trader  # noqa: E402
 
@@ -310,7 +308,6 @@ __all__ = [
     "SHARED_RESOURCE_REGISTRY",
     # 分析漏斗（AppChart）
     "call_analysis", "analyze_stock", "call_stock_tpsl", "call_stock_backtest",
-    "clear_risk_flag_caches",
     "call_manual_select_point", "call_futures_manual_select_point",
     "call_compute_red_range_zs",
     "stock_manual_select_point", "futures_manual_select_point",
@@ -338,7 +335,7 @@ __all__ = [
     # 预测量能（AppEnergy）
     "call_energy",
     # PE/PB Band（AppPEPB）
-    "call_pepb", "clear_pepb_cache",
+    "call_pepb",
     # 标注（AppChart）
     "get_annotations", "handle_annotation_action",
     # 自动下单（AppTrader）

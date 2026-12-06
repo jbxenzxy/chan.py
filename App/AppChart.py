@@ -95,14 +95,6 @@ def analyze_stock(code, freq="d", end_date=None, start_time=None, sub_start_time
                             dual=dual, step=step, sub_freq=sub_freq)
 
 
-def clear_risk_flag_caches():
-    """转发 Engine 的清理入口（见 AppEngine.clear_risk_flag_caches）。
-
-    图表功能域不得直连数据源（test_phase4_guards ⑩ 数据源门禁），故只做转发。
-    """
-    return _m.clear_risk_flag_caches()
-
-
 # ═══════════════════════════════════════════════════════════════════════
 # 图表标注（图表右键标注属图表交互域）
 # 依赖方向：本小节 → AppData（单向，app_data 单例）

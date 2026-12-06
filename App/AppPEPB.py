@@ -570,11 +570,11 @@ def _cache_put(key, payload):
 
 
 def clear_cache():
-    """清空进程内估值序列缓存。
+    """清空进程内估值序列缓存（**仅测试 / 手动排障用**，无生产调用点）。
 
-    生产调用点：`FrontAPI.api_stocks_analyze` 的 `nocache=1` 分支（经 AppOrch
-    以 `clear_pepb_cache` 转发）——盘后公告 / 财报刚更新时不必等 300s TTL。
-    测试与手动排障也用它。
+    曾由 `FrontAPI` 的 `nocache=1` 分支经 AppOrch 转发调用，2026-12-06 随该
+    参数一并删除：前端 `_pepbCache` 还有一层 300s 会话缓存，清了后端也看不到
+    新值。正常路径靠 `_CACHE_TTL`（300s）自动过期即可。
     """
     _CACHE.clear()
 
