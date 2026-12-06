@@ -700,13 +700,15 @@
            之后 —— 两条规则同优先级、都带 `!important`，后者覆盖前者；上一版
            写在前面时定宽全被 `flex: 0 1 auto` 覆盖，实测 tags 宽 56/62.8px
            逐行不同，前面每列跟着漂 1.4~6.8px，正是"犬牙交错"）。
-           定宽 96px 后，权重列的摊分基数逐行相同 ⇒ 列边界才可能严格对齐；
+           定宽 104px 后，权重列的摊分基数逐行相同 ⇒ 列边界才可能严格对齐；
            `min-width` 必须与 basis 同宽，否则窄面板下浏览器收缩各行不一致，
-           对齐又没了。96px = 最长 "↓100.0%"（~48px）+ gap 2 + "10年"（~27px）
-           + 余量；`max-width` 必须覆盖父类给的 96px 上限，否则第二个标签被切。 */
+           对齐又没了。104px = 最长 "↓100.0%"（~48px）+ gap 2 + "PE 1.7年"
+           （~53px）+ 余量；`max-width` 必须覆盖父类给的 96px 上限，否则第二个
+           标签被切（96 是短样本行的上限 —— 年限标签加了 "PE " 前缀后实测 53px，
+           96 装不下 48+2+53）。 */
         .scan-col-tags-fixed {
-            flex: 0 0 96px !important; min-width: 96px !important;
-            max-width: 96px !important;
+            flex: 0 0 104px !important; min-width: 104px !important;
+            max-width: 104px !important;
             justify-content: flex-start !important; text-align: left !important;
         }
         .scan-bsp-tags {

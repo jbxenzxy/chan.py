@@ -79,32 +79,121 @@ _SCAN_GATE_SLOW_SEC = 5.0
 _GATE_HOLD_SEC = 120.0
 _GATE_FAILS = {"streak": 0, "tripped_at": 0.0, "logged": False}
 
+# ── 跨进程失败账本（关键：进程内计数在批量扫描下必然失效）──────────────
+# 扫描是 `ProcessPoolExecutor(max_workers=10)`：每个 worker 是独立进程，`_GATE_FAILS`
+# 各算各的。自选股/成分股只有 9~10 只时，10 个 worker **每进程只领到 1 只**，
+# 谁都不够 3 次阈值 ⇒ 熔断永不触发，用户白等 9 × 12.5s ≈ 2 分钟（2026-12-06
+# 真实日志：601318/601328/601336/… 连续 9 行 12.5s 无一熔断）。
+# 账本落在 SQLite 同目录（`SCAN_TASK_DB` 改了就跟着走，测试天然隔离），
+# 每行一个时间戳，只按**时间窗**过期 —— 不因单次成功清零：某个 worker 恰好
+# 成功（命中缓存/网络抖动）不能证明网关恢复，而 3 次 ≥5s 的慢失败已经在
+# 说明网关整体不可用。
+_GATE_SHARED_TTL = 1.0        # 读文件结果的进程内缓存时长（5000 只票不能每只都读盘）
+_GATE_SHARED_MAX_LINES = 400  # 超过就重写压缩，防文件无限增长
+_GATE_SHARED_CACHE = {"at": 0.0, "n": 0}
+_GATE_SHARED_ENV = "PEPB_GATE_LOG"   # 测试/多实例隔离（与 SCAN_TASK_DB 同思路）
+
+
+def _gate_shared_path():
+    """失败账本路径：`PEPB_GATE_LOG` 优先（测试隔离），否则与扫描 SQLite 同目录。"""
+    env = os.environ.get(_GATE_SHARED_ENV)
+    if env:
+        return env
+    try:
+        from App.AppScanStore import _default_db_path
+        base = os.path.dirname(_default_db_path()) or "."
+    except Exception:                       # noqa: BLE001 —— 定位失败就退到临时目录
+        import tempfile
+        base = tempfile.gettempdir()
+    return os.path.join(base, "pepb_gate.log")
+
+
+def _gate_shared_add(ts):
+    """追加一条慢失败记录（跨 worker 进程可见）。写不进去只降级为进程内计数。"""
+    path = _gate_shared_path()
+    try:
+        with open(path, "a", encoding="ascii") as fh:
+            fh.write("%.3f\n" % ts)
+        # 压缩：文件超限就只留窗口内的记录。多进程并发重写最坏是丢几条旧记录，
+        # 不影响判定（旧记录本来就快过期了）。
+        if os.path.getsize(path) > _GATE_SHARED_MAX_LINES * 12:
+            with open(path, "r", encoding="ascii", errors="replace") as fh:
+                keep = [ln for ln in fh.read().splitlines()
+                        if _gate_shared_ts_ok(ln, ts)]
+            with open(path, "w", encoding="ascii") as fh:
+                fh.write("".join(x + "\n" for x in keep[-_GATE_SHARED_MAX_LINES // 2:]))
+        _GATE_SHARED_CACHE["at"] = 0.0      # 自己写过了，下次强制读盘
+    except Exception:                       # noqa: BLE001 —— 只读文件系统/权限异常
+        pass
+
+
+def _gate_shared_ts_ok(line, now):
+    try:
+        return (now - float(line.strip())) < _GATE_HOLD_SEC
+    except ValueError:
+        return False
+
+
+def _gate_shared_recent():
+    """时间窗内的慢失败条数（跨进程）；读失败按 0 处理，绝不因此熔断。"""
+    now = time.time()
+    cache = _GATE_SHARED_CACHE
+    if (now - cache["at"]) < _GATE_SHARED_TTL:
+        return cache["n"]
+    n = 0
+    try:
+        with open(_gate_shared_path(), "r", encoding="ascii", errors="replace") as fh:
+            lines = fh.readlines()[-_SCAN_GATE_FAIL_LIMIT * 10:]
+        n = sum(1 for ln in lines if _gate_shared_ts_ok(ln, now))
+    except OSError:
+        n = 0
+    cache["at"], cache["n"] = now, n
+    return n
+
 
 def _gate_tripped():
-    """当前是否处于熔断窗口内（进程内状态，各 worker 独立计数）。"""
-    if _GATE_FAILS["streak"] < _SCAN_GATE_FAIL_LIMIT:
-        return False
-    return (time.time() - _GATE_FAILS["tripped_at"]) < _GATE_HOLD_SEC
+    """当前是否处于熔断窗口内。
+
+    两路任一成立即熔断：① 本进程连续慢失败到阈值（单 worker 快速连续挂）；
+    ② **跨进程**时间窗内累计慢失败到阈值（10 worker 各挂 1 只有效）。
+    """
+    if _GATE_FAILS["streak"] >= _SCAN_GATE_FAIL_LIMIT:
+        if (time.time() - _GATE_FAILS["tripped_at"]) < _GATE_HOLD_SEC:
+            return True
+        # 窗口过了：进程内计数作废，交给共享账本决定（长驻 worker 不能永久关死）
+        _GATE_FAILS["streak"] = 0
+        _GATE_FAILS["logged"] = False
+    return _gate_shared_recent() >= _SCAN_GATE_FAIL_LIMIT
 
 
 def _gate_note_fail(slow):
     """记一次取数失败；``slow`` 为假时不计入熔断计数（快失败不当成网关不可用）。
 
     跨过阈值时打**一行**日志（不按票刷 —— 与 `_RSI_BAD_THRESHOLD_WARNED` 同理：
-    全 A 股会刷出几千条同文，把真正的问题日志淹掉）。
+    全 A 股会刷出几千条同文，把真正的问题日志淹掉）。共享账本跨进程，所以
+    「是否已打过这行」也要跨进程判断 —— 否则 10 个 worker 各打一行，用户看到
+    10 条重复的熔断提示。
     """
     if not slow:
         return
     _GATE_FAILS["streak"] += 1
-    if _GATE_FAILS["streak"] >= _SCAN_GATE_FAIL_LIMIT and not _GATE_FAILS["logged"]:
+    _gate_shared_add(time.time())
+    tripped = _gate_shared_recent()
+    if tripped >= _SCAN_GATE_FAIL_LIMIT and not _GATE_FAILS["logged"]:
         _GATE_FAILS["tripped_at"] = time.time()
         _GATE_FAILS["logged"] = True
-        log.info(f"[耗时-扫描-PE-Band] 估值网关连续 {_SCAN_GATE_FAIL_LIMIT} 只取数超时，"
-                 f"暂停 PE-Band 判定 {int(_GATE_HOLD_SEC)}s（期间票计入跳过，网关恢复后需重扫）")
+        log.info(f"[耗时-扫描-PE-Band] 估值网关连续 {_SCAN_GATE_FAIL_LIMIT} 只取数超时"
+                 f"（跨 worker 累计 {tripped} 只），暂停 PE-Band 判定 "
+                 f"{int(_GATE_HOLD_SEC)}s（期间票计入跳过，网关恢复后需重扫）")
 
 
 def _gate_note_ok():
-    """一次成功就把计数清零 —— 网关是好的，前面的失败只是抖动。"""
+    """本进程一次成功就清零**进程内**计数 —— 网关是好的，前面的失败只是抖动。
+
+    共享账本**不清零**：别的 worker 还在连续挂，一次成功不能证明网关恢复
+    （缓存命中、恰好的抖动都会让单次成功出现）。它按 `_GATE_HOLD_SEC` 时间窗
+    自然过期。
+    """
     _GATE_FAILS["streak"] = 0
     _GATE_FAILS["logged"] = False
 
@@ -1507,9 +1596,11 @@ class Scanner:
         # 熔断窗口内**不再逐只等网关**（单票最坏 30s+，见模块级
         # `_SCAN_GATE_FAIL_LIMIT`）：直接计跳过，让整轮扫描尽快收尾。
         if _gate_tripped():
+            n_gate = max(_gate_shared_recent(), _GATE_FAILS["streak"])
             return {"code": qualified, "is_pepb": False, "skipped": True,
-                    "reason": (f"估值网关连续失败（>{_SCAN_GATE_FAIL_LIMIT} 只），"
-                               f"本票未判定；熔断 {int(_GATE_HOLD_SEC)}s 后自愈")}
+                    "reason": (f"估值网关连续失败（累计 {n_gate} 只 ≥ "
+                               f"{_SCAN_GATE_FAIL_LIMIT}），本票未判定；"
+                               f"熔断 {int(_GATE_HOLD_SEC)}s 后自愈")}
 
         try:
             from App.AppPEPB import pepb_scan_levels
@@ -1565,6 +1656,11 @@ class Scanner:
             "pe_years": lv["years"],
             "pe_start": lv["start_date"],
             "pe_end": lv["end_date"],
+            # 年限标签的解释料：原始估值条数 vs 亏损期条数。`pe_years` 是**正 PE
+            # 样本**跨度，不等于上市年限 —— 前端 tooltip 要用这两个数说明差额
+            # 全在亏损期（寒武纪：1548 条里 1138 条 PE ≤ 0）。
+            "pe_raw_days": lv.get("raw_days"),
+            "pe_neg_days": lv.get("neg_days"),
         }
 
     # ── 扫描生命周期 ─────────────────────────────────────────────────

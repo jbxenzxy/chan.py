@@ -9698,12 +9698,30 @@
                 + '">' + (gap >= 0 ? "↓" : "↑") + Math.abs(gap).toFixed(1) + '%</span>';
         }
 
-        // 历史年限标签：**恒出一格**（满窗口写 "10年"，不足写实际年限）。
+        // 历史年限标签：**恒出一格**（满窗口写 "10年"，不足写 "PE x.x年"）。
         //   原先只在不足 10 年时出现 —— 同一面板里有的行 7 列、有的 6 列，标签
         //   起点也跟着漂移，用户看到的就是一排"犬牙交错"。恒定一格才能让列
         //   边界逐行严格一致（配合 `.scan-col-tags-fixed` 的定宽）。
-        //   不足 10 年仍要标出来：样本短 → 五档的 min/median 只覆盖上市以来的
-        //   行情，看着"距 D 线 22%"其实只是它自己 1.7 年的低点，参考性打折。
+        //   **年限短必须带 "PE" 前缀**：这个数打的是「正 PE 样本」的跨度，不是
+        //   上市年限。裸写 "1.7年" 已经真实引发过质疑 —— 寒武纪 2020 上市、
+        //   2026 年了，用户合理地问「凭什么只有 1.7 年」。真相是原始 1548 条里
+        //   1138 条处于亏损期（PE ≤ 0，不进五档），正 PE 只剩 410 条 / 1.68 年。
+        //   tooltip 把这层差额摊开，标签本身则只留 "PE " 当提示。
+        function _pepbYearsTitle(r) {
+            var y = Number(r.pe_years);
+            var raw = Number(r.pe_raw_days), neg = Number(r.pe_neg_days);
+            var txt = "正 PE 样本 ";
+            if (r.pe_start && r.pe_end) { txt += r.pe_start + " ~ " + r.pe_end; }
+            if (isFinite(y)) { txt += "（" + y.toFixed(1) + " 年）"; }
+            if (isFinite(raw) && isFinite(neg) && neg > 0) {
+                txt += "；原始 " + raw + " 条中 " + neg + " 条为亏损期（PE ≤ 0），"
+                    + "不进五档 —— 年限短是亏损期不计入，不是数据缺失";
+            } else {
+                txt += "；亏损期（PE ≤ 0）不进五档";
+            }
+            return txt;
+        }
+
         function buildPepbYearsTagHtml(r) {
             var y = (r || {}).pe_years;
             // 缺值出 `--`，不写 "0.0年"：Number(null) === 0，会渲染成"上市不足
@@ -9712,9 +9730,10 @@
             if (y === null || y === undefined || y === "" || !isFinite(Number(y))) {
                 txt = "--";
             } else {
-                txt = Number(y) >= 9.5 ? "10年" : Number(y).toFixed(1) + "年";
+                txt = Number(y) >= 9.5 ? "10年" : "PE " + Number(y).toFixed(1) + "年";
             }
-            return '<span class="scan-bsp-tag scan-bsp-more">' + txt + '</span>';
+            return '<span class="scan-bsp-tag scan-bsp-more" title="'
+                + _pepbYearsTitle(r || {}) + '">' + txt + '</span>';
         }
 
         function _renderPepbRows(results) {
@@ -9744,11 +9763,14 @@
         //   不写出来用户会以为漏扫。
         //   窗口（10Y）不在这里重复：面板标题已经是 `PE-Band · 10Y`，同一条
         //   信息写两遍只会挤掉判据的位置（用户口径：只说判据与不参评三类）。
+        //   「年限 = 正 PE 样本」必须写出来：标签上的 "PE 1.7年" 只看一眼仍会被
+        //   读成上市年限（已发生过一次），而 tooltip 在扫结果时不会去悬停。
         function _pepbCaliberHtml(rows) {
             return '<div class="scan-summary" style="font-size:10px;color:#7a8399;">'
                 + '判据：最新 PE ≤ D 线（五档带线倒数第二低）'
                 + ' · 同一交易日「股价 ≤ D线」与「PE ≤ D」等价'
-                + ' · 亏损期 / 数据过旧 / 不足 250 个交易日 不参评（计入跳过）</div>';
+                + ' · 亏损期 / 数据过旧 / 不足 250 个交易日 不参评（计入跳过）'
+                + ' · 标签年限 = 正 PE 样本跨度（亏损期不计，非上市年限）</div>';
         }
 
         function renderPepbScanResults(results, total, skipped, interrupted) {

@@ -151,10 +151,15 @@ log = get_logger(__name__)
 
 # 7615 F10 网关超时。**不是**单次请求的时长 —— eltdx 的 IPv4-first 连接器会对
 # DNS 返回的每个地址各给一次超时：static.tdx.com.cn 同时解析出 1 个 IPv6 与
-# 1 个 IPv4（实测 IPv6 恒不可达），网关抖动时两次连接超时叠加，所以「一只票
-# 30.2s」= 2 × 15s，而不是 15s。6s 的依据：正常翻 3 页实测 1.2~2.6s（单页
-# <1s），6s 已是 2 倍余量；最坏 2 个地址也只要 12s，比 30s 少一半以上。
-_F10_TIMEOUT_SEC = 6.0
+# 1 个 IPv4（实测 IPv6 **恒不可达**：7615 与 7709 两个端口都 6s 超时，而同一
+# 域名的 IPv4 49.232.135.168:7615 是 0.03s 就连上），网关抖动时两次连接超时
+# 叠加，所以「一只票 12.5s」= 2 × 6s（旧值 15s 时是 2 × 15s = 30.2s）。
+#
+# 4s 的依据：IPv4 正常 connect 实测 0.03s，整个单票（3 页估值 + 1 次日线）
+# 1.2~2.6s，单次 connect 的 4s 已有 100 倍余量；最快失败也要 2 × 4 = 8s 才
+# 放弃。再往下压（2s）会把运营商偶发的 SYN 重传误判成网关故障（Linux 默认
+# 首次 SYN 重传就在 1s、Windows 3s），宁可多等 2s 也不误杀。
+_F10_TIMEOUT_SEC = 4.0
 _BARS_TIMEOUT_SEC = 8.0
 
 # eltdx 仅服务 A 股个股（7709 的 Market 枚举只有 SZ/SH/BJ；港股 F10 另走 hk_*）
@@ -545,7 +550,7 @@ def _finish_payload(market: str, code: str, kind: str, window: str,
 
 def _stock_series(code: str, symbol: str, kind: str, window: str):
     """个股：估值序列 + 日线对齐 + 反算隐含分母 → (dates, closes, values, denoms,
-    dropped, raw_tail)。
+    dropped, raw_tail, drop_info)。
 
     **面板（`_build_payload`）与扫描（`pepb_scan_levels`）共用这一份对齐口径**：
     哪些日子被剔除（无收盘 / 估值非正）、按哪一天的价、分母怎么反算，只有这里
@@ -555,27 +560,39 @@ def _stock_series(code: str, symbol: str, kind: str, window: str):
     ``raw_tail`` = 未过滤序列的最后一条 ``(YYYY-MM-DD, 原始估值)``：扫描要用它
     判「最新一条是不是亏损期」（PE ≤ 0）—— 过滤后的 ``values[-1]`` 给出的是
     **上一个正值日**，拿它判「当前是否亏损」会得到几年前的答案。
+
+    ``drop_info`` = ``{"raw": 原始条数, "no_close": 无收盘剔除, "non_pos":
+    非正值剔除}``：**两种剔除必须分开计数**。合计数（``dropped``）看不出原因，
+    而扫描的年限标签正卡在这里 —— 一只 2020 年上市的新股只剩 1.7 年 PE 样本，
+    原因几乎全是「上市后连年亏损、PE 为负」，不是「数据缺失」。混在一起说
+    「剔除 1138 条」等于没解释，用户只会问「凭什么只有 1.7 年」。
     """
     raw_series = _fetch_valuation_series(code, _KIND_TO_INDICATOR[kind], window)
     close_map = _fetch_close_map(symbol)
 
     dates, closes, values, denoms = [], [], [], []
     dropped = 0
+    n_no_close = 0
+    n_non_pos = 0
     for date_iso, value in raw_series:
         close = close_map.get(date_iso)
         if close is None or not math.isfinite(close) or close <= 0:
             dropped += 1
+            n_no_close += 1
             continue
         # 估值 ≤ 0：亏损期 PE 无意义（PB 极少为负，同样剔除）
         if not math.isfinite(value) or value <= 0:
             dropped += 1
+            n_non_pos += 1
             continue
         dates.append(date_iso)
         closes.append(round(close, 2))
         values.append(round(value, 4))
         denoms.append(round(close / value, 6))
 
-    return dates, closes, values, denoms, dropped, raw_series[-1]
+    drop_info = {"raw": len(raw_series), "no_close": n_no_close,
+                 "non_pos": n_non_pos}
+    return dates, closes, values, denoms, dropped, raw_series[-1], drop_info
 
 
 def _build_payload(market: str, code: str, kind: str, window: str):
@@ -583,7 +600,7 @@ def _build_payload(market: str, code: str, kind: str, window: str):
     symbol = market + code
     label = _KIND_LABEL[kind]
 
-    dates, closes, values, denoms, dropped, _raw = _stock_series(
+    dates, closes, values, denoms, dropped, _raw, _drop = _stock_series(
         code, symbol, kind, window)
     return _finish_payload(
         market, code, kind, window, dates, closes, values, denoms, dropped,
@@ -732,7 +749,15 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
          "mults": [E, D, C, C+step, A], "pe_min":…, "pe_median":…,
          "pct_below_d": 10.6,        # >0 = 低于 D 线多少个百分点
          "days": 2428, "end_date": "2026/12/04", "start_date": "2016/12/06",
-         "years": 9.95, "window": "10Y", "dropped": 0}
+         "years": 9.95, "window": "10Y", "dropped": 0,
+         "raw_days": 2428,           # 原始估值条数（未剔除）
+         "neg_days": 0}              # 亏损期条数（PE ≤ 0，不进五档）
+
+        ``years`` 是 **「正 PE 样本」的跨度，不是上市年限**：亏损期 PE 为负，
+        不进五档（会拉穿 min、五档全塌），所以连亏多年的新股只有很短的正 PE
+        样本 —— 寒武纪 2020-07 上市，原始 1548 条里 1138 条为负，正 PE 只剩
+        410 条 / 1.68 年。前端标签必须写「正 PE」前缀并带 tooltip 给原始条数，
+        否则用户会拿上市年限来质疑这个数字（已经真实发生过一次）。
 
         不参评时 ``{"ok": True, "eligible": False, "hit": False, "reason": "…"}``
         —— 用 ``ok`` 区分「算过」与「没算成」，用 ``eligible`` 区分「能不能判」。
@@ -764,8 +789,8 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
                 "reason": "非个股（指数 / 基金 / 债券）"}
 
     symbol = market + code
-    dates, _closes, values, _denoms, dropped, (raw_date, raw_pe) = _stock_series(
-        code, symbol, "pe", window)
+    dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
+        _stock_series(code, symbol, "pe", window)
 
     # ① 亏损期：看**原始序列最后一条**（不是过滤后的 values[-1] —— 那是上一个
     #    正值日，可能已是几年前）。PE ≤ 0 时「最新股价 ≤ D 线」无从定义。
@@ -812,9 +837,17 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         "pct_below_d": round((d_pe - current_pe) / d_pe * 100.0, 2),
         "days": len(values),
         "dropped": dropped,
+        "raw_days": drop_info["raw"],
+        # 亏损期交易日数（PE ≤ 0，不进五档）：年限标签「短」的**主因**，
+        #   前端 tooltip 用它把「1.7 年」讲清楚（不是数据缺失，是前几年亏损）。
+        "neg_days": drop_info["non_pos"],
         "start_date": dates[0].replace("-", "/"),
         "end_date": end_date.strftime("%Y/%m/%d"),
-        # 实际年限按真实日期算（与面板 coverage.actual_years 同法），不按条数折算
+        # 实际年限按真实日期算（与面板 coverage.actual_years 同法），不按条数折算。
+        # **口径：这是「正 PE 样本」的跨度，不是上市年限** —— 亏损期的 PE 为负，
+        #   不进五档（会拉穿 min、五档全塌），所以 2020 年上市、连亏到 2025 的票
+        #   只有 1.7 年样本（寒武纪实测：原始 1548 条里 1138 条为负）。标签文案
+        #   必须带「正 PE」前缀，否则读者会当成上市年限去质疑。
         "years": round((end_date - datetime.strptime(dates[0], "%Y-%m-%d").date()).days
                        / 365.25, 2),
         "window": window,

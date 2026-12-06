@@ -137,6 +137,20 @@ def _run_pepb(code="600519", prefix="1", freq="d", recent="1"):
 _LV_CURRENT = [_lv()]
 
 
+def _reset_gate():
+    """清「进程内计数 + 跨进程账本 + 读缓存」三处熔断状态（用例间隔离）。
+
+    熔断账本是共享文件，前一个用例写入的慢失败会让后一个用例一开局就处于
+    熔断态 —— 不清就是假失败，而清了才测得出被测行为本身。
+    """
+    _sc._GATE_FAILS.update({"streak": 0, "tripped_at": 0.0, "logged": False})
+    _sc._GATE_SHARED_CACHE.update({"at": 0.0, "n": 0})
+    try:
+        open(_sc._gate_shared_path(), "w").close()
+    except OSError:
+        pass
+
+
 def part1():
     print("══ ① 后端 worker 层：行形状与两条模式级护栏 ══")
 
@@ -240,9 +254,9 @@ def part1():
     check("①m 取数异常同时进本次扫描的跳过明细（不是静默少一只）",
           any("600519" in s and "PE-Band" in s for s in skips), skips)
 
-    # ── 熔断：网关连挂时可继续一条一条等 30s，全 A 股会拖成几小时 ──
+    # ── 熔断：网关连挂时可继续一条一条等 12s，全 A 股会拖成几小时 ──
     #    worker 是长驻进程，模块级计数不能永久关死 ⇒ 按时间窗自愈（见 AppScan）。
-    _sc._GATE_FAILS.update({"streak": 0, "tripped_at": 0.0, "logged": False})
+    _reset_gate()
     orig_lv2 = AppPEPB.pepb_scan_levels
     orig_slow = _sc._SCAN_GATE_SLOW_SEC
     _sc._SCAN_GATE_SLOW_SEC = 0.0      # 桩是瞬时抛异常，这里把它当作「慢失败」看
@@ -262,7 +276,7 @@ def part1():
     finally:
         AppPEPB.pepb_scan_levels = orig_lv2
         _sc._SCAN_GATE_SLOW_SEC = orig_slow
-    check("①n 连续 %d 只取数超时后，第 %d 只**不再打网关**（不再逐只等 30s）"
+    check("①n 连续 %d 只取数超时后，第 %d 只**不再打网关**（不再逐只等 12s）"
           % (_sc._SCAN_GATE_FAIL_LIMIT, _sc._SCAN_GATE_FAIL_LIMIT + 1),
           n_before == _sc._SCAN_GATE_FAIL_LIMIT and n_during == n_before,
           (n_before, n_during))
@@ -275,7 +289,7 @@ def part1():
           all("error" in r for r in err_rows), [list(r) for r in err_rows])
 
     # 快失败（502，0.2s 就返回）**不该**计入熔断：它不浪费时间，下一只可能就通
-    _sc._GATE_FAILS.update({"streak": 0, "tripped_at": 0.0, "logged": False})
+    _reset_gate()
     for _ in range(_sc._SCAN_GATE_FAIL_LIMIT * 3):
         _sc._gate_note_fail(False)
     check("①n3b 快失败（< %gs）连续多次也不熔断 —— 只有「慢失败」才算网关不可用"
@@ -284,18 +298,66 @@ def part1():
           _sc._GATE_FAILS.copy())
 
     # 自愈：窗口过期后重新试探（worker 长驻，不能永久关死）
+    #   注意窗口过期要把**账本记录**也拨到窗口外 —— 共享账本按时间窗过期，
+    #   只把进程内 `tripped_at` 拨老、账本里还留着刚才 3 条新记录的话，
+    #   下一句 `_gate_tripped()` 依旧为真（这正是跨进程语义，不是 bug）。
+    _reset_gate()
+    for _ in range(_sc._SCAN_GATE_FAIL_LIMIT):
+        _sc._gate_shared_add(time.time())
     _sc._GATE_FAILS.update({"streak": _sc._SCAN_GATE_FAIL_LIMIT,
                             "tripped_at": time.time(), "logged": True})
     check("①n4 熔断窗口内 `_gate_tripped()` 为真（按时间窗，不按调用次数）",
           _sc._gate_tripped() is True, _sc._GATE_FAILS.copy())
-    _sc._GATE_FAILS["tripped_at"] = time.time() - _sc._GATE_HOLD_SEC - 1
-    check("①n5 熔断 %d 秒后自动解除（长驻 worker 不能把下一次扫描也关死）"
+
+    _reset_gate()
+    stale = time.time() - _sc._GATE_HOLD_SEC - 1
+    for _ in range(_sc._SCAN_GATE_FAIL_LIMIT):
+        _sc._gate_shared_add(stale)
+    _sc._GATE_FAILS.update({"streak": _sc._SCAN_GATE_FAIL_LIMIT,
+                            "tripped_at": stale, "logged": True})
+    check("①n5 熔断 %d 秒后自动解除（进程内计数与账本记录都过期）"
           % int(_sc._GATE_HOLD_SEC),
           _sc._gate_tripped() is False, _sc._GATE_FAILS.copy())
+
     _sc._gate_note_ok()
-    check("①n6 一次成功即清零连续失败计数（偶发 502 不算熔断）",
+    check("①n6 一次成功即清零**进程内**计数（偶发 502 不算熔断）",
           _sc._GATE_FAILS["streak"] == 0 and _sc._gate_tripped() is False,
           _sc._GATE_FAILS.copy())
+
+    # ── 跨 worker 累计：10 个进程各挂 1 只时，进程内计数永远到不了阈值 ──
+    #    2026-12-06 真实日志：601318/601328/601336/601377/601238/601390/601398/
+    #    601600/601601 连续 9 行 12.5s **一条都没熔断** —— 9 只票摊给 10 个 worker，
+    #    每进程 streak=1 < 3。共享账本就是为了这种「小票池 + 多 worker」场景。
+    _reset_gate()
+    for _ in range(_sc._SCAN_GATE_FAIL_LIMIT):
+        _sc._gate_shared_add(time.time())
+    _sc._GATE_FAILS["streak"] = 0      # 本进程只挂过 0~1 只，远不到阈值
+    _sc._GATE_SHARED_CACHE["at"] = 0.0
+    check("①n7 跨 worker 累计达阈值即熔断（进程内 streak=0 也能拦住 —— 否则"
+          "「9 只连续超时无一熔断」会原样复现）",
+          _sc._gate_tripped() is True, _sc._GATE_FAILS.copy())
+    _sc._gate_note_ok()
+    still_tripped = _sc._gate_tripped()
+    check("①n8 账本按**时间窗**过期，不因单次成功清零（别的 worker 还在挂，"
+          "一次成功证明不了网关恢复）",
+          still_tripped is True, _sc._GATE_FAILS.copy())
+
+    # 账本不可写时降级为进程内计数，绝不抛（只读目录 / 权限异常 / 磁盘满）
+    _reset_gate()
+    old_path = _sc._gate_shared_path()
+    try:
+        os.environ[_sc._GATE_SHARED_ENV] = os.path.join(tempfile.gettempdir(),
+                                                        "no_such_dir_pepb", "g.log")
+        _sc._GATE_SHARED_CACHE["at"] = 0.0
+        _sc._gate_note_fail(True)                    # 不应抛
+        degraded = _sc._GATE_FAILS["streak"] == 1
+        hard = _sc._gate_shared_recent() == 0        # 读不到按 0，绝不误熔断
+    finally:
+        os.environ[_sc._GATE_SHARED_ENV] = old_path
+        _reset_gate()
+    check("①n9 账本不可写时降级为进程内计数、不抛异常；读不到按 0 处理"
+          "（不能因文件问题误熔断整轮扫描）",
+          degraded is True and hard is True, ("streak", _sc._GATE_FAILS["streak"]))
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -316,6 +378,24 @@ def _series(current_pe, n_days=301, end=None):
     start = end - timedelta(days=len(vals) - 1)
     dates = [(start + timedelta(days=i)).isoformat() for i in range(len(vals))]
     return list(zip(dates, vals)), dict(zip(dates, [v * 5 for v in vals]))
+
+
+def _neg_then_pos_series(n_neg=150, n_pos=300, current_pe=21.0, end=None):
+    """前 ``n_neg`` 条亏损（PE < 0）+ 后 ``n_pos`` 条盈利的合成序列。
+
+    用来钉「``years`` 只算正 PE 那段、不是上市年限」：真实世界对应寒武纪那种
+    连亏多年后才转盈的新股（原始 1548 条里 1138 条 PE ≤ 0）。亏损日**有收盘**，
+    所以它们走的是「非正值剔除」而不是「无收盘剔除」—— 这正是 ``neg_days``
+    要单独计数的原因。
+    """
+    end = end or (date.today() - timedelta(days=2))
+    pos = ([20.0, 27.5, 35.0] * (n_pos // 3 + 1))[:n_pos]
+    pos[-1] = current_pe
+    vals = [-50.0] * n_neg + pos
+    start = end - timedelta(days=len(vals) - 1)
+    dates = [(start + timedelta(days=i)).isoformat() for i in range(len(vals))]
+    # 收盘按 |PE| × 5 造，保证每个交易日都有正收盘（亏损日也一样）
+    return list(zip(dates, vals)), dict(zip(dates, [abs(v) * 5 for v in vals]))
 
 
 def _install(series, close_map):
@@ -451,6 +531,30 @@ def part2():
     #    实测 DNS 给 1 个 IPv6 + 1 个 IPv4、IPv6 恒不可达 ⇒ 15s 超时 = 单票 30s。
     check("②m F10 超时 ≤ 8s（实测正常翻 3 页 1.2~2.6s；15s 在双地址下等于单票 30s）",
           AppPEPB._F10_TIMEOUT_SEC <= 8.0, AppPEPB._F10_TIMEOUT_SEC)
+
+    # ── 年限口径：years 是「正 PE 样本」跨度，不是上市年限 ──
+    #    真实案例：寒武纪 2020-07 上市，原始 1548 条里 1138 条 PE ≤ 0（连亏），
+    #    正 PE 只剩 410 条 / 1.68 年。这里的桩把「先亏后盈」显式造出来，钉死
+    #    「years 只算正值那一段」+「raw_days/neg_days 如实回报」。
+    s_neg, cm_neg = _neg_then_pos_series(n_neg=150, n_pos=300)
+    restore = _install(s_neg, cm_neg)
+    AppPEPB.clear_cache()
+    try:
+        lv_neg = AppPEPB.pepb_scan_levels("sh", "600519", "10Y")
+    finally:
+        restore()
+    first_pos_date = next(d for d, v in s_neg if v > 0)
+    check("②m2 years 只算**正 PE 那段**（450 条里 150 条亏损 ⇒ 300 条 / 0.8 年），"
+          "且 raw_days=450 / neg_days=150 如实回报",
+          lv_neg.get("eligible") is True
+          and lv_neg["raw_days"] == 450 and lv_neg["neg_days"] == 150
+          and lv_neg["days"] == 300 and lv_neg["years"] < 1.0
+          and lv_neg["start_date"] == first_pos_date.replace("-", "/"),
+          (lv_neg.get("raw_days"), lv_neg.get("neg_days"), lv_neg.get("days"),
+           lv_neg.get("years"), lv_neg.get("start_date"), first_pos_date))
+    check("②m3 无亏损期的票 neg_days=0 且 years 覆盖全长（不虚报差额）",
+          lv["neg_days"] == 0 and lv["raw_days"] == lv["days"] == 301,
+          (lv.get("neg_days"), lv.get("raw_days"), lv.get("days")))
     check("②m2 日线超时同样 ≤ 8s（7709 与 F10 是两条独立连接，任一拖慢都会拖住单票）",
           AppPEPB._BARS_TIMEOUT_SEC <= 8.0, AppPEPB._BARS_TIMEOUT_SEC)
 
@@ -493,7 +597,8 @@ def part3():
         " querySelector: function () { return null; } };\n"
         "var out = [];\n"
     )
-    fns = ("_pepbNum", "buildPepbGapTagHtml", "buildPepbYearsTagHtml", "_renderPepbRows",
+    fns = ("_pepbNum", "_pepbYearsTitle", "buildPepbGapTagHtml",
+           "buildPepbYearsTagHtml", "_renderPepbRows",
            "_pepbCaliberHtml", "renderPepbScanResults", "_fmtFloatMc", "buildFloatMcHtml",
            "_scanRowHtml", "_scanSummaryLine", "buildMa120Html", "_scanMarketSummaryHtml",
            "_scanPanelHtml", "_paintScanFinal")
@@ -513,8 +618,14 @@ def part3():
         "var html = _renderPepbRows(arr);\n"
         "out.push('ORDER=' + JSON.stringify(arr.map(function (r) { return r.code; })));\n"
         "out.push('YR0=' + JSON.stringify(buildPepbYearsTagHtml({pe_years: 9.99})));\n"
-        "out.push('YR1=' + JSON.stringify(buildPepbYearsTagHtml({pe_years: 8.47})));\n"
+        "out.push('YR1=' + JSON.stringify(buildPepbYearsTagHtml("
+        "{pe_years: 8.47, pe_start: '2018/06/11', pe_end: '2026/12/04',"
+        " pe_days: 2060, pe_raw_days: 2060, pe_neg_days: 0})));\n"
         "out.push('YR2=' + JSON.stringify(buildPepbYearsTagHtml({pe_years: null})));\n"
+        # 亏损过的新股：原始 1548 条里 1138 条 PE ≤ 0，正 PE 只剩 1.68 年
+        "out.push('YR3=' + JSON.stringify(buildPepbYearsTagHtml("
+        "{pe_years: 1.68, pe_start: '2025/03/31', pe_end: '2026/12/04',"
+        " pe_days: 410, pe_raw_days: 1548, pe_neg_days: 1138})));\n"
         "out.push('TAGSFIXED=' + (html.indexOf('scan-col-tags-fixed') >= 0));\n"
         "out.push('NUM=' + JSON.stringify([_pepbNum(23.02), _pepbNum(null), _pepbNum(6.4, 1)]));\n"
         "out.push('HASMA=' + (html.indexOf('scan-col-ma') >= 0));\n"
@@ -560,10 +671,20 @@ def part3():
           "↑8.9%" in kv["TAG1"] and "scan-tag-up" in kv["TAG1"], kv["TAG1"])
     check("③c2 深水位的 ↓ 标签照样是下行青（53.7% 不因数值大而换色）",
           "↓53.7%" in kv["TAG2"] and "scan-tag-down" in kv["TAG2"], kv["TAG2"])
-    check("③d 年限标签**恒出一格**（满窗口写「10年」/ 不足写实际年限 / 缺值 `--`）"
+    check("③d 年限标签**恒出一格**（满窗口写「10年」/ 不足写「PE x.x年」/ 缺值 `--`）"
           "—— 恒定列数才能消除「有的行 7 列、有的行 6 列」",
-          "10年" in kv["YR0"] and "8.5年" in kv["YR1"] and "--" in kv["YR2"],
+          "10年" in kv["YR0"] and "PE 8.5年" in kv["YR1"] and "--" in kv["YR2"],
           (kv["YR0"], kv["YR1"], kv["YR2"]))
+    check("③d3 短样本年限标签带 **PE 前缀**（裸写「1.7年」会被读成上市年限 —— "
+          "寒武纪 2020 上市被质疑过一次），满窗口则不带前缀",
+          "PE 1.7年" in kv["YR3"] and "10年" in kv["YR0"]
+          and "PE 10年" not in kv["YR0"], (kv["YR3"], kv["YR0"]))
+    check("③d4 年限标签的 tooltip 摊开差额：原始条数 / 亏损期条数 / 区间起点都在，"
+          "且明说「不是数据缺失」",
+          "1548" in kv["YR3"] and "1138" in kv["YR3"] and "2025/03/31" in kv["YR3"]
+          and "亏损期" in kv["YR3"] and "不是数据缺失" in kv["YR3"], kv["YR3"])
+    check("③d5 无亏损期的票 tooltip 不给「N 条为亏损期」的假差额（neg_days=0）",
+          "2060 条中" not in kv["YR1"] and "亏损期" in kv["YR1"], kv["YR1"])
     check("③d2 标签列带定宽类 `scan-col-tags-fixed`（列边界逐行对齐的前提）",
           kv["TAGSFIXED"] is True, kv["TAGSFIXED"])
     check("③e 数值格式：两位小数，缺值出 --（不写 0）",
@@ -572,9 +693,10 @@ def part3():
     check("③g 行里有 `PE 23.02` 与 `D 24.50`（两列都带前缀，面板无表头行）",
           kv["HASPE"] is True and kv["HASD"] is True, (kv["HASPE"], kv["HASD"]))
     check("③h 命中行默认勾选（每行都满足判据）", kv["CHK"] is True, kv["CHK"])
-    check("③i 口径行写明判据与三类不参评",
+    check("③i 口径行写明判据、三类不参评，以及**年限 = 正 PE 样本**（不是上市年限）",
           "最新 PE ≤ D 线" in kv["CAL"] and "亏损期" in kv["CAL"]
-          and "250" in kv["CAL"], kv["CAL"])
+          and "250" in kv["CAL"] and "正 PE 样本" in kv["CAL"]
+          and "非上市年限" in kv["CAL"], kv["CAL"])
     check("③i2 口径行**不再**复述窗口与档位定义（用户裁定：窗口标题已有、"
           "E/C 定义不该挤占判据位置）",
           "10Y 窗口" not in kv["CAL"] and "E=区间最低" not in kv["CAL"]
@@ -666,13 +788,18 @@ def part4():
           "text-align: left" in pe_css and "text-align: left" in dpe_css
           and "text-align: right" not in pe_css and "text-align: right" not in dpe_css
           and "tabular-nums" in pe_css and "tabular-nums" in dpe_css, (pe_css, dpe_css))
-    fix_css = css[css.index(".scan-col-tags-fixed {"):]
-    check("④q2 `.scan-col-tags-fixed` 定宽 96px + 左对齐，且定义在 `.scan-col-tags` **之后**"
+    fix_css = css[css.index(".scan-col-tags-fixed {"):][:320]
+    check("④q2 `.scan-col-tags-fixed` 定宽 104px + 左对齐，且定义在 `.scan-col-tags` **之后**"
           "（同优先级 `!important`，写在前面会被父类的 flex:0 1 auto 覆盖）",
-          "flex: 0 0 96px" in fix_css[:200] and "text-align: left" in fix_css[:200]
-          and "justify-content: flex-start" in fix_css[:200]
+          "flex: 0 0 104px" in fix_css and "min-width: 104px" in fix_css
+          and "max-width: 104px" in fix_css
+          and "text-align: left" in fix_css
+          and "justify-content: flex-start" in fix_css
           and css.index(".scan-col-tags-fixed {") > css.index(".scan-col-tags {"),
           "定宽规则缺失或被父类覆盖")
+    check("④q3 定宽 = 104 而不是旧的 96：年限标签加 `PE ` 前缀后实测 53px，"
+          "96 装不下 `↓100.0%`(48) + gap 2 + 53",
+          "96px" not in fix_css, fix_css)
 
     # ── 非个股的日志文案（用户点名的控制台输出）──
     ns_body = _extract_def(scan_src, "_scan_one_pepb", "    ")
@@ -694,10 +821,26 @@ def main():
     print("=" * 68)
     print("「PE-Band」扫描模式（scan mode = pepb）护栏")
     print("=" * 68)
-    part1()
-    part2()
-    part3()
-    part4()
+    # 熔断账本是**跨进程共享文件**：不隔离的话测试会往 App/ 下写 pepb_gate.log，
+    # 而且上一个用例的失败记录会让下一个用例一开局就处于熔断态（假失败/假通过）。
+    gate_fd, gate_path = tempfile.mkstemp(prefix="pepb_gate_", suffix=".log")
+    os.close(gate_fd)
+    old_gate_env = os.environ.get(_sc._GATE_SHARED_ENV)
+    os.environ[_sc._GATE_SHARED_ENV] = gate_path
+    try:
+        part1()
+        part2()
+        part3()
+        part4()
+    finally:
+        if old_gate_env is None:
+            os.environ.pop(_sc._GATE_SHARED_ENV, None)
+        else:
+            os.environ[_sc._GATE_SHARED_ENV] = old_gate_env
+        try:
+            os.unlink(gate_path)
+        except OSError:
+            pass
     print("-" * 68)
     total, passed = len(_OK), sum(_OK)
     print("合计 %d 项，通过 %d，失败 %d" % (total, passed, total - passed))
