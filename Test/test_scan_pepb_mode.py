@@ -936,6 +936,85 @@ def part4():
 
 
 
+
+    # ── ④v 跃迁快照：进入 pepb 清勾、退出按快照回勾（2026-12-06 处置清单第 2 项）──
+    #   ④d~④g 只钉静态文本，不验行为。这里两层：静态钉「状态挂在函数自身、不引入
+    #   模块级绑定」（本函数被多个 harness 抽段独立执行，模块级变量会让它们
+    #   ReferenceError —— 2026-12-06 门禁实测红过 3 项）；node 真函数钉跃迁行为。
+    #   node 不在位时行为 3 条降级为 1 条 SKIP（与 ③ 段同约定）。
+    pepb_fn = _extract_fn(appjs, "updateScanRecentDisabled")
+    check("④v1 快照状态挂函数自身（`_pepbSrc`）、不引入模块级变量"
+          "（否则其它 harness 抽段执行必 ReferenceError）",
+          "_pepbSrc" in pepb_fn
+          and not re.search(r"\bvar _pepbSrcSnapshot\b", appjs),
+          "状态位置不对")
+    node = shutil.which("node")
+    if node:
+        stub = (
+            "var window = globalThis;\n"
+            "var MODE = {v: 'lianzhang'};\n"
+            "var cb2 = {value: 'tdxhy2', checked: true, disabled: false,"
+            " closest: function () { return null; }, style: {}};\n"
+            "var cb3 = {value: 'tdxhy3', checked: false, disabled: false,"
+            " closest: function () { return null; }, style: {}};\n"
+            "var document = {\n"
+            "  getElementById: function () { return {style: {}, disabled: false, value: '3'}; },\n"
+            "  querySelector: function (sel) {\n"
+            "    if (sel.indexOf('scan-mode') >= 0) return {value: MODE.v};\n"
+            "    if (sel.indexOf('tdxhy2') >= 0) return cb2;\n"
+            "    if (sel.indexOf('tdxhy3') >= 0) return cb3;\n"
+            "    return null;\n"
+            "  }\n"
+            "};\n"
+            "var out = [];\n"
+        )
+        driver = (
+            "var S = function () { return updateScanRecentDisabled._pepbSrc; };\n"
+            "updateScanRecentDisabled();   // lianzhang：不动勾选，快照仍 null\n"
+            "out.push('S0=' + JSON.stringify([cb2.checked, cb2.disabled, S()]));\n"
+            "MODE.v = 'pepb'; updateScanRecentDisabled();   // 进入：采快照 + 清勾\n"
+            "out.push('S1=' + JSON.stringify([cb2.checked, cb2.disabled, S()]));\n"
+            "updateScanRecentDisabled();   // pepb 内重复调用：快照不得被覆盖\n"
+            "out.push('S2=' + JSON.stringify([cb2.checked, S()]));\n"
+            "MODE.v = 'lianzhang'; updateScanRecentDisabled();   // 退出：回勾 + 快照清空\n"
+            "out.push('S3=' + JSON.stringify([cb2.checked, cb2.disabled, S()]));\n"
+            "MODE.v = 'pepb'; updateScanRecentDisabled();   // 重入：重新采（此刻 cb2 已回勾）\n"
+            "out.push('S4=' + JSON.stringify(S()));\n"
+            "console.log(out.join('\\n'));\n"
+        )
+        harness = (stub + _extract_fn(appjs, "updateScanRecentDisabled") + "\n" + driver)
+        jf = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8")
+        jf.write(harness)
+        jf.close()
+        try:
+            proc = subprocess.run([node, jf.name], capture_output=True, text=True,
+                                  encoding="utf-8", timeout=60)
+        finally:
+            os.unlink(jf.name)
+        kv = {}
+        if proc.returncode == 0:
+            for ln in proc.stdout.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    kv[k] = json.loads(v)
+        else:
+            kv["_err"] = proc.stderr
+        check("④v2 进入 pepb：勾选被清（checked=false + disabled=true），"
+              "快照采到进入前的用户态 {tdxhy2:true, tdxhy3:false}",
+              kv.get("S1") == [False, True, {"tdxhy2": True, "tdxhy3": False}],
+              kv.get("S1") or kv.get("_err"))
+        check("④v3 pepb 内重复调用：快照不被已清的 false 覆盖"
+              "（覆盖 ⇒ 退出永远恢复不出 true）",
+              kv.get("S2") == [False, {"tdxhy2": True, "tdxhy3": False}],
+              kv.get("S2") or kv.get("_err"))
+        check("④v4 退出 pepb：按快照回勾（checked=true + disabled=false）、快照清空，"
+              "重入重新采",
+              kv.get("S3") == [True, False, None]
+              and kv.get("S4") == {"tdxhy2": True, "tdxhy3": False},
+              (kv.get("S3"), kv.get("S4"), kv.get("_err")))
+    else:
+        check("node 不在位，④v2~④v4 跃迁行为层 SKIP", True)
+
 # ⑤ v5：IPv4 直连 + 传输异常收敛 + 熔断提示跨进程去噪
 def part5():
     import socket as _socket
@@ -1118,6 +1197,18 @@ def part5():
             pass
         _reset_gate()
 
+
+
+    # ── ⑤x 类名即契约：本模块按**类名**识别 eltdx 异常（判定处不 import，照顾
+    #   测试桩），所以「类名仍是这几个字面量」必须由门禁守住 —— 库升级改名/移除
+    #   会让页级重试与 502 收敛**同时静默失效**（TransportError 不再命中重试白名单、
+    #   _as_fetch_error 不再收敛 → 直接 500 且无声）。此处真 import 校验类名。
+    from eltdx.exceptions import ProtocolError, TransportError as _TdxTransportError
+    check("⑤x eltdx 的 TransportError / ProtocolError 类名仍是判定所依赖的字面量"
+          "（改名 ⇒ 页级重试与 502 收敛同时静默失效）",
+          _TdxTransportError.__name__ == "TransportError"
+          and ProtocolError.__name__ == "ProtocolError",
+          (_TdxTransportError.__name__, ProtocolError.__name__))
 
 # ══════════════════════════════════════════════════════════════════════
 # ⑥ v6 加固：估值网关走**长连接**（每线程一条），替掉「每请求新建 opener」

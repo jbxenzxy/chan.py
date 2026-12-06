@@ -8217,6 +8217,34 @@
                     srcSection.style.pointerEvents = "";
                 }
             }
+            // 进入/退出 PE-Band 的跃迁沿：采快照 / 按快照回勾。退出不回勾就是
+            //   把用户勾过的来源静默丢弃（切一次模式回来必须手动重勾）。
+            //   ⚠ 状态挂在**函数自身**（`updateScanRecentDisabled._pepbSrc`）而不是模块级
+            //   变量：本函数被 4 个测试以 node 抽段方式独立执行（回测 / 连涨 / RSI / PE-Band 各自的抽段段），
+            //   抽段契约是「只认入参与 DOM/window」——模块级变量会让别的 harness 直接
+            //   ReferenceError（2026-12-06 门禁实测：scan_backtest / scan_lianzhang 两项变红）。
+            //   挂函数上则无需改任何 harness。
+            //   只在 非pepb → pepb 跃迁采一次：本函数在 init 与每次模式切换都会跑，
+            //   无条件快照会把已清成 false 的值写回快照，退出时永远恢复不出 true。
+            var snap = updateScanRecentDisabled._pepbSrc || null;
+            if (isPepb && snap === null) {
+                snap = {};
+                ["tdxhy2", "tdxhy3"].forEach(function (val) {
+                    var cb = document.querySelector('input[name="scan-source"][value="' + val + '"]');
+                    if (cb) { snap[val] = !!cb.checked; }
+                });
+                updateScanRecentDisabled._pepbSrc = snap;
+            }
+            if (!isPepb && snap !== null) {
+                ["tdxhy2", "tdxhy3"].forEach(function (val) {
+                    var cb = document.querySelector('input[name="scan-source"][value="' + val + '"]');
+                    if (cb && Object.prototype.hasOwnProperty.call(snap, val)) {
+                        cb.checked = !!snap[val];
+                    }
+                });
+                updateScanRecentDisabled._pepbSrc = null;
+            }
+
             // PE-Band 模式单独灰化「板块指数2 / 板块指数3」（行业指数没有个股 PE 序列）。
             //   只灰这两项而非整个来源区：自选股/成分股/全A股 三个来源正是本模式要的。
             //   取消勾选是必须的 —— 只把 pointer-events 关掉的话，用户看不见却仍提交，
