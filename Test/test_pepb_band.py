@@ -369,6 +369,12 @@ def test_frontend_contract():
            "⑨ 前端会话缓存必须记写入时间戳，读时按 TTL 判过期")
     _check("_pepbCache[key] = { ts: Date.now()" in js,
            "⑨ 写入会话缓存时必须连 ts 一起写（只存返回体会让 TTL 判据失效）")
+    ttl_m = re.search(r"var\s+_PEB_CACHE_TTL\s*=\s*(\d+)\s*;", js)
+    pb_src = io.open(os.path.join(REPO_ROOT, "App", "AppPEPB.py"), encoding="utf-8").read()
+    srv_m = re.search(r"_CACHE_TTL_SEC\s*=\s*([\d.]+)", pb_src)
+    _check(ttl_m is not None and srv_m is not None
+           and int(ttl_m.group(1)) == float(srv_m.group(1)) * 1000,
+           "⑨ 前端会话缓存 TTL 必须与后端 _CACHE_TTL_SEC 对齐（ms = s × 1000）")
     print("[PASS] ⑨ 前端契约")
 
 
