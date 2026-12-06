@@ -5873,7 +5873,9 @@
         function dataBtnAvailability(isFutures) {
             var fut = (typeof isFutures === "boolean") ? isFutures : isFuturesMode();
             var stock = !!(chartData && chartData.meta) && !fut;
-            // PE/PB Band 只对 A 股个股可用：判据是后端下发的 meta.is_index
+            // PE/PB Band 对个股与 A 股指数都可用（v1.6 起不再按 is_index 灰化）：
+            // 个股走 eltdx 估值序列，中证/上证/北证50 族走中证官网（只有 PE）。
+            // 判据是后端下发的 meta.is_index / 返回体的 pb_available
             // （页面级 SSOT = App.AppUtils.is_index），前端不复制判定规则。
             // 与 panels 的差别：本按钮**不要求日K** —— 数据本身是固定窗口
             // （10Y 日频）的估值序列，跟当前看的是哪根周期无关。
@@ -10499,17 +10501,24 @@
         //     4 个月），图上用到了当时市场
         //     不可能知道的分母；
         //   · 断点：PE ≤ 0（亏损期）的交易日后端已剔除，图上直接跨过去。
-        // 「只能看个股」的判据走后端下发的 meta.is_index（页面级 SSOT =
-        // App.AppUtils.is_index），前端**不复制**判定规则。
+        // 「指数有没有日频估值源」的判据走后端下发的 meta.is_index / pb_available
+        // （页面级 SSOT = App.AppUtils.is_index + AppPEPB._index_pe_source），
+        // 前端**不复制**判定规则。
         // 浮层位置与「两融余额 / 市场量能」相撞 → 三者互斥；
-        // 数据在前端再缓存一层（键 = symbol|kind）：PE 与 PB 是两个独立请求，
-        // 来回切 tab 不该每次都打后端（后端另有 300s 进程级缓存兜底）。
+        // 数据在前端再缓存一层（键 = symbol|kind|window）：PE 与 PB 是两个独立
+        // 请求，来回切 tab 不该每次都打后端；每条带时间戳、按 300s 过期
+        // （见下方 _PEB_CACHE_TTL —— 后端另有 300s 进程级缓存）。
 // ══════════════════════════════════════════════════════════════════
 
         var _pepbKind = "pe";          // 当前展示的指标：'pe' | 'pb'
         var _pepbWindow = "10Y";       // 当前统计窗口：'5Y' | '10Y'（默认 10Y）
-        var _pepbCache = {};           // "sh600519|pe|10Y" -> 后端返回体（会话内，最多 12 条）
+        var _pepbCache = {};           // "sh600519|pe|10Y" -> {ts, data}（会话内，最多 12 条）
         var _PEB_CACHE_MAX = 12;
+        // 会话缓存的时效：与后端 AppPEPB._CACHE 同口径（300s）。原先只按条数上限
+        // 整表清、没有时间戳 ⇒ 只要不刷新 SPA 就永远看会话里那一份（后端
+        // ?nocache=1 也救不了：前端根本不再发请求）。最坏情况 = 后端 300s +
+        // 前端 300s ≈ 10 分钟陈旧，可接受；要立刻看新数据得重开页面。
+        var _PEB_CACHE_TTL = 300000;
         // 当前标的下各切换签是否可点。指数只有 PE（官方无 PB 日频）→ pb 置灰。
         // 判据来自后端 meta.is_index（页面级 SSOT）+ 返回体的 pb_available，
         // 前端不按代码段自行推断「这是哪一族指数」。
@@ -10647,8 +10656,8 @@
             // 只按 symbol|kind 存会把 5Y 的结果当成 10Y 用。
             var key = symbol + "|" + _pepbKind + "|" + _pepbWindow;
             var cached = _pepbCache[key];
-            if (cached) {
-                renderPepbChart(cached);
+            if (cached && (Date.now() - cached.ts) < _PEB_CACHE_TTL) {
+                renderPepbChart(cached.data);
                 return;
             }
             var empty = document.getElementById("pepb-empty");
@@ -10669,7 +10678,7 @@
                 .then(function(data) {
                     // 缓存键带 kind：PE/PB 是两套序列，切回来直接命中
                     if (Object.keys(_pepbCache).length >= _PEB_CACHE_MAX) _pepbCache = {};
-                    _pepbCache[key] = data;
+                    _pepbCache[key] = { ts: Date.now(), data: data };
                     // 请求期间用户可能已切图 / 切 tab / 切窗口：只渲染「仍然对得上」的结果
                     if (key !== ((chartData && chartData.meta && chartData.meta.symbol) || "")
                                 + "|" + _pepbKind + "|" + _pepbWindow) return;

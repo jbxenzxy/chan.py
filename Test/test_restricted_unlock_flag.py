@@ -43,6 +43,12 @@ T003 解禁日、T004 解禁数量（万股）、T010 总股本（万股）、T0
   ⑳ 同屏字重一致：两个徽标的行内 font-weight 声明必须相同（都无 or 都有），
      且 .crosshair-info 规则块内不得出现 font-weight —— 曾只有解禁数值段加粗，
      同一行 OHLC / 减持都是常规，看着像"数字没对齐"（用户 2026-12-05 反馈）
+  ㉑ 熔断按数据源分槽：股本结构恒挂时，解禁 / 减持徽标必须照常 active；
+     全局位保持关闭（1205 是全局单值，会连带锁死既有减持徽标 600s）
+  ㉒ 失败负缓存：同 key 在 _F10_NEG_TTL 内不再打网关（每次失败实付 1+1 次超时）
+  ㉓ 网关级兜底没丢：≥2 个数据源在同一窗口内各自触顶 → 全局位开，其它源直接跳过
+  ㉔ ?nocache=1 语义：清三项缓存 + tag 级冷却 / 计数 / 触顶时刻，**不清**全局位
+  ㉕ 强刷接线：nocache 分支同时清 F10 三项与 PEPB 缓存（AppOrch 两个 re-export）
 运行：python Test/test_restricted_unlock_flag.py
 """
 import os
@@ -62,6 +68,16 @@ from DataAPI import ElTdxAPI  # noqa: E402
 
 TODAY = "2026-12-05"          # 屏幕上最后一根日 K 的日期（周六，摩尔线程解禁前 2 天）
 TOTAL = 47002.8217            # 摩尔线程总股本（万股），实测 T010
+
+
+class _Clock(object):
+    """可手工推进的时钟（替换 ElTdxAPI.time）：TTL / 熔断 / 负缓存用例共用。"""
+
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def time(self):
+        return self.t
 
 
 def _row(date, wan, total=TOTAL, status="实施", source="首发、公开增发网下配售股份",
@@ -298,12 +314,6 @@ def test_f10_cache_honors_ttl():
     assert ElTdxAPI._REDUCTION_CACHE_TTL == 300, \
         "减持缓存 TTL 应 5 分钟（与解禁同频），实际 %r" % (ElTdxAPI._REDUCTION_CACHE_TTL,)
 
-    class _Clock:
-        t = 1000.0
-
-        def time(self):
-            return self.t
-
     clock = _Clock()
     saved_time = ElTdxAPI.time
     calls = []
@@ -405,6 +415,200 @@ def test_risk_badges_share_same_font_weight():
         ".crosshair-info 规则块里写了 font-weight，与行内 style 形成两处口径"
 
 
+# ══════════════════════════════════════════════════════════════════════
+# ㉑~㉕：熔断分槽 / 失败负缓存 / 网关级兜底 / 强刷语义 / 强刷接线
+#   背景（2026-12-06 复审 P1-1）：1205 版把「连续失败计数 + 开闸位」做成全局
+#   单值，一个 section 挂掉会让**所有**数据源在冷却期内返回 [] —— 实测解禁侧
+#   顶到阈值后取**另一只票**的减持，`_fetch_plan_rows` 调用 0 次、徽标静默
+#   消失 600s。这是对既有功能的漏报，故拆成「tag 级槽 + 网关级全局位」两级。
+# ══════════════════════════════════════════════════════════════════════
+
+_PLAN_ACTIVE = {"N001": "2026-11-01", "N010": "2026-12-31", "N002": "拟减持",
+                "N003": "股东A", "N004": "5%以上股东", "N005": "100",
+                "N006": "1.5", "N009": "2026-11-01", "N011": "进行中"}
+
+
+class _F10State(object):
+    """F10 熔断状态 + 三项缓存 + 时钟 + 三个取数桩的整段快照（退出即还原）。
+
+    这些是模块级全局量，用例之间必须隔离：某条用例把 _F10_CB_OPEN 打开，
+    后面的用例就会静默拿到 []（断言不报错，但什么都没测到）。
+    """
+
+    _DICTS = ("_F10_CB_FAILS", "_F10_CB_OPEN", "_F10_CB_TRIPPED")
+
+    def __enter__(self):
+        self._time = ElTdxAPI.time
+        self._dicts = {n: dict(getattr(ElTdxAPI, n)) for n in self._DICTS}
+        self._global = ElTdxAPI._F10_CB_GLOBAL_OPEN
+        self._fetch = (ElTdxAPI._fetch_plan_rows, ElTdxAPI._fetch_unlock_rows,
+                       ElTdxAPI._fetch_float_rows)
+        self._caches = (dict(ElTdxAPI._REDUCTION_CACHE), dict(ElTdxAPI._UNLOCK_CACHE),
+                        dict(ElTdxAPI._FLOAT_CACHE))
+        for name in self._DICTS:
+            getattr(ElTdxAPI, name).clear()
+        ElTdxAPI._F10_CB_GLOBAL_OPEN = 0.0
+        self.clock = _Clock()
+        ElTdxAPI.time = self.clock
+        return self
+
+    def __exit__(self, *_exc):
+        ElTdxAPI.time = self._time
+        for name, saved in self._dicts.items():
+            d = getattr(ElTdxAPI, name)
+            d.clear()
+            d.update(saved)
+        ElTdxAPI._F10_CB_GLOBAL_OPEN = self._global
+        (ElTdxAPI._fetch_plan_rows, ElTdxAPI._fetch_unlock_rows,
+         ElTdxAPI._fetch_float_rows) = self._fetch
+        for cache, saved in zip((ElTdxAPI._REDUCTION_CACHE, ElTdxAPI._UNLOCK_CACHE,
+                                 ElTdxAPI._FLOAT_CACHE), self._caches):
+            cache.clear()
+            cache.update(saved)
+        return False
+
+
+def _stub_ok(calls, key, rows):
+    def _f(_code):
+        calls[key] += 1
+        return [dict(r) for r in rows]
+    return _f
+
+
+def _stub_boom(calls, key):
+    def _f(_code):
+        calls[key] += 1
+        raise RuntimeError("stub: %s 分区不可用" % key)
+    return _f
+
+
+def _func_body(src, header):
+    """取函数源码段（header 起到下一个顶格 def/class），只用于结构棘轮。"""
+    i = src.find(header)
+    assert i >= 0, "找不到 %r（实现形状变了，需同步本判据）" % (header,)
+    end = len(src)
+    for token in ("\ndef ", "\nasync def ", "\nclass "):
+        k = src.find(token, i + len(header))
+        if k >= 0:
+            end = min(end, k)
+    return src[i:end]
+
+
+def test_section_fault_does_not_block_healthy_sources():
+    """㉑ 单个 section 挂掉只锁自己那一槽，不再连带锁死减持 / 解禁徽标"""
+    with _F10State() as st:
+        calls = {"plan": 0, "unlock": 0, "float": 0}
+        ElTdxAPI._fetch_unlock_rows = _stub_ok(calls, "unlock", MOORE_ROWS)
+        ElTdxAPI._fetch_plan_rows = _stub_ok(calls, "plan", [_PLAN_ACTIVE])
+        ElTdxAPI._fetch_float_rows = _stub_boom(calls, "float")
+        # 每轮换一只票：同一只票的减持结果有 300s 缓存，命中缓存会绕过熔断判断，
+        # 那就测不到「误伤」了。换票等价于「缓存已过期 / 用户在看另一只」。
+        for rnd, code in enumerate(("600519", "600520", "600521")):
+            unlock = ElTdxAPI.get_restricted_unlock_flag("sh", "688795", TODAY)
+            reduce_ = ElTdxAPI.get_shareholder_reduction_flag("sh", code, TODAY)
+            assert unlock["active"] is True, \
+                "第 %d 轮解禁徽标丢了（股本结构不该影响总股本口径）" % (rnd + 1,)
+            assert reduce_.get("active") is True, (
+                "第 %d 轮减持徽标消失——被「股本结构」分区的熔断误伤（P1-1 复发）"
+                % (rnd + 1,))
+            st.clock.t += 40        # 人手刷新间隔 > 负缓存 30s，失败才会被累计
+        assert ElTdxAPI._F10_CB_OPEN.get("股本结构", 0.0) > st.clock.t, \
+            "股本结构连续失败 3 次必须锁住自己那一槽（否则每开一次票白等 6s）"
+        assert not ElTdxAPI._F10_CB_OPEN.get("限售解禁"), "健康源「限售解禁」被连带冷却"
+        assert not ElTdxAPI._F10_CB_OPEN.get("股东增减持"), "健康源「股东增减持」被连带冷却"
+        assert not ElTdxAPI._F10_CB_GLOBAL_OPEN, "单分区故障不得升级为网关级熔断"
+
+    # 结构棘轮：把计数 / 开闸退回全局单值，上面几条会红——这里直接钉实现形状
+    src = open(os.path.join(REPO_ROOT, "DataAPI", "ElTdxAPI.py"), encoding="utf-8").read()
+    assert "_F10_CB_OPEN_UNTIL" not in src, "熔断又变回全局单值开闸位（P1-1 会复发）"
+    body = _func_body(src, "def _f10_cached_fetch(")
+    assert "_F10_CB_FAILS.get(tag" in body, "失败计数没有按 tag 分槽"
+    assert "_F10_CB_OPEN.get(tag" in body, "开闸位没有按 tag 分槽"
+
+
+def test_negative_cache_absorbs_repeat_failures():
+    """㉒ 失败负缓存：同 key 在 _F10_NEG_TTL 内不再打网关"""
+    ttl = ElTdxAPI._F10_NEG_TTL
+    assert 0 < ttl <= 60, "负缓存 TTL 应短（秒级到 1 分钟），实际 %r" % (ttl,)
+    per_call = 1 + ElTdxAPI._F10_RETRIES     # 一次调用内的尝试数（首试 + 重试）
+    with _F10State() as st:
+        attempts = []
+
+        def _boom():
+            attempts.append(1)
+            raise RuntimeError("stub: 一直失败")
+
+        cache = {}
+        for _ in range(3):
+            assert ElTdxAPI._f10_cached_fetch("股本结构", "sh600519", _boom, cache, 300) == []
+            st.clock.t += 10                     # t = 0 / 10 / 20，都在负缓存期内
+        assert len(attempts) == per_call, (
+            "负缓存期内不该重复打网关：3 次调用实际尝试 %d 次（应 %d 次）"
+            % (len(attempts), per_call))
+        st.clock.t += ttl                        # t = 20 + 30 = 50 > 30
+        ElTdxAPI._f10_cached_fetch("股本结构", "sh600519", _boom, cache, 300)
+        assert len(attempts) == 2 * per_call, "负缓存过期后必须重新取数（否则永远等 10 分钟）"
+
+
+def test_gateway_breaker_still_trips_on_multi_source_failure():
+    """㉓ 网关级保护没丢：多源各自触顶 → 全局位开，其它源直接跳过不白等超时"""
+    with _F10State() as st:
+        calls = {"plan": 0, "unlock": 0, "float": 0}
+        ElTdxAPI._fetch_unlock_rows = _stub_boom(calls, "unlock")
+        ElTdxAPI._fetch_plan_rows = _stub_boom(calls, "plan")
+        ElTdxAPI._fetch_float_rows = _stub_boom(calls, "float")
+        for _ in range(3):
+            ElTdxAPI.get_restricted_unlock_flag("sh", "688795", TODAY)
+            ElTdxAPI.get_shareholder_reduction_flag("sh", "600519", TODAY)
+            st.clock.t += 40
+        assert ElTdxAPI._F10_CB_GLOBAL_OPEN > st.clock.t, (
+            "两个数据源在同一窗口内各自触顶，必须升级为网关级熔断"
+            "（否则网关整体不可达时每只票都白等一轮超时）")
+        before = dict(calls)
+
+        def _healthy():
+            calls["float"] += 1
+            return [{"x": 1}]
+
+        rows = ElTdxAPI._f10_cached_fetch("股本结构", "sh999999", _healthy, {}, 300)
+        assert rows == [], "网关级熔断期内应直接返回 []，实际 %r" % (rows,)
+        assert calls["float"] == before["float"], "网关级熔断期内仍在打网关"
+
+
+def test_nocache_clears_tag_breaker_but_keeps_global():
+    """㉔ ?nocache=1 清到哪一层：tag 级冷却 / 计数 / 负缓存都清，全局位不清"""
+    with _F10State() as st:
+        ElTdxAPI._F10_CB_FAILS["股本结构"] = 2
+        ElTdxAPI._F10_CB_OPEN["限售解禁"] = st.clock.t + 500
+        ElTdxAPI._F10_CB_TRIPPED["限售解禁"] = st.clock.t
+        ElTdxAPI._F10_CB_GLOBAL_OPEN = st.clock.t + 400
+        ElTdxAPI._UNLOCK_CACHE["sh688795"] = (st.clock.t, [{"T003": 20261207}])
+        ElTdxAPI._FLOAT_CACHE["sh688795"] = (st.clock.t, [], 30)
+        ElTdxAPI.clear_risk_flag_caches()
+        assert not ElTdxAPI._F10_CB_FAILS, "tag 级计数没清：用户没有手动逃生口"
+        assert not ElTdxAPI._F10_CB_OPEN, "tag 级冷却没清：强刷仍会被自己的冷却挡回 []"
+        assert not ElTdxAPI._F10_CB_TRIPPED, "触顶时刻没清：下一次触顶会被算进同一窗口"
+        assert ElTdxAPI._F10_CB_GLOBAL_OPEN == st.clock.t + 400, (
+            "网关级全局位被强刷清零了——一次强刷就白等一轮超时，还掩盖真实网关故障")
+        assert not (ElTdxAPI._REDUCTION_CACHE or ElTdxAPI._UNLOCK_CACHE
+                    or ElTdxAPI._FLOAT_CACHE), "三项缓存没清干净（含失败负缓存）"
+
+
+def test_nocache_wiring_covers_risk_and_pepb():
+    """㉕ 强刷接线棘轮：nocache 分支要同时清「三项 F10 缓存」与「PEPB 缓存」"""
+    api = open(os.path.join(REPO_ROOT, "FrontAPI.py"), encoding="utf-8").read()
+    i = api.find("if nocache:")
+    assert i > 0, "FrontAPI 里找不到 nocache 分支（强刷契约断了）"
+    block = api[i: i + 400]
+    assert "clear_risk_flag_caches()" in block, "nocache 不再清风险徽标三项缓存"
+    assert "clear_pepb_cache()" in block, (
+        "nocache 没清 PE/PB Band 缓存——前端会话缓存到期后仍会命中后端旧序列")
+
+    orch = open(os.path.join(REPO_ROOT, "App", "AppOrch.py"), encoding="utf-8").read()
+    for name in ("clear_risk_flag_caches", "clear_pepb_cache"):
+        assert '"%s"' % (name,) in orch, "AppOrch 未在 __all__ 登记 %s" % (name,)
+
+
 def main():
     test_moore_threads_unlock_is_reported()
     print("[PASS] ① 摩尔线程 12-07 解禁 39.55% 被识别（事故锚点）")
@@ -454,6 +658,16 @@ def main():
     print("[PASS] ⑲ 命中缓存时风险徽标重判（不污染缓存）")
     test_risk_badges_share_same_font_weight()
     print("[PASS] ⑳ 解禁/减持徽标同屏字重一致")
+    test_section_fault_does_not_block_healthy_sources()
+    print("[PASS] ㉑ 单分区故障只锁自己那一槽（不误伤减持/解禁）")
+    test_negative_cache_absorbs_repeat_failures()
+    print("[PASS] ㉒ 失败负缓存挡住重复打网关")
+    test_gateway_breaker_still_trips_on_multi_source_failure()
+    print("[PASS] ㉓ 网关级熔断仍收口（多源同时触顶）")
+    test_nocache_clears_tag_breaker_but_keeps_global()
+    print("[PASS] ㉔ 强刷清 tag 级冷却、不清网关级全局位")
+    test_nocache_wiring_covers_risk_and_pepb()
+    print("[PASS] ㉕ nocache 接线同时覆盖 F10 三项与 PEPB 缓存")
     print("ALL 限售解禁徽标 TESTS PASS")
 
 

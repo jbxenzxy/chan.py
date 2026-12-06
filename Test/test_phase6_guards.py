@@ -104,11 +104,7 @@ WINDOW_ALLOWED_NEW = {"ChanApp", "stockTpslFromMenu", "stockTpslCancel",
                       # app.js 内部的「点击面板外」监听与 toggleEnergyPanel 调用，
                       # app.html 没有任何内联事件引用它 ⇒ 归「登记性新增」，
                       # 不进 WINDOW_INLINE_BRIDGES（③b 要求桥必须被 html 引用）。
-                      "closeEnergyPanel",
-                      # PE/PB Band 面板关闭口（2026-12-05）：只被 app.js 内部的
-                      # 「点击面板外」监听与 togglePepbPanel 调用，app.html 没有
-                      # 内联事件引用它 ⇒ 登记性新增，不进 WINDOW_INLINE_BRIDGES。
-                      "closePepbPanel"}
+                      "closeEnergyPanel"}
 # 允许的登记性新增（HTML 内联事件桥）
 # app.html 的 on* 属性在**全局作用域**执行，而 app.js 的业务函数都在 IIFE
 # 闭包内 —— 不挂 window 时点击即抛 ReferenceError。两起真实故障（自动下单开关
@@ -145,15 +141,17 @@ WINDOW_INLINE_BRIDGES = {
     # window.toggleOverlay 保留（在 WINDOW_BASELINE 内，是控制台 / 快捷键挂点），
     # 两条入口都只走 _overlaySet + saveOverlaySettings + syncOverlayControls。
     "onOverlayChange",
-    #   PE/PB Band 面板（2026-12-05）：app.html 内联 onclick 三个 ——
+    #   PE/PB Band 面板（2026-12-05）：app.html 内联 onclick 四个 ——
     #     togglePepbPanel   <- 顶栏按钮 onclick="togglePepbPanel()"
     #     switchPepbKind    <- 面板内 PE/PB 两个 tab 的 onclick
     #     switchPepbWindow  <- 面板内 5Y/10Y 两个 tab 的 onclick
-    #   与 amo/margin 同一范式（业务函数在 IIFE 闭包内，不挂 window 点击即
-    #   ReferenceError）。closePepbPanel **不在此处**：它只被 app.js 内部的
-    #   「点击面板外」监听与 togglePepbPanel 调用，app.html 无内联引用 ⇒ 归
-    #   WINDOW_ALLOWED_NEW（同 closeEnergyPanel）。
-    "togglePepbPanel", "switchPepbKind", "switchPepbWindow",
+    #     closePepbPanel    <- 面板右上角 × 的 onclick="closePepbPanel()"
+    #         （2026-12-06 复审 P3 更正：这里原写「app.html 无内联引用」是错的，
+    #          实际 app.html 的 .amo-close 元素就引用了它；原先把条目放在
+    #          WINDOW_ALLOWED_NEW 等于让 ③b「桥必须被 html 引用」这条自查失效。
+    #          它与 amo/margin 同一范式：业务函数在 IIFE 闭包内，不挂 window
+    #          点击即 ReferenceError。）
+    "togglePepbPanel", "switchPepbKind", "switchPepbWindow", "closePepbPanel",
 }
 # 允许的区块外顶层辅助函数（既有基线即存在的必要工具，非业务组件）
 ALLOWED_STRAY = {"getLayoutParams",

@@ -28,7 +28,8 @@ PE/PB Band（App/AppPEPB.py）行为护栏
      三个 window 函数（togglePepbPanel / switchPepbKind / switchPepbWindow）；
      按钮 DOM 位置在「股票扫描」**之前**（2026-12-05 用户口径）；
      切换签文案为 PE(TTM) / PB(MRQ) 而非常识性的 PE / PB；
-     默认窗口 10Y，且请求参数与缓存键都必须带上 window
+     默认窗口 10Y，且请求参数与缓存键都必须带上 window；
+     会话缓存（_pepbCache）必须带 ts 且按 300s 过期（2026-12-06 复审 P2-2）
   ⑩ 路由注册：/api/pepb/read 存在于 FrontAPI router
   ⑪ 无落盘：模块源码不含任何 open(...,"w"/"a") 写文件调用
   ⑫ canvas 真渲染（node 抽真函数跑）：6 条曲线 + 左轴 5 档**价格刻度** +
@@ -359,6 +360,15 @@ def test_frontend_contract():
     # 数据不足窗口：图注必须画出「请求 X / 实际 N.NN 年 / 按全部显示」
     _check("coverage" in js and "按全部显示" in js,
            "⑨ 数据不足窗口时图注必须照实写（coverage / 按全部显示）")
+
+    # 会话缓存必须带时间戳并按 300s 过期（2026-12-06 复审 P2-2）：原先只按条数
+    # 上限整表清、没有 TTL ⇒ 不刷新 SPA 就永远渲染会话里那一份旧序列，后端
+    # ?nocache=1 也救不了（前端根本不再发请求，强刷契约等于没有）。
+    _check("_PEB_CACHE_TTL" in js, "⑨ 前端会话缓存缺少 TTL 常量（会一直显示旧序列）")
+    _check("cached.ts" in js and "Date.now()" in js,
+           "⑨ 前端会话缓存必须记写入时间戳，读时按 TTL 判过期")
+    _check("_pepbCache[key] = { ts: Date.now()" in js,
+           "⑨ 写入会话缓存时必须连 ts 一起写（只存返回体会让 TTL 判据失效）")
     print("[PASS] ⑨ 前端契约")
 
 

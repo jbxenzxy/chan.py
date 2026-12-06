@@ -925,20 +925,36 @@ _REDUCTION_CACHE = {}          # mkt+code -> (epoch, [原始行])
 # 用户 2026-12-05 提「每次打开都取行不行」——实测单只三项冷取 ~1.0s，摊到 5 分钟
 # 一次的打开频率上对 7615 网关无压力（单只单次实测 330~570ms）。
 _REDUCTION_CACHE_TTL = 300
-# 7615 F10 网关**共用**的传输层参数与熔断器：股东增减持、限售解禁都打同一个
-# HTTP 网关（只是 Entry/section 不同），故超时/重试/熔断全局只有一套 ——
-# 按数据源各设一套的话，网关整体不可达时会「每个数据源各白等一遍」
-# （K 线页两只数据源 = 6 次超时，扫描 1000 只直接拖爆）。
+# 7615 F10 网关**共用**的是传输层参数（超时/重试）：股东增减持、限售解禁、股本
+# 结构都打同一个 HTTP 网关（只是 Entry/section 不同），超时与重试必须一套口径。
+# 熔断器**不共用单值**（见下方 _F10_CB_*）：section 级故障只锁自己那一槽，
+# 网关整体不可达时由「多槽同时触顶」升级成全局位，仍然不会「每个数据源各白等
+# 一遍」（K 线页两行徽标 = 6 次超时的老问题由全局位与负缓存兜住）。
 # HTTP 超时：eltdx 3.2.0 起 F10 默认 IPv4-first（直连实测 113~133ms），
 # 3s 余量已很大；走代理的环境约 310~360ms 也在余量内。
 _F10_TIMEOUT = 3.0
 # 瞬时抖动重试：单请求超时后再试 1 次（成功即返回），扫描逐票调用时可扛住偶发抖动。
 _F10_RETRIES = 1
-# 熔断器：连续失败达阈值（网关整体不可达）后冷却期内直接返回 []。
-_F10_CB_THRESHOLD = 3      # 连续失败次数阈值
+# 熔断器（**按数据源分槽**）：同一个 7615 网关下各 section 的可用性是独立的
+# —— `capital_structure("structure")` 挂了不代表 `gdzjcjh`（股东增减持）也挂。
+# 1205 版把「连续失败计数 + 开闸位」都做成全局单值，结果一个分区故障会让**所有**
+# 数据源在冷却期内直接返回 []：实测（probe_cb_recheck.py / probe_cb_cross_symbol.py）
+# 解禁侧把计数顶到 3 后，取**另一标的**的减持 `_fetch_plan_rows` 调用 0 次、
+# 徽标静默消失 600s；解除全局位后同参对照立刻恢复（1 次 / active=true）。
+# 故计数与开闸位按 tag 分槽；全局位保留，但只在「≥2 个不同 tag **各自触顶**且
+# 间隔 ≤ _F10_CB_WINDOW」时才开，用于网关整体不可达时少白等整轮超时。
+_F10_CB_THRESHOLD = 3      # 单个数据源连续失败次数阈值
 _F10_CB_COOLDOWN = 600     # 熔断冷却 10 分钟
-_F10_CB_FAILS = 0          # 连续失败计数（受 _F10_LOCK 保护）
-_F10_CB_OPEN_UNTIL = 0.0   # 熔断解除时刻（epoch）；0=未熔断
+_F10_CB_WINDOW = 60        # 全局位判定窗口：≥2 个 tag 各自触顶的时刻相距不超过此值
+_F10_CB_FAILS = {}         # tag -> 连续失败次数（受 _F10_LOCK 保护）
+_F10_CB_OPEN = {}          # tag -> 该数据源冷却解除时刻（epoch）；缺键=未熔断
+_F10_CB_TRIPPED = {}       # tag -> 最近一次触顶时刻（epoch），只喂全局位判定
+_F10_CB_GLOBAL_OPEN = 0.0  # 网关级熔断解除时刻（epoch）；0=未熔断
+# 失败负缓存：同一 key 失败后在 _F10_NEG_TTL 内不再打网关。同一轮分析里两个
+# 徽标会先后撞同一个分区、用户反复开同一只票也会重复撞；TTL 取 30s——比数据
+# 缓存 TTL(300s) 短一个量级，恢复够快，又挡住短时间内的重复超时（每次失败
+# 实付 1+1 次 × _F10_TIMEOUT）。要看盘后新公告走 ?nocache=1，负缓存一并清掉。
+_F10_NEG_TTL = 30.0
 _F10_LOCK = threading.Lock()
 
 
@@ -958,31 +974,53 @@ def _fetch_plan_rows(code):
     return list(getattr(resp, "rows", ()) or ())
 
 
+def _trip_global_if_gateway_down(now=None):
+    """≥2 个不同 tag 在 _F10_CB_WINDOW 内各自触顶 → 判为网关级故障，开全局位。
+
+    调用方必须已持 _F10_LOCK。返回本次是否新开了全局位（只用于日志措辞）。
+
+    为什么不是「≥2 个 tag 各失败过一次」：单次分析里两行徽标会先后请求两个
+    section，只要两边同时抖一下就会立刻锁死全局 10 分钟——那等于把 P1-1 想
+    消除的误伤换个门槛带回来。要求「各自触顶」才是「反复失败」的证据。
+    """
+    global _F10_CB_GLOBAL_OPEN
+    now = time.time() if now is None else now
+    recent = {t for t, ts in _F10_CB_TRIPPED.items() if now - ts <= _F10_CB_WINDOW}
+    if len(recent) < 2:
+        return False
+    _F10_CB_GLOBAL_OPEN = now + _F10_CB_COOLDOWN
+    return True
+
+
 def _f10_cached_fetch(tag, key, fetch, cache, ttl=None):
     """7615 F10 通用取数壳：进程缓存 → 熔断 → 重试 1 次 → 原始行。
 
-    tag   : 日志前缀（'股东增减持' / '限售解禁' / '股本结构'）
+    tag   : 数据源标识（'股东增减持' / '限售解禁' / '股本结构'），同时是熔断分槽的键
     key   : 缓存键（mkt+code）
     fetch : () -> list[dict-like]，失败以抛异常表示
-    cache : 调用方持有的 {key: (epoch, rows)}（各数据源独立）
+    cache : 调用方持有的 {key: (epoch, rows)}（各数据源独立）；失败时本壳写入
+            (epoch, [], _F10_NEG_TTL) 三元组，命中判定优先读三元组自己的 ttl
     ttl   : 缓存有效期（秒）；None → 沿用 _REDUCTION_CACHE_TTL(5min)。
             解禁/股本传 _UNLOCK_CACHE_TTL(5min)——盘后新发的公告不该等一天。
 
     失败一律返回 []（不抛）：这些是**展示性**数据（K 线页徽标），拿不到就不显示，
-    不能把主分析路径拖垮。熔断状态是网关级的（_F10_CB_*），各数据源共用。
+    不能把主分析路径拖垮。熔断按 tag 分槽（_F10_CB_FAILS / _F10_CB_OPEN），
+    单分区故障不会牵连别的数据源；全局位 _F10_CB_GLOBAL_OPEN 只在多源同时
+    触顶时开（见 _trip_global_if_gateway_down）。
     """
-    global _F10_CB_FAILS, _F10_CB_OPEN_UNTIL
     now = time.time()
     if ttl is None:
         ttl = _REDUCTION_CACHE_TTL
     with _F10_LOCK:
         cached = cache.get(key)
-        if cached and now - cached[0] < ttl:
-            return cached[1]
-        cb_open = now < _F10_CB_OPEN_UNTIL
+        if cached:
+            eff_ttl = cached[2] if len(cached) > 2 else ttl
+            if now - cached[0] < eff_ttl:
+                return cached[1]
+        cb_open = now < _F10_CB_GLOBAL_OPEN or now < _F10_CB_OPEN.get(tag, 0.0)
     if cb_open:
-        # 熔断中：网关刚被判定整体不可达，直接放弃本次（不占扫描耗时）。
-        # 静默返回——冷却期结束后的第一次失败会再打一条汇总日志。
+        # 熔断中：该数据源（或整个网关）刚被判定不可用，直接放弃本次
+        # （不占扫描耗时）。静默返回——冷却期结束后的第一次失败会再打一条汇总日志。
         return []
     last_err = None
     rows = None
@@ -995,18 +1033,28 @@ def _f10_cached_fetch(tag, key, fetch, cache, ttl=None):
             last_err = _e
     if last_err is not None:
         with _F10_LOCK:
-            _F10_CB_FAILS += 1
-            if _F10_CB_FAILS >= _F10_CB_THRESHOLD:
-                _F10_CB_OPEN_UNTIL = time.time() + _F10_CB_COOLDOWN
-                log.warning("[%s] 连续 %d 次取数失败（末次: %s），熔断 %d 分钟内跳过 F10 数据源",
-                            tag, _F10_CB_FAILS, last_err, _F10_CB_COOLDOWN // 60)
+            fails = _F10_CB_FAILS.get(tag, 0) + 1
+            _F10_CB_FAILS[tag] = fails
+            # 负缓存写在失败分支：同 key 短期内不再重复付超时（见 _F10_NEG_TTL）
+            cache[key] = (time.time(), [], _F10_NEG_TTL)
+            if fails >= _F10_CB_THRESHOLD:
+                _F10_CB_FAILS[tag] = 0
+                _F10_CB_OPEN[tag] = time.time() + _F10_CB_COOLDOWN
+                _F10_CB_TRIPPED[tag] = time.time()
+                gateway = _trip_global_if_gateway_down()
+                log.warning(
+                    "[%s] 连续 %d 次取数失败（末次: %s），熔断 %d 分钟内跳过该数据源%s",
+                    tag, fails, last_err, _F10_CB_COOLDOWN // 60,
+                    "；多源同时失败，判为网关级，全部数据源一并跳过" if gateway else "",
+                )
             else:
                 log.warning("[%s] 取数失败(%s): %s", tag, key, last_err)
         return []
     with _F10_LOCK:
-        _F10_CB_FAILS = 0
-        _F10_CB_OPEN_UNTIL = 0.0
-    with _F10_LOCK:
+        # 成功即清零本槽：其它 tag 的失败计数不因本源成功而消失（反之亦然）
+        _F10_CB_FAILS.pop(tag, None)
+        _F10_CB_OPEN.pop(tag, None)
+        _F10_CB_TRIPPED.pop(tag, None)
         cache[key] = (now, rows)
     return rows
 
@@ -1492,19 +1540,29 @@ def get_restricted_unlock_flag(market, code, today):
 
 
 def clear_risk_flag_caches():
-    """清空「风险徽标」三项进程缓存（减持 / 解禁 / 股本结构）。
+    """清空「风险徽标」三项进程缓存 + **数据源级**熔断状态（减持 / 解禁 / 股本）。
 
     供 K 线页 `?nocache=1` 手动强制刷新：正常路径靠 _REDUCTION_CACHE_TTL /
     _UNLOCK_CACHE_TTL（均 5 分钟）自动过期；用户刚看到盘后公告、想在下次打开
     时就生效时，不必等 TTL、也不必重启进程。
 
-    只清这三项——熔断状态（_F10_CB_*）**不动**：熔断表达的是「网关整体不可达」，
-    手动刷新把它清零等于一次强刷就白等一轮超时，且掩盖真实的网关故障。
+    清理范围（熔断按 tag 分槽后的口径）：
+      · 三项缓存字典（失败负缓存也存在这三个字典里，一并清掉）
+      · tag 级失败计数 / tag 级冷却 / 触顶时刻 —— 三个数据源全部重置
+    **不清** _F10_CB_GLOBAL_OPEN：那一位表达「网关整体不可达」，手动刷新把它
+    清零等于一次强刷就白等一轮超时，且掩盖真实的网关故障。
+
+    为什么 tag 级冷却是可清的：单源瞬时抖动累积到 3 次就会锁该源 10 分钟，
+    不给手动逃生口就只能干等；而这一位只影响该 tag，重试代价是被限定的
+    （一次 1+1 次超时，且负缓存会挡住紧跟着的第二次）。
     """
     with _F10_LOCK:
         _REDUCTION_CACHE.clear()
         _UNLOCK_CACHE.clear()
         _FLOAT_CACHE.clear()
+        _F10_CB_FAILS.clear()
+        _F10_CB_OPEN.clear()
+        _F10_CB_TRIPPED.clear()
 
 
 # ============================================================

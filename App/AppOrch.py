@@ -58,7 +58,9 @@ from App.AppAMO import call_amo
 # 预测量能（AppEnergy）：盘中实时口径，走 eltdx 7709（与市场量能的本地日线口径不同源）
 from App.AppEnergy import call_energy
 # PE/PB Band（AppPEPB）：个股 10Y 日频估值序列 + 同日不复权收盘，eltdx 7615/7709
-from App.AppPEPB import call_pepb
+# clear_pepb_cache：?nocache=1 强刷时连它一起清（原名 clear_cache，窄名会与
+#   各处 Scanner.clear_cache 混淆，对外一律用带域名的名字）
+from App.AppPEPB import call_pepb, clear_cache as clear_pepb_cache
 # 自动下单（AppTrader）：进程托管单例 + 三个 call_* 漏斗（API 层只认 orch.*）
 from App.AppTrader import AppTrader, trader  # noqa: E402
 
@@ -336,7 +338,7 @@ __all__ = [
     # 预测量能（AppEnergy）
     "call_energy",
     # PE/PB Band（AppPEPB）
-    "call_pepb",
+    "call_pepb", "clear_pepb_cache",
     # 标注（AppChart）
     "get_annotations", "handle_annotation_action",
     # 自动下单（AppTrader）

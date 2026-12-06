@@ -125,14 +125,17 @@
                  「仅股票日K可用」。 -->
             <button class="btn" id="btn-amo" onclick="toggleAmoPanel()" title="盘后量能">盘后量能</button>
             <button class="btn" id="btn-margin" onclick="toggleMarginPanel()" title="两融余额（全A股沪深北三市）">两融余额</button>
-            <!-- 「PE/PB BAND」只对**A股个股**可用（个股行情 + 个股估值序列同源可达）；
-                 指数页灰化 —— 数据源没有「指数层面的 PE/PB 日频历史序列」，只有当日
-                 估值快照，画不出历史通道。灰化判据用后端下发的 meta.is_index
-                 （页面级 SSOT = App.AppUtils.is_index），前端不复制判定规则。
+            <!-- 「PE/PB BAND」对**个股与 A 股指数**都可用（从 v1.6 起不再按
+                 meta.is_index 灰化）：个股走 eltdx 估值序列（PE-TTM / PB-MRQ 都有），
+                 中证/上证/北证50 族指数走中证官网（**只有 PE**，PB 签按返回体的
+                 pb_available 置灰）。深证系/国证系/板块指数没有日频估值源，那是
+                 「族群级」判定，SSOT 在 App.AppPEPB._index_pe_source —— 由后端给
+                 拒绝文案、面板里显示，前端**不复制**判定规则。
+                 这里只灰掉整个没有估值源的港股（app.js dataBtnAvailability）。
                  disabled/title 的唯一运行期写入点是 window.syncDataBtnState()，
                  下面静态写的是初始值。
                  位置：排在「股票扫描」**之前**（2026-12-05 用户口径）。 -->
-            <button class="btn" id="btn-pepb" onclick="togglePepbPanel()" title="PE/PB Band（个股 · 10年日频）">PE/PB BAND</button>
+            <button class="btn" id="btn-pepb" onclick="togglePepbPanel()" title="PE/PB Band（10年日频估值带）">PE/PB BAND</button>
             <button class="btn" id="btn-scan" onclick="startScanZxg()" title="扫描股票买卖点">股票扫描</button>
             <button class="btn" id="btn-draw" onclick="toggleDrawToolbar()" title="画线工具（同花顺式：倾斜线 / 水平线）">画线</button>
             <button class="btn" id="btn-stats" onclick="toggleStats()">统计</button>
