@@ -63,10 +63,10 @@ _RSI_BAD_THRESHOLD_WARNED = False
 _A_SHARE_MARKETS = ("sh", "sz", "bj")
 
 # ── 估值网关（7615 F10）连续失败熔断 ──────────────────────────────────
-# 为什么需要：PE-Band 单票要打 1~3 次 F10 估值请求，而网关抖动时一次请求的
-# 最坏耗时有**两个**连接超时叠加（IPv4-first 对 DNS 的每个地址各给一次超时，
-# 实测 IPv6 恒不可达 ⇒ 单票 30s+）。全 A 股 5000 票 × 30s，即使 10 个 worker
-# 也要 4 小时 —— 网关明明已经不可用，扫描却还在一条一条地等。
+# 为什么需要：PE-Band 单票要打 1~3 次 F10 估值请求，网关抖动时一次请求最坏
+# 要等满连接超时（v5 起调用侧已砍掉 IPv6 白等：最坏 1 × timeout；此前是
+# 2 × timeout —— IPv6 恒不可达还各给一次）。全 A 股 5000 票 × 4s，即使
+# 10 个 worker 也要半小时 —— 网关明明已经不可用，扫描却还在一条一条地等。
 #
 # 阈值 3：**只统计慢失败**（单只 ≥5s，见 `_SCAN_GATE_SLOW_SEC`）—— 502 那种
 # 0.2s 的快失败不熔断：它不浪费时间，而且下一只很可能就通。连着 3 只都要等
@@ -77,7 +77,7 @@ _A_SHARE_MARKETS = ("sh", "sz", "bj")
 _SCAN_GATE_FAIL_LIMIT = 3
 _SCAN_GATE_SLOW_SEC = 5.0
 _GATE_HOLD_SEC = 120.0
-_GATE_FAILS = {"streak": 0, "tripped_at": 0.0, "logged": False}
+_GATE_FAILS = {"streak": 0, "tripped_at": 0.0}
 
 # ── 跨进程失败账本（关键：进程内计数在批量扫描下必然失效）──────────────
 # 扫描是 `ProcessPoolExecutor(max_workers=10)`：每个 worker 是独立进程，`_GATE_FAILS`
@@ -162,26 +162,57 @@ def _gate_tripped():
             return True
         # 窗口过了：进程内计数作废，交给共享账本决定（长驻 worker 不能永久关死）
         _GATE_FAILS["streak"] = 0
-        _GATE_FAILS["logged"] = False
     return _gate_shared_recent() >= _SCAN_GATE_FAIL_LIMIT
+
+
+def _gate_mute_path():
+    """熔断提示的跨进程「已打过」标记文件（与共享账本同目录、随其重定向）。"""
+    return _gate_shared_path() + ".mute"
+
+
+def _gate_log_pause_once():
+    """熔断提示**整轮只打一行**：独占创建 `.mute` 标记（跨进程判定）。
+
+    「是否已打过这行」必须跨进程判定 —— 进程内标志只对本进程生效，10 个
+    worker 各自跨一次阈值就各打一行（2026-12-06 实测复现：12 只失败打出
+    10 条同文「暂停 120s」）。这里用 `open("x")` 独占创建标记：只有一个进程
+    创建成功；标记存活超过 `_GATE_HOLD_SEC`（熔断窗已过）先删再建，让下一轮
+    故障仍能提示。标记写不了（只读盘等）降级为每进程一行：宁多勿漏。
+    """
+    path = _gate_mute_path()
+    now = time.time()
+    try:
+        with open(path, "x", encoding="ascii") as fh:
+            fh.write(repr(now))
+        return True
+    except FileExistsError:
+        try:
+            if now - os.path.getmtime(path) >= _GATE_HOLD_SEC:
+                os.unlink(path)
+                with open(path, "x", encoding="ascii") as fh:
+                    fh.write(repr(now))
+                return True
+        except OSError:
+            return False
+        return False
+    except OSError:
+        return True  # 标记机制不可用：降级为每进程一行
 
 
 def _gate_note_fail(slow):
     """记一次取数失败；``slow`` 为假时不计入熔断计数（快失败不当成网关不可用）。
 
     跨过阈值时打**一行**日志（不按票刷 —— 与 `_RSI_BAD_THRESHOLD_WARNED` 同理：
-    全 A 股会刷出几千条同文，把真正的问题日志淹掉）。共享账本跨进程，所以
-    「是否已打过这行」也要跨进程判断 —— 否则 10 个 worker 各打一行，用户看到
-    10 条重复的熔断提示。
+    全 A 股会刷出几千条同文，把真正的问题日志淹掉）。是否已打过由
+    `_gate_log_pause_once` 的跨进程独占标记判定，见其 docstring。
     """
     if not slow:
         return
     _GATE_FAILS["streak"] += 1
     _gate_shared_add(time.time())
     tripped = _gate_shared_recent()
-    if tripped >= _SCAN_GATE_FAIL_LIMIT and not _GATE_FAILS["logged"]:
+    if tripped >= _SCAN_GATE_FAIL_LIMIT and _gate_log_pause_once():
         _GATE_FAILS["tripped_at"] = time.time()
-        _GATE_FAILS["logged"] = True
         log.info(f"[耗时-扫描-PE-Band] 估值网关连续 {_SCAN_GATE_FAIL_LIMIT} 只取数超时"
                  f"（跨 worker 累计 {tripped} 只），暂停 PE-Band 判定 "
                  f"{int(_GATE_HOLD_SEC)}s（期间票计入跳过，网关恢复后需重扫）")
@@ -195,7 +226,6 @@ def _gate_note_ok():
     自然过期。
     """
     _GATE_FAILS["streak"] = 0
-    _GATE_FAILS["logged"] = False
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1593,8 +1623,8 @@ class Scanner:
             return {"code": qualified, "is_pepb": False, "skipped": True,
                     "reason": f"{market.upper() or '未知'} 无 A 股口径 PE"}
 
-        # 熔断窗口内**不再逐只等网关**（单票最坏 30s+，见模块级
-        # `_SCAN_GATE_FAIL_LIMIT`）：直接计跳过，让整轮扫描尽快收尾。
+        # 熔断窗口内**不再逐只等网关**（单票最坏 = 连接超时，见模块级
+        # `_SCAN_GATE_FAIL_LIMIT` 的注释）：直接计跳过，让整轮扫描尽快收尾。
         if _gate_tripped():
             n_gate = max(_gate_shared_recent(), _GATE_FAILS["streak"])
             return {"code": qualified, "is_pepb": False, "skipped": True,

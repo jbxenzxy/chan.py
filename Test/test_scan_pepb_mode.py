@@ -14,7 +14,7 @@
   ⇒ ``收盘 ≤ D线价格`` **⟺** ``PE ≤ mults[1]``。所以扫描只需 PE 一侧的数，
   与「白线压在 D 线下方」是同一个判定，不是近似（②d 用面板 payload 逐票验证）。
 
-四段守护
+五段守护
 --------------------------------------------------------------------
   ① 后端 worker 层（打桩 `pepb_scan_levels`，跑真 `scanner.scan_one`）：
      命中行字段 / 未命中 / 不参评（skipped + reason）/ 港股 / 取数异常，
@@ -30,6 +30,9 @@
   ④ 接线与 DOM：选项位置（fx_d 之后、bsp 之前）、标题「PE-Band · 10Y」、
      `updateScanRecentDisabled` 同时灰「最近N根」与「扫描周期」并灰掉板块指数来源、
      持久化白名单、后端分流点在 `analyze_stock` **之前**、CSS 两个新列存在。
+  ⑤ v5 加固：`F10Client(base_url=…)` IPv4 直连（TTL 缓存 + DNS 失败回退不缓存）、
+     传输层异常（TransportError/TimeoutError）收敛为 `DataFetchError` 且真 bug
+     原样穿透、熔断「暂停 120s」提示经 `.mute` 独占标记跨进程只打一行。
 
 样本：合成 10Y 序列（min=20 / 中位数=27.5 ⇒ 五档 20/23.75/27.5/31.25/35）。
 跑法：`python Test/test_scan_pepb_mode.py`（退出码 0/1 即判决）
@@ -143,10 +146,13 @@ def _reset_gate():
     熔断账本是共享文件，前一个用例写入的慢失败会让后一个用例一开局就处于
     熔断态 —— 不清就是假失败，而清了才测得出被测行为本身。
     """
-    _sc._GATE_FAILS.update({"streak": 0, "tripped_at": 0.0, "logged": False})
+    _sc._GATE_FAILS.update({"streak": 0, "tripped_at": 0.0})
     _sc._GATE_SHARED_CACHE.update({"at": 0.0, "n": 0})
+    AppPEPB._F10_BASE_V4.update(at=0.0, url=None)  # v5：IPv4 直连缓存一并隔离
     try:
         open(_sc._gate_shared_path(), "w").close()
+        if os.path.exists(_sc._gate_mute_path()):
+            os.unlink(_sc._gate_mute_path())
     except OSError:
         pass
 
@@ -858,6 +864,186 @@ def part4():
               "median" not in b, b[:200])
 
 
+
+# ⑤ v5：IPv4 直连 + 传输异常收敛 + 熔断提示跨进程去噪
+def part5():
+    import socket as _socket
+
+    print("══ ⑤ v5：IPv4 直连 / 异常收敛 / 熔断去噪 ══")
+    pepb_src = io.open(APP_PEPB, encoding="utf-8").read()
+    scan_src = io.open(APPSCAN, encoding="utf-8").read()
+
+    # ── IPv4 直连 base_url ──
+    check("⑤1 `F10Client` 经官方 `base_url` 参数拿 IPv4 直连地址（不动第三方包）",
+          "client = F10Client(timeout=_F10_TIMEOUT_SEC, base_url=_f10_base_url_v4())"
+          in pepb_src, "base_url 未接")
+    check("⑤2 `_f10_base_url_v4` 的默认值 SSOT 仍是 eltdx（不硬编码域名/IP）",
+          "from eltdx.f10.client import DEFAULT_TQLEX_BASE_URL" in pepb_src,
+          "SSOT 断链")
+
+    calls = []
+
+    def _fake_gai(host, port, family=0, type_=0):
+        calls.append((host, port, family))
+        return [(2, 1, 6, "", ("198.51.100.7", port))]
+
+    orig_gai = _socket.getaddrinfo
+    _socket.getaddrinfo = _fake_gai
+    try:
+        AppPEPB._F10_BASE_V4.update(at=0.0, url=None)
+        url1 = AppPEPB._f10_base_url_v4()
+        url2 = AppPEPB._f10_base_url_v4()
+        check("⑤3 解析成功 → IPv4 字面量 + 保留 path，TTL 内走缓存（第二次不解析）",
+              url1 == "http://198.51.100.7:7615/TQLEX" and url2 == url1
+              and len(calls) == 1, (url1, url2, len(calls)))
+        AppPEPB._F10_BASE_V4.update(at=0.0, url=None)
+        AppPEPB._f10_base_url_v4()
+        check("⑤4 缓存过期（at 归零）后重新解析",
+              len(calls) == 2, len(calls))
+    finally:
+        _socket.getaddrinfo = orig_gai
+
+    def _gai_boom(host, port, family=0, type_=0):
+        raise OSError("dns down")
+
+    orig_gai = _socket.getaddrinfo
+    _socket.getaddrinfo = _gai_boom
+    try:
+        AppPEPB._F10_BASE_V4.update(at=0.0, url=None)
+        url = AppPEPB._f10_base_url_v4()
+        check("⑤5 DNS 失败 → 回退 eltdx 默认域名且**不缓存失败**（下一票立即重试）",
+              url == "http://static.tdx.com.cn:7615/TQLEX"
+              and AppPEPB._F10_BASE_V4["url"] is None, url)
+    finally:
+        _socket.getaddrinfo = orig_gai
+        AppPEPB._F10_BASE_V4.update(at=0.0, url=None)
+
+    # ── 传输异常收敛 ──
+    class TransportError(Exception):
+        """模拟 eltdx.exceptions.TransportError（按类名命中，不 import eltdx）。"""
+
+    orig_val = AppPEPB._fetch_valuation_series
+    orig_close = AppPEPB._fetch_close_map
+    try:
+        def _boom_transport(*a, **k):
+            raise TransportError("TQLEX request failed: timed out")
+
+        AppPEPB._fetch_valuation_series = _boom_transport
+        try:
+            AppPEPB._stock_series("600519", "sh600519", "pe", "10Y")
+            got = None
+        except DataFetchError as exc:
+            got = exc
+        except Exception as exc:  # noqa: BLE001
+            got = exc
+        check("⑤6 类名 TransportError → `DataFetchError`（502 结构化 JSON，不糊 traceback）",
+              isinstance(got, DataFetchError) and "估值网关" in str(got)
+              and got.__cause__ is not None, got)
+
+        AppPEPB._fetch_valuation_series = lambda *a, **k: [("2026-12-04", 10.0)]
+
+        def _boom_close(symbol):
+            raise TimeoutError("connect timed out")
+
+        AppPEPB._fetch_close_map = _boom_close
+        try:
+            AppPEPB._stock_series("600519", "sh600519", "pe", "10Y")
+            got2 = None
+        except DataFetchError as exc:
+            got2 = exc
+        except Exception as exc:  # noqa: BLE001
+            got2 = exc
+        check("⑤7 `TimeoutError`（OSError 族，7709 行情侧同样命中）→ `DataFetchError`",
+              isinstance(got2, DataFetchError) and "行情网关" in str(got2), got2)
+
+        def _boom_bug(*a, **k):
+            raise ValueError("boom 真 bug")
+
+        AppPEPB._fetch_valuation_series = _boom_bug
+        AppPEPB._fetch_close_map = orig_close
+        got3 = None
+        try:
+            AppPEPB._stock_series("600519", "sh600519", "pe", "10Y")
+        except DataFetchError as exc:  # noqa: BLE001
+            got3 = exc
+        except ValueError as exc:  # noqa: BLE001
+            got3 = exc
+        check("⑤8 真 bug（ValueError）**原样穿透**，不被盖成「网关问题」",
+              isinstance(got3, ValueError) and not isinstance(got3, DataFetchError),
+              got3)
+
+        def _boom_domain(*a, **k):
+            raise DataFetchError("估值序列为空（600519，10Y）")
+
+        AppPEPB._fetch_valuation_series = _boom_domain
+        got4 = None
+        try:
+            AppPEPB._stock_series("600519", "sh600519", "pe", "10Y")
+        except Exception as exc:  # noqa: BLE001
+            got4 = exc
+        check("⑤9 业务性 `DataFetchError` 原样保留，**不二次包装**",
+              isinstance(got4, DataFetchError) and "估值序列为空" in str(got4)
+              and "网关" not in str(got4), got4)
+    finally:
+        AppPEPB._fetch_valuation_series = orig_val
+        AppPEPB._fetch_close_map = orig_close
+
+    # ── 熔断提示跨进程去噪 ──
+    nf = _extract_def(scan_src, "_gate_note_fail", "")
+    check("⑤10 `_gate_note_fail` 的「已打过」判定走跨进程 `_gate_log_pause_once`"
+          "（进程内 logged 字段已删）",
+          "_gate_log_pause_once()" in nf and "logged" not in nf, nf[:200])
+
+    mute = _sc._gate_mute_path()
+    try:
+        os.unlink(mute)
+    except OSError:
+        pass
+    r1 = _sc._gate_log_pause_once()
+    r2 = _sc._gate_log_pause_once()
+    check("⑤11 独占标记：第一次 True、第二次 False（跨进程只打一行）",
+          r1 is True and r2 is False, (r1, r2))
+    stale = time.time() - (_sc._GATE_HOLD_SEC + 5)
+    os.utime(mute, (stale, stale))
+    r3 = _sc._gate_log_pause_once()
+    check("⑤12 标记过期（≥ `_GATE_HOLD_SEC`）→ 先删再建，下一轮故障仍能提示",
+          r3 is True, r3)
+
+    class _FakeLog:
+        def __init__(self):
+            self.infos = []
+
+        def info(self, msg, *a, **k):
+            self.infos.append(str(msg))
+
+        def debug(self, *a, **k):
+            pass
+
+        def warning(self, *a, **k):
+            pass
+
+    fake = _FakeLog()
+    orig_log = _sc.log
+    _sc.log = fake
+    try:
+        _reset_gate()
+        for _ in range(3):
+            _sc._gate_shared_add(time.time())
+        for _ in range(5):
+            _sc._gate_note_fail(True)
+        n_pause = sum(1 for m in fake.infos if "暂停" in m)
+        check("⑤13 `_gate_note_fail` ×5（账本已 ≥3）→「暂停 120s」只打 1 行"
+              "（v4 实测 10 个 worker 各打一条）",
+              n_pause == 1, fake.infos)
+    finally:
+        _sc.log = orig_log
+        try:
+            os.unlink(_sc._gate_mute_path())
+        except OSError:
+            pass
+        _reset_gate()
+
+
 def main():
     print("=" * 68)
     print("「PE-Band」扫描模式（scan mode = pepb）护栏")
@@ -873,6 +1059,7 @@ def main():
         part2()
         part3()
         part4()
+        part5()
     finally:
         if old_gate_env is None:
             os.environ.pop(_sc._GATE_SHARED_ENV, None)

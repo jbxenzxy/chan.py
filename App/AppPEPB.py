@@ -136,8 +136,10 @@ min/median 撑不起通道，样本越少越容易全员命中）。
 最坏情况是两次并发请求各拉一次数据，不会产生半条缓存。
 """
 import math
+import socket
 import time
 from datetime import date, datetime, timedelta
+from urllib.parse import urlsplit, urlunsplit
 
 from App.AppErrors import DataFetchError
 from App.AppLog import get_logger
@@ -149,18 +151,28 @@ log = get_logger(__name__)
 # 常量
 # ═══════════════════════════════════════════════════════════════════════
 
-# 7615 F10 网关超时。**不是**单次请求的时长 —— eltdx 的 IPv4-first 连接器会对
-# DNS 返回的每个地址各给一次超时：static.tdx.com.cn 同时解析出 1 个 IPv6 与
-# 1 个 IPv4（实测 IPv6 **恒不可达**：7615 与 7709 两个端口都 6s 超时，而同一
-# 域名的 IPv4 49.232.135.168:7615 是 0.03s 就连上），网关抖动时两次连接超时
-# 叠加，所以「一只票 12.5s」= 2 × 6s（旧值 15s 时是 2 × 15s = 30.2s）。
+# 7615 F10 网关超时。eltdx 的 IPv4-first 连接器只是**排序**：IPv4 连不上仍会
+# 按序试下一个地址 —— static.tdx.com.cn 同时解析出 1 个 IPv4 与 1 个 IPv6，而
+# IPv6 实测恒不可达（7615/7709 都整段超时），网关抖动时单票最坏 = 地址数 ×
+# timeout：旧日志「一只票 12.5s」= 2 × 6s、「30.2s」= 2 × 15s 就是这么来的。
+#
+# v5 起白等段被砍掉：`_f10_base_url_v4()` 在**我们的调用侧**把域名解析成 IPv4
+# 字面量、经 `F10Client(base_url=…)` 这个官方参数直连（实测 Host 头为 IP 时
+# 服务端照常应答、返回与域名形式一致；eltdx 包本体不动），地址数从 2 变 1 ——
+# 最坏耗时 = 1 × timeout。
 #
 # 4s 的依据：IPv4 正常 connect 实测 0.03s，整个单票（3 页估值 + 1 次日线）
-# 1.2~2.6s，单次 connect 的 4s 已有 100 倍余量；最快失败也要 2 × 4 = 8s 才
-# 放弃。再往下压（2s）会把运营商偶发的 SYN 重传误判成网关故障（Linux 默认
-# 首次 SYN 重传就在 1s、Windows 3s），宁可多等 2s 也不误杀。
+# 1.2~2.6s，单次 connect 的 4s 已有 100 倍余量；最快失败也要 4s 才放弃。再往
+# 下压（2s）会把运营商偶发的 SYN 重传误判成网关故障（Linux 默认首次 SYN 重传
+# 就在 1s、Windows 3s），宁可多等 2s 也不误杀。
 _F10_TIMEOUT_SEC = 4.0
 _BARS_TIMEOUT_SEC = 8.0
+
+# IPv4 解析结果缓存 TTL：网关换 IP 极少（换的是 DNS 记录），60s 内不重解析；
+# DNS 解析失败**不缓存**，下一只票立即重试，不让一次抖动把整轮扫描拖进域名
+# 回退路径。
+_F10_BASE_RESOLVE_TTL = 60.0
+_F10_BASE_V4 = {"at": 0.0, "url": None}
 
 # eltdx 仅服务 A 股个股（7709 的 Market 枚举只有 SZ/SH/BJ；港股 F10 另走 hk_*）
 _ELTDX_MARKETS = ("sh", "sz", "bj")
@@ -229,6 +241,36 @@ def _norm_date(raw) -> str:
     return s[:10].replace("/", "-")
 
 
+def _f10_base_url_v4():
+    """TQLEX base_url 的 **IPv4 直连**形式（默认值的 SSOT 仍是 eltdx）。
+
+    `F10Client` 的 IPv4-first 只是**排序**：IPv4 连不上仍会按序试 IPv6 ——
+    本机无 IPv6 出口时，那段是恒 1×timeout 的白等，网关抖动时把单票最坏耗时
+    翻倍（12.5s/8s 的另一半）。这里在调用侧把域名解析成 IPv4 字面量，经
+    `F10Client(base_url=…)` 这个官方参数传进去，eltdx 包本体不动。解析失败
+    （DNS 挂 / 无 A 记录）回退域名形式且**不缓存失败**，不放大故障。
+    """
+    now = time.time()
+    cached = _F10_BASE_V4["url"]
+    if cached and (now - _F10_BASE_V4["at"]) < _F10_BASE_RESOLVE_TTL:
+        return cached
+    from eltdx.f10.client import DEFAULT_TQLEX_BASE_URL  # SSOT：默认值只此一处
+
+    url = DEFAULT_TQLEX_BASE_URL
+    parts = urlsplit(url)
+    try:
+        infos = socket.getaddrinfo(parts.hostname, parts.port,
+                                   socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        infos = []
+    if infos:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        url = urlunsplit((parts.scheme, "%s:%d" % (infos[0][4][0], port),
+                          parts.path or "", "", ""))
+        _F10_BASE_V4.update(at=now, url=url)
+    return url
+
+
 def _fetch_valuation_series(code6: str, indicator: str, window: str):
     """拉全单只股票的日频估值序列 → [(YYYY-MM-DD, 值), ...]（日期升序）。
 
@@ -242,7 +284,7 @@ def _fetch_valuation_series(code6: str, indicator: str, window: str):
     """
     from eltdx import F10Client
 
-    client = F10Client(timeout=_F10_TIMEOUT_SEC)
+    client = F10Client(timeout=_F10_TIMEOUT_SEC, base_url=_f10_base_url_v4())
     out = []
     total = None
     for page in range(1, _MAX_PAGES + 1):
@@ -548,6 +590,28 @@ def _finish_payload(market: str, code: str, kind: str, window: str,
     }
 
 
+# 按异常**类名**识别 eltdx 传输层异常：不 import eltdx（测试环境装的旧版没有
+# 这些类也能跑），命中才收敛，其余异常原样穿透 —— 真 bug 不能盖成「网关问题」。
+_TRANSPORT_EXC_NAMES = frozenset({"TransportError", "ProtocolError"})
+
+
+def _as_fetch_error(exc, source):
+    """eltdx 传输层异常 → ``DataFetchError``（502 结构化 JSON，不打 traceback）。
+
+    之前 ``TransportError`` 直接穿透到 FrontAPI 的兜底 500：控制台糊一屏
+    traceback、前端只看到「服务器内部错误」。收敛成领域异常后，统一异常
+    处理器（``@app.exception_handler(AppError)``）给前端结构化 detail，扫描
+    侧的「取数失败」日志也随之变成一行可读原因；``__cause__`` 保留原始异常
+    供 debug。``TimeoutError``/``URLError`` 都是 ``OSError`` 子类，一并命中。
+    非传输层异常返回 None，由调用方 bare ``raise`` 原样放行。
+    """
+    if type(exc).__name__ in _TRANSPORT_EXC_NAMES or isinstance(exc, OSError):
+        return DataFetchError(
+            "%s连接超时/不可达（TQLEX，单地址超时 %gs），稍后重试 —— %s: %s"
+            % (source, _F10_TIMEOUT_SEC, type(exc).__name__, exc))
+    return None
+
+
 def _stock_series(code: str, symbol: str, kind: str, window: str):
     """个股：估值序列 + 日线对齐 + 反算隐含分母 → (dates, closes, values, denoms,
     dropped, raw_tail, drop_info)。
@@ -567,8 +631,20 @@ def _stock_series(code: str, symbol: str, kind: str, window: str):
     原因几乎全是「上市后连年亏损、PE 为负」，不是「数据缺失」。混在一起说
     「剔除 1138 条」等于没解释，用户只会问「凭什么只有 1.7 年」。
     """
-    raw_series = _fetch_valuation_series(code, _KIND_TO_INDICATOR[kind], window)
-    close_map = _fetch_close_map(symbol)
+    try:
+        raw_series = _fetch_valuation_series(code, _KIND_TO_INDICATOR[kind], window)
+    except Exception as exc:  # noqa: BLE001 —— 传输层异常收敛为领域异常（见下）
+        err = _as_fetch_error(exc, "估值网关")
+        if err is None:
+            raise
+        raise err from exc
+    try:
+        close_map = _fetch_close_map(symbol)
+    except Exception as exc:  # noqa: BLE001
+        err = _as_fetch_error(exc, "行情网关")
+        if err is None:
+            raise
+        raise err from exc
 
     dates, closes, values, denoms = [], [], [], []
     dropped = 0
