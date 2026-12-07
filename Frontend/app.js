@@ -249,7 +249,7 @@
         let _drawLines = [];          // [{id,key,type,gx0,py0,gx1,py1,t0,t1} | {id,key,type,py}]
         let _drawMode = null;         // null=工具条关闭 | select | segment | horizontal
         let _drawSelected = null;     // 选中的线对象（引用，只在当前图有效）
-        let _drawSelMulti = [];       // Ctrl 多选的其余线（与 _drawSelected 合起来 = 全部选中）
+        let _drawSelMulti = [];       // Shift 多选的其余线（与 _drawSelected 合起来 = 全部选中）
         let _drawDraft = null;        // 绘制中的草稿线（只有倾斜线会建草稿）
         let _drawDrag = null;         // 拖动中的 {ln, g, startGx, startPy, orig}
         let _drawGeom = null;         // 渲染登记的换算真值（含 globalStart）
@@ -5115,7 +5115,7 @@
             const key = _drawCurrentKey();
             if (_drawSelected && (_drawSelected.key !== key ||
                 _drawLines.indexOf(_drawSelected) < 0)) _drawSelected = null;
-            // Ctrl 多选同样只对当前图有效：残留引用一并作废（不删看不见的线）
+            // Shift 多选同样只对当前图有效：残留引用一并作废（不删看不见的线）
             if (_drawSelMulti.length) {
                 _drawSelMulti = _drawSelMulti.filter(function(l) {
                     return l !== _drawSelected && l.key === key &&
@@ -5284,8 +5284,9 @@
             if (pos.x < g.area.x || pos.x > g.area.x + g.area.w ||
                 pos.y < g.area.y || pos.y > g.area.y + g.area.h) return false;
             const hit = drawHitTest(pos.x, pos.y, g);
-            if (hit && e.ctrlKey) {
-                // Ctrl+点击：多选开关（再点一次取消），纯选择手势 —— 不启动拖动。
+            if (hit && e.shiftKey) {
+                // Shift+点击：多选开关（再点一次取消），纯选择手势 —— 不启动拖动。
+                // Ctrl 不参与多选：原生「点击=区间选择 / 拖动=测量框」语义全保留。
                 // 不变式：_drawSelMulti 非空 ⇒ _drawSelected 非空（Del 键只看主选中）。
                 if (hit === _drawSelected) {
                     // 主选中退位：多选里最后一条升为主选中（组空则整体取消）
@@ -5302,7 +5303,7 @@
             }
             if (hit) {
                 // 选中并准备整体移动：记录按下时的数据坐标与原线快照。
-                // 命中的线不在选中集里 ⇒ 单选语义（清掉 Ctrl 多选）；已在集里
+                // 命中的线不在选中集里 ⇒ 单选语义（清掉 Shift 多选）；已在集里
                 // （含整组再按）⇒ 保留整组，拖动带着全部选中一起走。
                 // 先把日期锚点兑现成当前下标 ⇒ 拖动基准 = 看得见的位置。
                 if (hit !== _drawSelected && _drawSelMulti.indexOf(hit) < 0) {
@@ -5356,12 +5357,11 @@
                 return true;
             }
             // select 模式点空白：取消选中（红→橙）并立刻重绘（否则红框会留在
-            // 画布上直到下一次渲染）。Ctrl+点空白只清选中、消费事件 —— 不交回
-            // 默认手势，否则会误触「Ctrl+点击 = 区间选择」；普通点空白交回平移。
+            // 画布上直到下一次渲染），然后交回默认手势（平移 / Ctrl 区间选择 /
+            // Ctrl 测量 / 双窗红框）—— Ctrl 原生语义全部保留，不做任何消费。
             if (_drawSelected || _drawSelMulti.length) {
                 _drawSelected = null; _drawSelMulti = []; render();
             }
-            if (e.ctrlKey) return true;
             return false;
         }
 
@@ -5372,7 +5372,7 @@
                 const d = _drawDrag, g = d.g;
                 const dGx = drawXToGlobalIdx(pos.x, g) - d.startGx;
                 const dPy = yToPrice(pos.y, g.area, g.priceRange) - d.startPy;
-                // Ctrl 多选 ⇒ 整个选中集一起移动（items 为按下时的全量快照）
+                // Shift 多选 ⇒ 整个选中集一起移动（items 为按下时的全量快照）
                 for (let k = 0; k < d.items.length; k++) {
                     const ln = d.items[k].ln, o = d.items[k].orig;
                     if (ln.type === 'horizontal') {
@@ -5397,7 +5397,7 @@
             if (_drawDrag) {
                 // 拖动就地改了 gx ⇒ 按落定位置重写日期锚点，再落盘（否则下次换窗口
                 // 会按旧日期跳回按下前的位置）。持久化与锚点一起更新，不留半截状态。
-                // Ctrl 多选 ⇒ 整组一起落锚。
+                // Shift 多选 ⇒ 整组一起落锚。
                 const items = _drawDrag.items;
                 _drawDrag = null;
                 for (let k = 0; k < items.length; k++) _drawReanchor(items[k].ln);
@@ -5433,7 +5433,7 @@
         function _drawCancelGesture() {
             const d = _drawDrag;
             if (d && d.items) {
-                // Ctrl 多选 ⇒ 逐条回滚到按下时的快照（移动是整组的，回滚也是）
+                // Shift 多选 ⇒ 逐条回滚到按下时的快照（移动是整组的，回滚也是）
                 for (let k = 0; k < d.items.length; k++) {
                     const ln = d.items[k].ln, o = d.items[k].orig;
                     if (ln.type === 'horizontal') {
@@ -5527,13 +5527,13 @@
         window.setDrawMode = function(mode) {
             _drawMode = mode;
             _drawCancelGesture();
-            _drawSelMulti = [];   // 换工具 = 离开选择语境，Ctrl 多选集作废
+            _drawSelMulti = [];   // 换工具 = 离开选择语境，Shift 多选集作废
             _drawSyncToolbar();
             render();
         };
 
         function deleteSelectedDraw() {
-            // 跨图残留选中：切标的/换周期后主选中/Ctrl 多选可能仍指向别的图
+            // 跨图残留选中：切标的/换周期后主选中/Shift 多选可能仍指向别的图
             // ⇒ 先统一作废，绝不删画面外那条看不见的线（删了也没有任何反馈）
             _drawPruneSelection();
             const victims = _drawSelected ? [_drawSelected].concat(_drawSelMulti) : [];

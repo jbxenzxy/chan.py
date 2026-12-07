@@ -22,8 +22,9 @@
      双窗重建 #chart-container 后工具条节点必须归位。
   ④ 单发范式（2026-12-07 用户口径）：画完一条自动回选择模式 —— 落定后点空白
      只取消选中（红→橙）不再画新线，想再画须重选工具；误触短草稿不切模式。
-  ⑤ Ctrl 多选（2026-12-07）：Ctrl+点击逐条入组/出组（无选中时升为主选中），
+  ⑤ Shift 多选（2026-12-07）：Shift+点击逐条入组/出组（无选中时升为主选中），
      删除/Del 一次删整个选中集；拖动整组一起移动，取消整组回滚。
+     Ctrl 不参与多选 —— 原生「Ctrl+点击=区间选择 / Ctrl+拖动=测量框」全保留。
 
 抽取手法与 test_measure_gesture.py 同型：注释感知花括号配平抽真实函数，
 零网络、零浏览器、秒级。
@@ -262,12 +263,12 @@ def static_checks():
     rec("S22", "单发范式：水平线/倾斜线落定即回选择模式并同步工具条",
         "_drawMode = 'select';" in _down_fn and "_drawSyncToolbar();" in _down_fn and
         "_drawMode = 'select';" in _up_fn and "_drawSyncToolbar();" in _up_fn)
-    rec("S23", "Ctrl 多选：toggle 语义 + 无主选中时升主选中 + 不启动拖动",
+    rec("S23", "Shift 多选：toggle 语义 + 无主选中时升主选中 + 不启动拖动",
         "let _drawSelMulti = [];" in js and
-        "if (hit && e.ctrlKey) {" in _down_fn and
+        "if (hit && e.shiftKey) {" in _down_fn and
         "_drawSelMulti.pop() || null" in _down_fn and
         "else _drawSelected = hit;" in _down_fn and
-        _down_fn.index("if (hit && e.ctrlKey)") < _down_fn.index("_drawDrag = {"))
+        _down_fn.index("if (hit && e.shiftKey)") < _down_fn.index("_drawDrag = {"))
     rec("S24", "批量删除：主选中+多选一起删；点空白清整个选中集",
         "[_drawSelected].concat(_drawSelMulti)" in _del_fn and
         "_drawSelMulti = []; render();" in _down_fn)
@@ -735,10 +736,10 @@ _drawHandleUp(ev(201,200));
 check('B45e',_drawLines.length,0);
 check('B45f',_drawMode,'segment');                  // 误触可原地重画
 
-// ── B46 Ctrl 多选开关 + 批量删除 ──
-const evc=(x,y)=>({clientX:x,clientY:y,button:0,ctrlKey:true,preventDefault(){}});
+// ── B46 Shift 多选开关 + 批量删除 ──
+const evs=(x,y)=>({clientX:x,clientY:y,button:0,shiftKey:true,preventDefault(){}});
 const _press=(x,y)=>{ _drawHandleDown(ev(x,y)); _drawHandleUp(ev(x,y)); };
-const _pressC=(x,y)=>{ _drawHandleDown(evc(x,y)); _drawHandleUp(evc(x,y)); };
+const _pressS=(x,y)=>{ _drawHandleDown(evs(x,y)); _drawHandleUp(evs(x,y)); };
 reset();
 _drawLines.push({id:1,key:'IF2606|5m',type:'horizontal',py:3500});
 _drawLines.push({id:2,key:'IF2606|5m',type:'horizontal',py:3300});
@@ -746,24 +747,24 @@ _drawLines.push({id:3,key:'IF2606|5m',type:'horizontal',py:3100});
 _drawMode='select';
 _press(400,200);                                    // 单选 A(id1)
 check('B46a',[_drawSelected.id,_drawSelMulti.length],[1,0]);
-_pressC(400,280);                                   // Ctrl+点击 B(id2) → 入组
+_pressS(400,280);                                   // Shift+点击 B(id2) → 入组
 check('B46b',_drawSelMulti.map(l=>l.id),[2]);
-_pressC(400,360);                                   // Ctrl+点击 C(id3) → 入组
+_pressS(400,360);                                   // Shift+点击 C(id3) → 入组
 check('B46c',_drawSelMulti.map(l=>l.id),[2,3]);
-_pressC(400,280);                                   // 再点 B → 出组
+_pressS(400,280);                                   // 再点 B → 出组
 check('B46d',_drawSelMulti.map(l=>l.id),[3]);
 deleteSelectedDraw();
 check('B46e',_drawLines.map(l=>l.id),[2]);          // 主选中 A + 组内 C 一起删
 check('B46f',[_drawSelected,_drawSelMulti.length],[null,0]);
 
-// ── B47 Ctrl 点击：无主选中时升为主选中；再点取消；不启动拖动 ──
+// ── B47 Shift 点击：无主选中时升为主选中；再点取消；不启动拖动 ──
 reset();
 _drawLines.push({id:1,key:'IF2606|5m',type:'segment',gx0:2,py0:3500,gx1:6,py1:3600});
 _drawMode='select';
-check('B47a',_drawHandleDown(evc(360,180)),true);
+check('B47a',_drawHandleDown(evs(360,180)),true);
 check('B47b',_drawDrag,null);
 check('B47c',_drawSelected.id,1);
-check('B47d',_drawHandleDown(evc(360,180)),true);
+check('B47d',_drawHandleDown(evs(360,180)),true);
 check('B47e',[_drawSelected,_drawSelMulti.length],[null,0]);
 
 // ── B48 多选集整体拖动：起拖快照含全部选中，移动/落盘/回滚整组生效 ──
@@ -772,7 +773,7 @@ _drawLines.push({id:1,key:'IF2606|5m',type:'segment',gx0:2,py0:3500,gx1:6,py1:36
 _drawLines.push({id:2,key:'IF2606|5m',type:'segment',gx0:2,py0:3300,gx1:6,py1:3400});
 _drawMode='select';
 _press(360,180);                                    // 选线1（中点 y=200）
-_pressC(360,260);                                   // Ctrl 选线2（中点 y≈260）
+_pressS(360,260);                                   // Shift 选线2（中点 y≈260）
 check('B48a',[_drawSelected.id,_drawSelMulti.map(l=>l.id)],[1,[2]]);
 check('B48b',_drawHandleDown(ev(360,180)),true);    // 按线1起拖：整组快照
 check('B48c',_drawDrag.items.length,2);
@@ -793,7 +794,7 @@ _drawLines.push({id:1,key:'IF2606|5m',type:'segment',gx0:2,py0:3500,gx1:6,py1:36
 _drawLines.push({id:2,key:'IF2606|5m',type:'segment',gx0:2,py0:3300,gx1:6,py1:3400});
 _drawMode='select';
 _press(360,180);
-_pressC(360,260);
+_pressS(360,260);
 _drawHandleDown(ev(360,180));
 _drawHandleMove(ev(440,180));
 _drawCancelGesture();
