@@ -20,6 +20,10 @@
      不算拖、不能把自动停靠关掉、也不能改写停靠写下的定位；倒计时（流逝时间）
      在画时让到它左边并与之同一行（不钻到它下面、也不压它）；
      双窗重建 #chart-container 后工具条节点必须归位。
+  ④ 单发范式（2026-12-07 用户口径）：画完一条自动回选择模式 —— 落定后点空白
+     只取消选中（红→橙）不再画新线，想再画须重选工具；误触短草稿不切模式。
+  ⑤ Ctrl 多选（2026-12-07）：Ctrl+点击逐条入组/出组（无选中时升为主选中），
+     删除/Del 一次删整个选中集；拖动整组一起移动，取消整组回滚。
 
 抽取手法与 test_measure_gesture.py 同型：注释感知花括号配平抽真实函数，
 零网络、零浏览器、秒级。
@@ -202,7 +206,7 @@ def static_checks():
     rec("S14", "工具条顺序：水平线在倾斜线左 + 倾斜线文案",
         _bar_html.index('id="draw-tool-horizontal"') < _bar_html.index('id="draw-tool-segment"') and
         '>水平线</button>' in _bar_html and '>倾斜线</button>' in _bar_html and
-        'title="倾斜线：按住鼠标拖动画斜线"' in _bar_html and
+        'title="倾斜线：按住拖动画斜线，画完自动回到选择"' in _bar_html and
         '>线段</button>' not in _bar_html)
     rec("S13", "持久化健壮性：反序列化脏数据校验 + id 续号",
         all(x in js for x in ("function _drawDeserialize", "catch(e) { return []; }",
@@ -249,6 +253,30 @@ def static_checks():
         "DRAW_TOOLBAR_DRAG_MIN" in _arm_fn and
         "d.live = true;" in _drag_move)
 
+    # ── 2026-12-07 画线交互两批：单发范式 + Ctrl 多选批量删除 ──
+    _down_fn = fn_src(js, "_drawHandleDown")
+    _up_fn = fn_src(js, "_drawHandleUp")
+    _move_fn = fn_src(js, "_drawHandleMove")
+    _cancel_fn = fn_src(js, "_drawCancelGesture")
+    _del_fn = fn_src(js, "deleteSelectedDraw")
+    rec("S22", "单发范式：水平线/倾斜线落定即回选择模式并同步工具条",
+        "_drawMode = 'select';" in _down_fn and "_drawSyncToolbar();" in _down_fn and
+        "_drawMode = 'select';" in _up_fn and "_drawSyncToolbar();" in _up_fn)
+    rec("S23", "Ctrl 多选：toggle 语义 + 无主选中时升主选中 + 不启动拖动",
+        "let _drawSelMulti = [];" in js and
+        "if (hit && e.ctrlKey) {" in _down_fn and
+        "_drawSelMulti.pop() || null" in _down_fn and
+        "else _drawSelected = hit;" in _down_fn and
+        _down_fn.index("if (hit && e.ctrlKey)") < _down_fn.index("_drawDrag = {"))
+    rec("S24", "批量删除：主选中+多选一起删；点空白清整个选中集",
+        "[_drawSelected].concat(_drawSelMulti)" in _del_fn and
+        "_drawSelMulti = []; render();" in _down_fn)
+    rec("S25", "多选拖动：items 全量快照 + 循环移动 + 落锚/取消整组生效",
+        "items: items" in _down_fn and
+        "for (let k = 0; k < d.items.length; k++)" in _move_fn and
+        "for (let k = 0; k < items.length; k++) _drawReanchor(items[k].ln);" in _up_fn and
+        "for (let k = 0; k < d.items.length; k++)" in _cancel_fn)
+
 
 # ══════════════════ node 行为断言 ══════════════════
 FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxToX",
@@ -261,11 +289,14 @@ FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxT
        "_drawSerialize", "_drawDeserialize", "_drawNextIdFrom", "priceToY", "yToPrice"]
 
 PREAMBLE = r"""
-let _drawLines=[], _drawMode=null, _drawSelected=null, _drawDraft=null, _drawDrag=null;
+let _drawLines=[], _drawMode=null, _drawSelected=null, _drawSelMulti=[], _drawDraft=null, _drawDrag=null;
 let _drawGeom=null, _drawClickGuardArmed=false, _drawNextId=1, _drawDateMapCache=null;
 const DRAW_HIT_PX=6, DRAW_MIN_PX=4;
 let chartData=null, currentFreq='5m', _logScale=false, _isMirrorMode=false;
 const renderCalls=[]; function render(){ renderCalls.push(1); }
+// _drawSyncToolbar 桩：真函数走 DOM（桩 DOM 只有 draw-toolbar，btn-draw 等全 null），
+// 行为断言只关心「画完一条确实同步过工具条」，调用记录足够；接线由静态 S8/S18 覆盖。
+const _syncCalls=[]; function _drawSyncToolbar(){ _syncCalls.push(_drawMode); }
 // 持久化写入桩：抽取的真实函数（_drawHandleDown/Up、deleteSelectedDraw、
 // clearAllDraws）会调 _drawPersist；落盘行为由静态 S12 钩子断言覆盖，这里只吞调用。
 const persistCalls=[]; function _drawPersist(){ persistCalls.push(1); }
@@ -280,10 +311,10 @@ function mkChart(sym,klines){ return {meta:{symbol:sym||'IF2606',freq:'5m'},klin
 // 造 klines：日期锚点只关心 date（下标 = 数组下标，换窗口时整体平移）
 function mkDates(from,n){ const a=[];
   for(let i=0;i<n;i++){ a.push({date:'d'+String(from+i).padStart(3,'0')}); } return a; }
-function reset(){ _drawLines=[]; _drawMode='segment'; _drawSelected=null; _drawDraft=null;
+function reset(){ _drawLines=[]; _drawMode='segment'; _drawSelected=null; _drawSelMulti=[]; _drawDraft=null;
   _drawDrag=null; _drawGeom=G(0); _drawClickGuardArmed=false; _drawNextId=1;
   _drawDateMapCache=null; persistCalls.length=0;
-  chartData=mkChart(); currentFreq='5m'; renderCalls.length=0; _stroke.length=0; }
+  chartData=mkChart(); currentFreq='5m'; renderCalls.length=0; _stroke.length=0; _syncCalls.length=0; }
 const ev=(x,y,btn)=>({clientX:x,clientY:y,button:btn===undefined?0:btn,preventDefault(){}});
 const res=[];
 function check(no,actual,expected){
@@ -671,6 +702,104 @@ _pressHandle(900, 20);
 _fireDoc('mouseup', _mv(900, 20));
 check('B43k', _drawToolbarDragged, false);
 check('B43l', _dockWrites, 0);
+
+// ── B44 单发范式：画完一条自动回选择模式（2026-12-07 用户口径⑶）──
+// 画线是「单发」的：落定即回 select ⇒ 点空白只取消选中（红→橙），不再连环画新线；
+// 想再画必须重新点工具条按钮。点回线上仍可选中/拖动。
+reset(); _drawMode='horizontal';
+_drawHandleDown(ev(400,200));
+check('B44a',_drawMode,'select');
+check('B44b',_syncCalls.length>=1,true);
+check('B44c',_drawLines.length,1);
+check('B44d',_drawSelected.id,1);
+_drawClickGuardArmed=false;
+check('B44e',_drawHandleDown(ev(300,300)),false);   // 点空白：交回平移、取消选中
+check('B44f',_drawSelected,null);
+check('B44g',_drawLines.length,1);                  // 没有画出第二条
+check('B44h',_drawHandleDown(ev(400,200)),true);    // 点回线上仍可选中/拖动
+check('B44i',_drawSelected.id,1);
+
+// ── B45 单发范式：倾斜线落定即回选择；短草稿丢弃不切模式 ──
+reset(); _drawMode='segment';
+_drawHandleDown(ev(200,200));
+_drawHandleMove(ev(520,160));
+_drawHandleUp(ev(520,160));
+check('B45a',_drawMode,'select');
+check('B45b',_drawLines.length,1);
+check('B45c',_drawHandleDown(ev(10,380)),false);
+check('B45d',_drawLines.length,1);
+reset(); _drawMode='segment';
+_drawHandleDown(ev(200,200));
+_drawHandleMove(ev(201,200));
+_drawHandleUp(ev(201,200));
+check('B45e',_drawLines.length,0);
+check('B45f',_drawMode,'segment');                  // 误触可原地重画
+
+// ── B46 Ctrl 多选开关 + 批量删除 ──
+const evc=(x,y)=>({clientX:x,clientY:y,button:0,ctrlKey:true,preventDefault(){}});
+const _press=(x,y)=>{ _drawHandleDown(ev(x,y)); _drawHandleUp(ev(x,y)); };
+const _pressC=(x,y)=>{ _drawHandleDown(evc(x,y)); _drawHandleUp(evc(x,y)); };
+reset();
+_drawLines.push({id:1,key:'IF2606|5m',type:'horizontal',py:3500});
+_drawLines.push({id:2,key:'IF2606|5m',type:'horizontal',py:3300});
+_drawLines.push({id:3,key:'IF2606|5m',type:'horizontal',py:3100});
+_drawMode='select';
+_press(400,200);                                    // 单选 A(id1)
+check('B46a',[_drawSelected.id,_drawSelMulti.length],[1,0]);
+_pressC(400,280);                                   // Ctrl+点击 B(id2) → 入组
+check('B46b',_drawSelMulti.map(l=>l.id),[2]);
+_pressC(400,360);                                   // Ctrl+点击 C(id3) → 入组
+check('B46c',_drawSelMulti.map(l=>l.id),[2,3]);
+_pressC(400,280);                                   // 再点 B → 出组
+check('B46d',_drawSelMulti.map(l=>l.id),[3]);
+deleteSelectedDraw();
+check('B46e',_drawLines.map(l=>l.id),[2]);          // 主选中 A + 组内 C 一起删
+check('B46f',[_drawSelected,_drawSelMulti.length],[null,0]);
+
+// ── B47 Ctrl 点击：无主选中时升为主选中；再点取消；不启动拖动 ──
+reset();
+_drawLines.push({id:1,key:'IF2606|5m',type:'segment',gx0:2,py0:3500,gx1:6,py1:3600});
+_drawMode='select';
+check('B47a',_drawHandleDown(evc(360,180)),true);
+check('B47b',_drawDrag,null);
+check('B47c',_drawSelected.id,1);
+check('B47d',_drawHandleDown(evc(360,180)),true);
+check('B47e',[_drawSelected,_drawSelMulti.length],[null,0]);
+
+// ── B48 多选集整体拖动：起拖快照含全部选中，移动/落盘/回滚整组生效 ──
+reset();
+_drawLines.push({id:1,key:'IF2606|5m',type:'segment',gx0:2,py0:3500,gx1:6,py1:3600});
+_drawLines.push({id:2,key:'IF2606|5m',type:'segment',gx0:2,py0:3300,gx1:6,py1:3400});
+_drawMode='select';
+_press(360,180);                                    // 选线1（中点 y=200）
+_pressC(360,260);                                   // Ctrl 选线2（中点 y≈260）
+check('B48a',[_drawSelected.id,_drawSelMulti.map(l=>l.id)],[1,[2]]);
+check('B48b',_drawHandleDown(ev(360,180)),true);    // 按线1起拖：整组快照
+check('B48c',_drawDrag.items.length,2);
+_drawHandleMove(ev(440,180));                       // x+80 ⇒ gx+1，y 不变
+_drawHandleUp(ev(440,180));
+check('B48d',[_drawLines[0].gx0,_drawLines[0].gx1],[3,7]);
+check('B48e',[_drawLines[1].gx0,_drawLines[1].gx1],[3,7]);
+check('B48f',_drawLines[1].py1,3400);
+check('B48g',persistCalls.length,2);                // 单选落定1笔 + 整组拖动1笔
+_drawLines.push({id:3,key:'IF2606|5m',type:'horizontal',py:3100});   // y=360
+_press(400,360);                                    // 点未选中的线3 = 单选语义：清多选
+check('B48h',[_drawSelected.id,_drawSelMulti.length],[3,0]);
+_press(10,380);                                     // 点空白：整个选中集清空
+check('B48i',[_drawSelected,_drawSelMulti.length],[null,0]);
+// 拖动被取消 ⇒ 整组回滚、不落盘
+reset();
+_drawLines.push({id:1,key:'IF2606|5m',type:'segment',gx0:2,py0:3500,gx1:6,py1:3600});
+_drawLines.push({id:2,key:'IF2606|5m',type:'segment',gx0:2,py0:3300,gx1:6,py1:3400});
+_drawMode='select';
+_press(360,180);
+_pressC(360,260);
+_drawHandleDown(ev(360,180));
+_drawHandleMove(ev(440,180));
+_drawCancelGesture();
+check('B48j',_drawLines[0].gx0,2);
+check('B48k',_drawLines[1].gx0,2);
+check('B48l',persistCalls.length,1);                // 只有前面单选落定那一笔
 
 console.log(JSON.stringify(res));
 """

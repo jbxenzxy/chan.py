@@ -249,6 +249,7 @@
         let _drawLines = [];          // [{id,key,type,gx0,py0,gx1,py1,t0,t1} | {id,key,type,py}]
         let _drawMode = null;         // null=工具条关闭 | select | segment | horizontal
         let _drawSelected = null;     // 选中的线对象（引用，只在当前图有效）
+        let _drawSelMulti = [];       // Ctrl 多选的其余线（与 _drawSelected 合起来 = 全部选中）
         let _drawDraft = null;        // 绘制中的草稿线（只有倾斜线会建草稿）
         let _drawDrag = null;         // 拖动中的 {ln, g, startGx, startPy, orig}
         let _drawGeom = null;         // 渲染登记的换算真值（含 globalStart）
@@ -5111,9 +5112,16 @@
         // 选中态只在「当前图」有意义：切标的/换周期后残留的旧引用必须作废，
         // 否则 Del / 删除按钮会删掉画面上根本看不见的另一张图的线（无任何反馈）。
         function _drawPruneSelection() {
-            if (!_drawSelected) return null;
-            if (_drawSelected.key !== _drawCurrentKey() ||
-                _drawLines.indexOf(_drawSelected) < 0) _drawSelected = null;
+            const key = _drawCurrentKey();
+            if (_drawSelected && (_drawSelected.key !== key ||
+                _drawLines.indexOf(_drawSelected) < 0)) _drawSelected = null;
+            // Ctrl 多选同样只对当前图有效：残留引用一并作废（不删看不见的线）
+            if (_drawSelMulti.length) {
+                _drawSelMulti = _drawSelMulti.filter(function(l) {
+                    return l !== _drawSelected && l.key === key &&
+                           _drawLines.indexOf(l) >= 0;
+                });
+            }
             return _drawSelected;
         }
 
@@ -5221,7 +5229,7 @@
             const lines = _drawVisibleLines();
             for (let i = 0; i < lines.length; i++) {
                 const ln = lines[i];
-                const sel = (_drawSelected === ln);
+                const sel = (_drawSelected === ln) || (_drawSelMulti.indexOf(ln) >= 0);
                 ctx.strokeStyle = sel ? '#ff5252' : '#ffd54f';
                 ctx.lineWidth = sel ? 2 : 1.4;
                 ctx.setLineDash([]);
@@ -5276,33 +5284,63 @@
             if (pos.x < g.area.x || pos.x > g.area.x + g.area.w ||
                 pos.y < g.area.y || pos.y > g.area.y + g.area.h) return false;
             const hit = drawHitTest(pos.x, pos.y, g);
+            if (hit && e.ctrlKey) {
+                // Ctrl+点击：多选开关（再点一次取消），纯选择手势 —— 不启动拖动。
+                // 不变式：_drawSelMulti 非空 ⇒ _drawSelected 非空（Del 键只看主选中）。
+                if (hit === _drawSelected) {
+                    // 主选中退位：多选里最后一条升为主选中（组空则整体取消）
+                    _drawSelected = _drawSelMulti.pop() || null;
+                } else {
+                    const i = _drawSelMulti.indexOf(hit);
+                    if (i >= 0) _drawSelMulti.splice(i, 1);
+                    else if (_drawSelected) _drawSelMulti.push(hit);
+                    else _drawSelected = hit;   // 无主选中时 Ctrl+点击 = 升为主选中
+                }
+                _drawClickGuardArmed = true;
+                render();
+                return true;
+            }
             if (hit) {
                 // 选中并准备整体移动：记录按下时的数据坐标与原线快照。
+                // 命中的线不在选中集里 ⇒ 单选语义（清掉 Ctrl 多选）；已在集里
+                // （含整组再按）⇒ 保留整组，拖动带着全部选中一起走。
                 // 先把日期锚点兑现成当前下标 ⇒ 拖动基准 = 看得见的位置。
-                _drawSelected = hit;
-                _drawMaterialize(hit);
+                if (hit !== _drawSelected && _drawSelMulti.indexOf(hit) < 0) {
+                    _drawSelected = hit;
+                    _drawSelMulti = [];
+                }
+                const selLines = [_drawSelected].concat(_drawSelMulti);
+                const items = selLines.map(function(ln) {
+                    _drawMaterialize(ln);
+                    return { ln: ln, orig: (ln.type === 'horizontal')
+                        ? { py: ln.py }
+                        : { gx0: ln.gx0, py0: ln.py0, gx1: ln.gx1, py1: ln.py1,
+                            t0: ln.t0, t1: ln.t1 } };
+                });
                 _drawDrag = {
                     ln: hit,
+                    items: items,
                     g: { area: g.area, priceRange: g.priceRange, barStep: g.barStep,
                          subPixelOffset: g.subPixelOffset, globalStart: g.globalStart },
                     startGx: drawXToGlobalIdx(pos.x, g),
-                    startPy: yToPrice(pos.y, g.area, g.priceRange),
-                    orig: (hit.type === 'horizontal')
-                        ? { py: hit.py }
-                        : { gx0: hit.gx0, py0: hit.py0, gx1: hit.gx1, py1: hit.py1,
-                            t0: hit.t0, t1: hit.t1 }
+                    startPy: yToPrice(pos.y, g.area, g.priceRange)
                 };
                 _drawClickGuardArmed = true;
                 render();
                 return true;
             }
             if (_drawMode === 'horizontal') {
-                // 水平线：单击生成（同花顺范式）
+                // 水平线：单击生成（同花顺范式）。
+                // 单发范式（2026-12-07 用户口径⑶）：落定即回选择模式 —— 之后点
+                // 空白只取消选中（红→橙），不再连环画新线；再画须重选工具条按钮。
                 const py = yToPrice(pos.y, g.area, g.priceRange);
                 const ln = { id: _drawNextId++, key: _drawCurrentKey(), type: 'horizontal', py: py };
                 _drawLines.push(ln);
                 _drawPersist();
                 _drawSelected = ln;
+                _drawSelMulti = [];
+                _drawMode = 'select';
+                _drawSyncToolbar();
                 _drawClickGuardArmed = true;
                 render();
                 return true;
@@ -5317,9 +5355,13 @@
                 render();
                 return true;
             }
-            // select 模式点空白：取消选中并立刻重绘（否则红框会留在画布上直到
-            // 下一次渲染），然后交回默认手势（平移/复制 K 线）
-            if (_drawSelected) { _drawSelected = null; render(); }
+            // select 模式点空白：取消选中（红→橙）并立刻重绘（否则红框会留在
+            // 画布上直到下一次渲染）。Ctrl+点空白只清选中、消费事件 —— 不交回
+            // 默认手势，否则会误触「Ctrl+点击 = 区间选择」；普通点空白交回平移。
+            if (_drawSelected || _drawSelMulti.length) {
+                _drawSelected = null; _drawSelMulti = []; render();
+            }
+            if (e.ctrlKey) return true;
             return false;
         }
 
@@ -5330,11 +5372,15 @@
                 const d = _drawDrag, g = d.g;
                 const dGx = drawXToGlobalIdx(pos.x, g) - d.startGx;
                 const dPy = yToPrice(pos.y, g.area, g.priceRange) - d.startPy;
-                if (d.ln.type === 'horizontal') {
-                    d.ln.py = d.orig.py + dPy;
-                } else {
-                    d.ln.gx0 = d.orig.gx0 + dGx; d.ln.gx1 = d.orig.gx1 + dGx;
-                    d.ln.py0 = d.orig.py0 + dPy; d.ln.py1 = d.orig.py1 + dPy;
+                // Ctrl 多选 ⇒ 整个选中集一起移动（items 为按下时的全量快照）
+                for (let k = 0; k < d.items.length; k++) {
+                    const ln = d.items[k].ln, o = d.items[k].orig;
+                    if (ln.type === 'horizontal') {
+                        ln.py = o.py + dPy;
+                    } else {
+                        ln.gx0 = o.gx0 + dGx; ln.gx1 = o.gx1 + dGx;
+                        ln.py0 = o.py0 + dPy; ln.py1 = o.py1 + dPy;
+                    }
                 }
                 return true;
             }
@@ -5351,9 +5397,10 @@
             if (_drawDrag) {
                 // 拖动就地改了 gx ⇒ 按落定位置重写日期锚点，再落盘（否则下次换窗口
                 // 会按旧日期跳回按下前的位置）。持久化与锚点一起更新，不留半截状态。
-                const ln = _drawDrag.ln;
+                // Ctrl 多选 ⇒ 整组一起落锚。
+                const items = _drawDrag.items;
                 _drawDrag = null;
-                _drawReanchor(ln);
+                for (let k = 0; k < items.length; k++) _drawReanchor(items[k].ln);
                 _drawPersist();
                 render();
                 return true;
@@ -5371,6 +5418,9 @@
                     _drawLines.push(ln);
                     _drawPersist();
                     _drawSelected = ln;
+                    _drawSelMulti = [];
+                    _drawMode = 'select';   // 单发范式（同水平线）：落定即回选择模式
+                    _drawSyncToolbar();
                 }
             }
             render();
@@ -5382,14 +5432,17 @@
         // 看着移了、重启回到原位」这种半截状态；回滚即本次拖动作废，故不落盘。
         function _drawCancelGesture() {
             const d = _drawDrag;
-            if (d && d.ln && d.orig) {
-                const ln = d.ln, o = d.orig;
-                if (ln.type === 'horizontal') {
-                    ln.py = o.py;
-                } else {
-                    ln.gx0 = o.gx0; ln.py0 = o.py0; ln.gx1 = o.gx1; ln.py1 = o.py1;
-                    if (o.t0) ln.t0 = o.t0; else delete ln.t0;
-                    if (o.t1) ln.t1 = o.t1; else delete ln.t1;
+            if (d && d.items) {
+                // Ctrl 多选 ⇒ 逐条回滚到按下时的快照（移动是整组的，回滚也是）
+                for (let k = 0; k < d.items.length; k++) {
+                    const ln = d.items[k].ln, o = d.items[k].orig;
+                    if (ln.type === 'horizontal') {
+                        ln.py = o.py;
+                    } else {
+                        ln.gx0 = o.gx0; ln.py0 = o.py0; ln.gx1 = o.gx1; ln.py1 = o.py1;
+                        if (o.t0) ln.t0 = o.t0; else delete ln.t0;
+                        if (o.t1) ln.t1 = o.t1; else delete ln.t1;
+                    }
                 }
             }
             _drawDraft = null;
@@ -5460,6 +5513,7 @@
             if (_drawMode) {
                 _drawMode = null;
                 _drawSelected = null;
+                _drawSelMulti = [];
                 _drawCancelGesture();
             } else {
                 _drawMode = 'select';
@@ -5473,17 +5527,25 @@
         window.setDrawMode = function(mode) {
             _drawMode = mode;
             _drawCancelGesture();
+            _drawSelMulti = [];   // 换工具 = 离开选择语境，Ctrl 多选集作废
             _drawSyncToolbar();
             render();
         };
 
         function deleteSelectedDraw() {
-            // 跨图残留选中：切标的/换周期后 _drawSelected 可能仍指向别的图
-            // ⇒ 先作废，绝不删画面外那条看不见的线（删了也没有任何反馈）
-            if (!_drawPruneSelection()) return;
-            const idx = _drawLines.indexOf(_drawSelected);
-            if (idx >= 0) { _drawLines.splice(idx, 1); _drawPersist(); }
+            // 跨图残留选中：切标的/换周期后主选中/Ctrl 多选可能仍指向别的图
+            // ⇒ 先统一作废，绝不删画面外那条看不见的线（删了也没有任何反馈）
+            _drawPruneSelection();
+            const victims = _drawSelected ? [_drawSelected].concat(_drawSelMulti) : [];
+            if (!victims.length) return;
+            let removed = 0;
+            for (let i = 0; i < victims.length; i++) {
+                const idx = _drawLines.indexOf(victims[i]);
+                if (idx >= 0) { _drawLines.splice(idx, 1); removed++; }
+            }
             _drawSelected = null;
+            _drawSelMulti = [];
+            if (removed) _drawPersist();
             render();
         }
         window.deleteSelectedDraw = deleteSelectedDraw;
@@ -5493,6 +5555,7 @@
             _drawLines = _drawLines.filter(function(l) { return l.key !== key; });
             _drawPersist();
             _drawSelected = null;
+            _drawSelMulti = [];
             _drawCancelGesture();
             render();
         }

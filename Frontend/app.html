@@ -157,12 +157,12 @@
              移动，按 Del 键或点「删除」移除。 -->
         <div class="draw-toolbar" id="draw-toolbar" style="display:none">
             <span class="draw-toolbar-label" id="draw-toolbar-handle" title="按住这里拖动工具条">画线</span>
-            <button class="draw-tool draw-tool-icon" id="draw-tool-select" onclick="setDrawMode('select')" title="选择：点选已画线后拖动移动、按 Del 删除" aria-label="选择">
+            <button class="draw-tool draw-tool-icon" id="draw-tool-select" onclick="setDrawMode('select')" title="选择：点选拖动移动；Ctrl+点击多选，删除/Del 可批量删" aria-label="选择">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 2h2v9h9v2h-9v9h-2v-9H2v-2h9V2z"></path></svg>
             </button>
             <span class="draw-toolbar-sep"></span>
-            <button class="draw-tool" id="draw-tool-horizontal" onclick="setDrawMode('horizontal')" title="水平线：在图上单击画一条水平线">水平线</button>
-            <button class="draw-tool" id="draw-tool-segment" onclick="setDrawMode('segment')" title="倾斜线：按住鼠标拖动画斜线">倾斜线</button>
+            <button class="draw-tool" id="draw-tool-horizontal" onclick="setDrawMode('horizontal')" title="水平线：单击画一条，画完自动回到选择">水平线</button>
+            <button class="draw-tool" id="draw-tool-segment" onclick="setDrawMode('segment')" title="倾斜线：按住拖动画斜线，画完自动回到选择">倾斜线</button>
             <span class="draw-toolbar-sep"></span>
             <button class="draw-tool draw-tool-danger" id="draw-tool-delete" onclick="deleteSelectedDraw()" title="删除选中的画线（也可按 Del 键）">删除</button>
             <button class="draw-tool draw-tool-danger" id="draw-tool-clear" onclick="clearAllDraws()" title="清空当前图的所有画线">清空</button>
