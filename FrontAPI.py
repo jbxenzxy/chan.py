@@ -577,7 +577,7 @@ async def api_energy_read():
     return _json_response(result)
 
 
-# ── 路由 — PE/PB Band（个股 + 指数）────────────────────────────────────
+# ── 路由 — PE/PB Band（A 股个股 + 港股个股 + A 股指数）────────────────
 
 @router.get("/api/pepb/read")
 async def api_pepb_read(
@@ -588,12 +588,13 @@ async def api_pepb_read(
 ):
     """获取 PE-Band / PB-Band 数据（orch.call_pepb）
 
-    两条取数链：A 股个股走 eltdx 7615 F10 估值序列（PE-TTM / PB-MRQ，日频）
-    + 7709 日线**不复权**收盘；A 股指数走中证指数公司 perf 接口（官方滚动
-    PE + 点位，**同源同日**，只有 PE、无 PB 日频）。
+    三条取数链：A 股个股走 eltdx 7615 F10 估值序列（PE-TTM / PB-MRQ，日频）
+    + 7709 日线**不复权**收盘；港股个股走同一网关的港股 band 入口（PE-TTM /
+    PB(年报)，收盘与估值同源同日，一个请求给全 10Y）；A 股指数走中证指数公司
+    perf 接口（官方滚动 PE + 点位，**同源同日**，只有 PE、无 PB 日频）。
     market/code 取自页面标的 meta；指数由后端按 is_index（页面级 SSOT）分流，
-    深证系/国证系/板块指数与「指数要 PB」都在取数前给可解释的拒绝文案
-    （前端只灰港股，不复制指数族群规则）。
+    深证系/国证系/板块指数、港股指数与「指数要 PB」都在取数前给可解释的拒绝
+    文案（前端只灰港股指数，不复制指数族群规则）。
     """
     if not market or not code:
         raise HTTPException(status_code=400, detail="参数错误: market/code 不能为空")

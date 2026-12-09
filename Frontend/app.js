@@ -5936,9 +5936,9 @@
         function dataBtnAvailability(isFutures) {
             var fut = (typeof isFutures === "boolean") ? isFutures : isFuturesMode();
             var stock = !!(chartData && chartData.meta) && !fut;
-            // PE/PB Band 对个股与 A 股指数都可用（v1.6 起不再按 is_index 灰化）：
-            // 个股走 eltdx 估值序列，中证/上证/北证50 族走中证官网（只有 PE）。
-            // 判据是后端下发的 meta.is_index / 返回体的 pb_available
+            // PE/PB Band 对个股（A 股 / 港股）与 A 股指数都可用（v1.6 起不再按
+            // is_index 灰化，v1.7 起放开港股个股）：三条取数链见下面第二段。
+            // 判据是后端下发的 meta.is_index / meta.market / 返回体的 pb_available
             // （页面级 SSOT = App.AppUtils.is_index），前端不复制判定规则。
             // 与 panels 的差别：本按钮**不要求日K** —— 数据本身是固定窗口
             // （10Y 日频）的估值序列，跟当前看的是哪根周期无关。
@@ -5947,15 +5947,21 @@
             // PE/PB Band 从 v1.6 起**不再按 is_index 灰化**：中证/上证/北证50 族指数
             // 有官方 PE 日频（后端走中证官网），只有深证系/国证系/板块指数没有源。
             // 那是「族群级」判定，SSOT 在 App.AppPEPB._index_pe_source —— 前端**不复制**，
-            // 由后端给族级拒绝文案，面板里显示。这里只灰掉整个没有估值源的港股。
+            // 由后端给族级拒绝文案，面板里显示。
+            // 港股从 v1.7 起**个股也开**（后端走 7615 F10 港股 band 入口，一票一次
+            // 请求、10Y 日频）；仍灰的只有港股**指数**（恒生系没有日频估值源，
+            // 后端 `call_pepb` 也直接拒绝）。判据只组合 meta 的两个字段，不认代码段。
             // 与 panels 的差别仍然成立：本按钮**不要求日K**（数据是固定窗口的日频
             // 估值序列，跟当前看的是哪根 K 线周期无关）。
             return { scan: stock, panels: stock && currentFreq === "d",
-                     pepb: stock && market !== "hk", is_index: isIndex };
+                     pepb: stock && !(market === "hk" && isIndex), is_index: isIndex };
         }
 
         function syncDataBtnState(isFutures) {
             var av = dataBtnAvailability(isFutures);
+            // 标题文案要按市场分叉（港股 / A 股 / 指数三套措辞），这里单取一次；
+            // 可用性判据仍在 dataBtnAvailability 里，别把两处合成一份。
+            var market = (chartData && chartData.meta && chartData.meta.market) || "";
             var scan = document.getElementById("btn-scan");
             if (scan) {
                 // 扫描进行中（含「正在中断」）由扫描流程自己管这个按钮，此处不抢
@@ -5977,17 +5983,21 @@
                 margin.title = av.panels ? "两融余额（全A股沪深北三市）"
                                          : "两融余额（仅股票日K可用）";
             }
-            // 「PE/PB BAND」的可用性：A 股个股与 A 股指数都开（数据是日频估值序列，
-            // 面板内可选 5Y / 10Y，默认 10Y，与当前 K 线周期无关）；港股灰化
-            // （没有任何估值源）。指数族群的差异（深证/国证/板块无源、指数无 PB）
-            // 由后端给明确文案 + 面板内 PB 签置灰，前端不推一遍规则。
+            // 「PE/PB BAND」的可用性：个股（A 股 / 港股）与 A 股指数都开（数据是
+            // 日频估值序列，面板内可选 5Y / 10Y，默认 10Y，与当前 K 线周期无关）；
+            // 港股指数灰化（恒生系没有任何日频估值源）。指数族群的差异（深证/国证/
+            // 板块无源、指数无 PB）由后端给明确文案 + 面板内 PB 签置灰，前端不推一遍规则。
             var pepb = document.getElementById("btn-pepb");
             if (pepb) {
                 pepb.disabled = !av.pepb;
                 pepb.title = av.pepb
                     ? (av.is_index ? "PE-Band（指数 · 日频，中证/上证/北证50 有官方 PE；官方无 PB）"
-                                   : "PE/PB Band（个股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）")
-                    : "PE/PB Band（仅 A 股可用，港股 / 期货不支持）";
+                                   : (market === "hk"
+                                      ? "PE/PB Band（港股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"
+                                      : "PE/PB Band（个股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"))
+                    : (market === "hk"
+                       ? "PE/PB Band（港股指数没有日频估值源，暂不支持）"
+                       : "PE/PB Band（期货页 / 无图表时不可用）");
             }
             // 不可用即关面板：否则切到指数 / 期货后，面板会留着上一只个股的曲线
             if (!av.pepb && typeof closePepbPanel === "function") closePepbPanel();
@@ -10789,9 +10799,13 @@
 
 // ══════════════════════════════════════════════════════════════════
         // [COMPONENT] PepbPanel —— PE-Band / PB-Band 面板（右上角「PE/PB BAND」按钮）
-        // 数据源：eltdx 7615 F10 估值序列（PE-TTM / PB-MRQ，日频，窗口上限 10Y）
-        // + 7709 日线**不复权**收盘。后端 /api/pepb/read 已算好隐含分母
-        // （denom = close / value），前端只把它乘上 5 档倍数画带线。
+        // 数据源三条链（都日频、窗口上限 10Y）：
+        //   · A 股个股：eltdx 7615 F10 估值序列（PE-TTM / PB-MRQ）+ 7709 日线不复权收盘；
+        //   · 港股个股：F10 港股 band 入口一次取全（收盘与估值同源同日，PB = 年报净资产，
+        //     切换签文案与图注都按后端下发的 pb_label 走）；
+        //   · A 股指数：中证官网官方滚动 PE + 点位（**只有 PE**，PB 签置灰）。
+        // 后端 /api/pepb/read 已算好隐含分母（denom = close / value），前端只把它
+        // 乘上 5 档倍数画带线。
         //
         // 口径要点（写在渲染旁边是因为图上会看到台阶与断点，必须能追溯）：
         //   · 带线 = 倍数 × 隐含分母；倍数按 Wind PE-Band 口径取（E=区间最低、
@@ -11168,17 +11182,35 @@
 
             // ── 底部口径注：图上的台阶/断点必须能追溯 ──
             if (note) {
-                var denomLabel = isPe ? "EPS(TTM)" : "BPS(MRQ)";
+                var isHk = (data.source === "tdxhk");
+                // PB 的口径标签由后端下发（`pb_label`）：A 股 = PB(MRQ)、港股 =
+                // PB(年报)（分母是年报净资产，实测腾讯只在 3~4 月跳一次）。
+                // 切换签跟着改，免得「港股看 PB、标签却写着 MRQ」；PB 签文案的
+                // 唯一事实源在 AppPEPB._KIND_LABEL / _HK_KIND_LABEL。
+                var pbTab = document.getElementById("pepb-tab-pb");
+                if (pbTab && data.pb_label) {
+                    pbTab.textContent = data.pb_label;
+                    // 置灰态（指数）的 title 是「为什么不能用」，不能被这里覆盖
+                    if (!pbTab.disabled) {
+                        pbTab.title = "PB-Band（" + data.pb_label + "：分母与台阶见底部图注）";
+                    }
+                }
+                var denomLabel = isPe ? "EPS(TTM)" : (isHk ? "BPS(年报)" : "BPS(MRQ)");
                 // 括号里也必须按 PE / PB 分口径，不能一句话套两个指标：
                 //   PE 对应 Wind「财务匹配规则」下拉的 TTM 档（滚动 12 个月净利润）；
                 //   PB 的分母是**最新报告期净资产（MRQ）**—— 把 PB 写成「= TTM」是
                 //   错的：TTM 是流量、MRQ 是时点存量，两者不是同一件事（曾写错过）。
-                var caliber = isPe ? "Wind 财务匹配规则 = TTM，非盈利预测"
-                                   : "分母 = 最新报告期净资产 MRQ，非盈利预测";
+                //   港股的 PB 分母是**年报**净资产，既不套 Wind 也不写 MRQ。
+                var caliber = isPe
+                    ? (isHk ? "分母 = 滚动 12 个月净利润（TTM），非盈利预测"
+                            : "Wind 财务匹配规则 = TTM，非盈利预测")
+                    : (isHk ? "分母 = 最新年报每股净资产，非盈利预测"
+                            : "分母 = 最新报告期净资产 MRQ，非盈利预测");
                 var idx = (data.is_index === true);
                 // 指数与个股只在「分子分母从哪来」上不同 —— 图注也必须分叉：
                 // 指数用官方点位（与官方 PE 同源同日），且**没有**报告期台阶。
-                var priceLabel = idx ? "价格 = 官方点位" : "价格 = 不复权收盘";
+                var priceLabel = idx ? "价格 = 官方点位"
+                                     : (isHk ? "价格 = 港股不复权收盘" : "价格 = 不复权收盘");
                 // 数据不足窗口：按全部显示，但必须写明「请求多久 / 实际多久」，
                 // 否则用户会以为图上就是满 10 年（次新股 688981 只有 6.4 年、
                 // 科创50 官方 PE 从 2020-07 起、北证50 从 2022-11 起）。
@@ -11195,7 +11227,8 @@
                     + " · " + priceLabel
                     + " · 带线 = 隐含" + denomLabel + "(" + fmtV(stats.current_denom) + ") × 5 档倍数（区间最低起、以区间中位数为中线、五档等距）"
                     + (idx ? " · 指数 PE = 中证指数公司官方加权滚动市盈率（点位与估值同源同日）"
-                           : " · 台阶来自报告期期末切换分母（数据源口径，非披露日；未平滑）");
+                           : (isHk ? " · 台阶来自数据源按报告期切换分母（未平滑）"
+                                   : " · 台阶来自报告期期末切换分母（数据源口径，非披露日；未平滑）"));
                 // 剔除项单独渲染成红色：它是「图上为什么有个洞」的唯一解释，
                 // 混在灰色正文里会被跳过。两段都用 textContent（不用 innerHTML），
                 // 内容只有后端算出的整数天数，不存在注入面。

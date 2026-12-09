@@ -1,20 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-App/AppPEPB.py —— PE/PB Band 功能域（个股 + 中证系指数）
+App/AppPEPB.py —— PE/PB Band 功能域（A 股个股 + 港股个股 + 中证系指数）
 =========================================================================
-点击页面右上角「PE/PB BAND」按钮后的操作：对**当前页面的 A 股标的**取
-近 10 年日频估值序列 + 同日收盘价/点位，反算隐含分母，画出 PE-Band / PB-Band。
+点击页面右上角「PE/PB BAND」按钮后的操作：对**当前页面的标的**取近 10 年
+日频估值序列 + 同日收盘价/点位，反算隐含分母，画出 PE-Band / PB-Band。
 
-两类标的、两条取数链，画法与统计完全共用：
-  - **个股**（sh/sz/bj 的 6 位股票代码）：估值走 eltdx 7615 F10、价格走 eltdx
-    7709 日线；PE(TTM) 与 PB(MRQ) **都有**日频历史。
+三类标的、三条取数链，画法与统计完全共用：
+  - **A 股个股**（sh/sz/bj 的 6 位股票代码）：估值走 eltdx 7615 F10、价格走
+    eltdx 7709 日线；PE(TTM) 与 PB(MRQ) **都有**日频历史。
+  - **港股个股**（hk + 4/5 位数字代码，如 hk00700）：走 7615 F10 的港股
+    「深度分析·PE/PB band」入口（page2 网关），**一个请求就返回整条序列**
+    （日期 / 不复权收盘 / 估值），分子分母同源同日 ⇒ 不另取日线、不按日期
+    对齐。PE(TTM) 与 PB(年报) 都有 10Y 日频（口径差异见「港股口径」一节）。
   - **指数**（中证/上证/北证50 族）：估值与点位都走中证指数公司官网
     `perf/index-perf`（同源同日，无需对齐）；**只有 PE（官方滚动市盈率）**，
     无 PB 日频 —— 指数版的 PB 签在面板里置灰、后端也直接拒绝（见 `call_pepb`）。
     深证系（sz 399xxx）与通达信板块指数（sh 88xxxx/99xxxx）无源，按族拒绝
     （见 `_index_pe_source`）。
 
-个股数据源（在线，无本地兜底）：
+A 股个股数据源（在线，无本地兜底）：
   - 估值序列：eltdx 7615 F10（TQLEX，HTTP POST），Entry ``HQServ.hq_nlp_gpsj``、
     ReqId ``200124``。**传输**走本模块的 `_KeepAliveValuation`（每线程一条长
     连接，报文与 `F10Client.stock_pepb_percentile` 逐字段一致，理由见该类的
@@ -24,6 +28,31 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股 + 中证系指数）
     ``N002`` 指标值；``t1`` 给区间统计 TotalNum / Min / Mid。
   - 价格：eltdx 7709 行情通道 `TdxClient.bars.get(period="day", adjust=None)`，
     **不复权**原始收盘价。
+
+港股个股数据源（在线，无本地兜底）：
+  - **一个请求拿全**：``CWServ.skef10_hk_sdfx_pepb_band``（page2 网关，与 A 股的
+    static 网关不是同一台）+ Params
+    ``["01", 5 位代码, 窗口, "PE"|"PB", "D"]``。每行 ``N001`` 日期
+    (YYYY-MM-DD)、``N002`` 收盘、``N009`` 估值；``N003`` 是服务端给的隐含分母，
+    ``N004``~``N008`` 是它自己算的五档带线（与本模块 `_band_mults` 逐位同解，
+    差别只在 PE 只给 4 位小数带来的 1e-4 级四舍五入）。**这五列不参与计算** ——
+    面板走自己的分档，港股与 A 股共用同一个口径；它们只用来核对「我们没把
+    分档改歪」（实测 00700 / 01109 的 10Y 档位与服务端逐位一致）。
+  - 参数是**字符串枚举**，不是数字：``hqzq`` 取 ``D``/``W``/``M``（日/周/月；
+    写成 ``0`` / ``"day"`` 不报错，只会静默退化成**只有末行**的响应 —— 实测
+    Count=1 且五档全等于收盘价），``sjfw`` 只认 1Y/3Y/5Y/10Y（其余值 -1005）。
+    这两个「填错不报错」的坑是本模块接港股时最容易踩的，别改成数字。
+  - 10Y 日频实测 2462 行、单次 0.55~1.7s，**不翻页**（`_PAGE_SIZE` /
+    `TotalNum` 那套翻页判停只服务 A 股接口）。
+
+## 港股口径（与 A 股的两处差异，别照抄）
+  - **PB 的分母是「最新年报」每股净资产，不是 MRQ**：港股 F10 的资产负债表本身
+    有季报（腾讯 2026-09-30 净资产 1639 亿元、06-30 1496 亿元），但 PB 序列的
+    分母从 2026-04 起一直停在年报值（140.5），下一次跳变要等 2027 年 3~4 月
+    ⇒ 标签只能写 ``PB(年报)``，套 A 股的 MRQ 会让图注与数据自相矛盾。
+  - **收盘与估值同一个响应** ⇒ 不存在「估值日缺收盘」这类剔除，``dropped``
+    只剩「PE ≤ 0（亏损期）」一种；整段亏损时服务端把 N004~N008 置 null，
+    本模块只用正 PE 样本分档，与 A 股同解。
 
 指数数据源（在线，无本地兜底）：
   - 一个请求同时给点位与估值：``GET perf/index-perf?indexCode=&startDate=&endDate=``，
@@ -127,10 +156,16 @@ App/AppPEPB.py —— PE/PB Band 功能域（个股 + 中证系指数）
 停牌前，不当「触底」报）、有效天数不足 ``_SCAN_MIN_DAYS``（次新股几个月的
 min/median 撑不起通道，样本越少越容易全员命中）。
 
+**港股不参与扫描**：面板拿的是 page2 的单票接口（一票一次请求、无翻页），而
+扫描要有全市场候选清单与网关级熔断（`AppScan` 的两道闸门只覆盖 A 股估值链）。
+把港股塞进来会让「全 A 股扫描」变成「A 股 + 港股混合批次」，耗时与失败面都
+不可控 —— 故 `pepb_scan_levels` 仍按「仅 A 股个股」拒绝，文案见该函数。
+
 ## 缓存
 模块级进程内 TTL 缓存（``_CACHE``，默认 300s、上限 8 条）：一次取数实测约
-1.3~1.9s（估值 3 页 + 日线一次），而面板会被「PE/PB 切换」「关掉再开」「切回
-同一只票」反复触发，不缓存会每次都阻塞一次网络往返。只存内存、**不落盘**，
+1.3~1.9s（A 股 = 估值 3 页 + 日线一次；港股 = 一个请求 0.55~1.7s），而面板会被
+「PE/PB 切换」「关掉再开」「切回同一只票」反复触发，不缓存会每次都阻塞一次
+网络往返。只存内存、**不落盘**，
 键含 (market, code, kind, window)；容量满即淘汰最旧（面板只服务当前一只票，
 8 条足够，且防止长期运行后无界增长）。
 
@@ -178,12 +213,26 @@ _BARS_TIMEOUT_SEC = 8.0
 
 # IPv4 解析结果缓存 TTL：网关换 IP 极少（换的是 DNS 记录），60s 内不重解析；
 # DNS 解析失败**不缓存**，下一只票立即重试，不让一次抖动把整轮扫描拖进域名
-# 回退路径。
-_F10_BASE_RESOLVE_TTL = 60.0
+# 回退路径。两个网关（A 股 static / 港股 page2）各一份缓存，TTL 共用这个值。
+_BASE_RESOLVE_TTL = 60.0
 _F10_BASE_V4 = {"at": 0.0, "url": None}
+_HK_BASE_V4 = {"at": 0.0, "url": None}
 
 # eltdx 仅服务 A 股个股（7709 的 Market 枚举只有 SZ/SH/BJ；港股 F10 另走 hk_*）
 _ELTDX_MARKETS = ("sh", "sz", "bj")
+
+# 港股个股：走 page2 网关的「深度分析·PE/PB band」入口，一个请求返回整条日频
+# 序列（收盘 + 估值同源同日），既不用翻页，也不用像 A 股那样另取日线做日期对齐。
+_HK_MARKETS = ("hk",)
+# 窗口 / 指标 / 周期的**线上取值是字符串枚举**，不是数字：``hqzq`` 填 "0" 或
+# "day" 不报错，只会静默退化成「只有末行」的响应（Count=1、五档全等于收盘价），
+# 面板看着「有数据但五条带线贴在一起」。改这三个常量前先在真网关验一遍
+# （实测记录见模块 docstring「港股个股数据源」）。
+_HK_TAB = {"pe": "PE", "pb": "PB"}
+_HK_PERIOD = "D"                       # D=日频 / W=周 / M=月
+# 港股口径标签：PB 的分母是**最新年报**每股净资产（实证见模块 docstring），
+# 不套 A 股的 MRQ —— 两处用同一个词，图注会与数据自相矛盾。
+_HK_KIND_LABEL = {"pe": "PE(TTM)", "pb": "PB(年报)"}
 
 # 指数市场白名单：比个股多一个 ds —— ds 段只有指数（中证扩展指数 932xxx 等），
 # 但 eltdx 的估值序列不认它，所以它不在上面的个股白名单里。
@@ -265,22 +314,22 @@ def _norm_date(raw) -> str:
     return s[:10].replace("/", "-")
 
 
-def _f10_base_url_v4():
-    """TQLEX base_url 的 **IPv4 直连**形式（默认值的 SSOT 仍是 eltdx）。
+def _ipv4_literal(url, cache):
+    """网关 URL → **IPv4 直连**形式（DNS 结果按 `_BASE_RESOLVE_TTL` 缓存）。
 
     `F10Client` 的 IPv4-first 只是**排序**：IPv4 连不上仍会按序试 IPv6 ——
-    本机无 IPv6 出口时，那段是恒 1×timeout 的白等，网关抖动时把单票最坏耗时
-    翻倍（12.5s/8s 的另一半）。这里在调用侧把域名解析成 IPv4 字面量，交给
-    `_KeepAliveValuation` 当长连接的 host，eltdx 包本体不动。解析失败
-    （DNS 挂 / 无 A 记录）回退域名形式且**不缓存失败**，不放大故障。
+    本机两边的 DNS 都把 IPv6 排在前面而 IPv6 恒不可达，那段就是 1×timeout 的
+    白等，网关抖动时把单票最坏耗时翻倍（A 股 12.5s/8s 的另一半）。这里在
+    **调用侧**把域名解析成 IPv4 字面量（实测 Host 头为 IP 时两个网关都照常
+    应答），eltdx 包本体不动。
+
+    解析失败（DNS 挂 / 无 A 记录）回退域名形式且**不缓存失败**：一次抖动不该
+    把后面所有请求锁进「每票多等 1×timeout」的路径。
     """
     now = time.time()
-    cached = _F10_BASE_V4["url"]
-    if cached and (now - _F10_BASE_V4["at"]) < _F10_BASE_RESOLVE_TTL:
+    cached = cache["url"]
+    if cached and (now - cache["at"]) < _BASE_RESOLVE_TTL:
         return cached
-    from eltdx.f10.client import DEFAULT_TQLEX_BASE_URL  # SSOT：默认值只此一处
-
-    url = DEFAULT_TQLEX_BASE_URL
     parts = urlsplit(url)
     try:
         infos = socket.getaddrinfo(parts.hostname, parts.port,
@@ -291,8 +340,30 @@ def _f10_base_url_v4():
         port = parts.port or (443 if parts.scheme == "https" else 80)
         url = urlunsplit((parts.scheme, "%s:%d" % (infos[0][4][0], port),
                           parts.path or "", "", ""))
-        _F10_BASE_V4.update(at=now, url=url)
+        cache.update(at=now, url=url)
     return url
+
+
+def _f10_base_url_v4():
+    """A 股 TQLEX base_url 的 IPv4 直连形式（默认值的 SSOT 仍是 eltdx）。
+
+    解析规则见 `_ipv4_literal`；这里只负责取 eltdx 的默认地址并交给
+    `_KeepAliveValuation` 当长连接的 host。
+    """
+    from eltdx.f10.client import DEFAULT_TQLEX_BASE_URL  # SSOT：默认值只此一处
+
+    return _ipv4_literal(DEFAULT_TQLEX_BASE_URL, _F10_BASE_V4)
+
+
+def _hk_base_url_v4():
+    """港股 F10（page2）base_url 的 IPv4 直连形式（同款理由，见 `_ipv4_literal`）。
+
+    与 A 股网关是两个域名、两份缓存：一个网关换 IP 不该让另一个网关的连接跟着
+    重建（`_KeepAliveValuation` 拿 A 股的地址做自己的 pin）。
+    """
+    from eltdx.f10.client import DEFAULT_MG_HK_BASE_URL  # SSOT：默认值只此一处
+
+    return _ipv4_literal(DEFAULT_MG_HK_BASE_URL, _HK_BASE_V4)
 
 
 def _is_retryable_transport(exc) -> bool:
@@ -596,6 +667,89 @@ def _fetch_close_map(symbol: str):
     return close_map
 
 
+# ── 港股取数（7615 F10 / page2）────────────────────────────────────────
+def _hk_client():
+    """港股 F10 客户端（**每次新建**：一个标的就一次请求，不需要长连接池）。
+
+    与 A 股 `_KeepAliveValuation` 的取舍不同 —— 那边是「5000 票 × 3 页」的乘法
+    （建连失败率被放大成「每轮必有几只票判死」），才值得维护每线程一条长连接；
+    面板这边一票一次请求、还有 300s 缓存，新建一条连接的代价（~0.03s）远小于
+    维护连接状态的复杂度。
+    """
+    from eltdx.f10.client import F10Client
+
+    return F10Client(timeout=_F10_TIMEOUT_SEC, mg_hk_base_url=_hk_base_url_v4())
+
+
+def _fetch_hk_series(code5: str, kind: str, window: str):
+    """港股 F10 **一次取全**日频序列 → [(YYYY-MM-DD, 收盘, 估值), ...]（升序）。
+
+    与 A 股的 `_fetch_valuation_series` 有两处结构性差异，别照搬：
+      · **不翻页**：一个请求就返回整条（10Y 实测 2462 行），没有 TotalNum 可对账，
+        也没有页边界重叠；
+      · **收盘与估值同源同日**：不需要 `_fetch_close_map`，也就不存在两源日期
+        对不齐导致的剔除。
+
+    页级重试沿用 `_VALUATION_RETRIES`（丢连接是同一个网关家族的老毛病）。
+    服务端 ``ErrorCode != 0``（实测代码不存在 → -1005「数据库执行失败」）在这里
+    收敛成领域异常，不留给调用方去猜「空序列 = 没这只票」。
+    """
+    client = _hk_client()
+    fetch = getattr(client, "hk_pepb_band", None)
+    if fetch is None:
+        # 旧版 eltdx 没有这个入口（本机实测 3.3.7 有；requirements 只卡 >=3.3.2）。
+        # 不接的话用户看到的是 500 + AttributeError，读不出「升级依赖」这件事。
+        raise DataFetchError(
+            "当前 eltdx 没有 hk_pepb_band（港股 PE/PB band）接口，请升级 eltdx 后重试")
+    resp = None
+    last = None
+    for attempt in range(1 + _VALUATION_RETRIES):
+        try:
+            resp = fetch(code5, sjfw=window, tab_value=_HK_TAB[kind],
+                         hqzq=_HK_PERIOD)
+        except Exception as exc:            # noqa: BLE001 —— 只收敛传输层，见下
+            if attempt >= _VALUATION_RETRIES or not _is_retryable_transport(exc):
+                raise
+            last = exc
+            time.sleep(_VALUATION_RETRY_BACKOFF_SEC)
+            continue
+        if attempt:
+            log.info("[PE/PB Band] 港股 %s 重试 %d 次后取到（首次: %s）",
+                     code5, attempt, last)
+        break
+    if resp is None:                        # pragma: no cover —— 循环必 break/raise
+        raise last
+    if getattr(resp, "error_code", 0):
+        raise DataFetchError(
+            f"港股估值网关拒绝（{code5}，ErrorCode={resp.error_code}）——"
+            f"代码不存在，或该股没有 {window} 的 {_HK_KIND_LABEL[kind]} 历史")
+    tables = list(getattr(resp, "result_sets", ()) or ())
+    rows = list(getattr(tables[0], "rows", ()) or ()) if tables else []
+
+    parsed = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        date_iso = _norm_date(row.get("N001"))
+        if len(date_iso) != 10:
+            continue
+        try:
+            close = float(row.get("N002"))
+            value = float(row.get("N009"))
+        except (TypeError, ValueError):
+            continue
+        parsed.append((date_iso, close, value))
+    # 服务端按日期**降序**给（首行是最新一天）：统一翻成升序再按日去重，
+    # 与 A 股链的 `_fetch_valuation_series` 同一条「升序 + 同日留最后一条」契约。
+    dedup = {}
+    for date_iso, close, value in parsed:
+        dedup[date_iso] = (close, value)
+    series = [(d, c, v) for d, (c, v) in sorted(dedup.items())]
+    if not series:
+        raise DataFetchError(f"港股估值序列为空（{code5}，{window}）")
+    return series
+
+
 def _index_pe_source(market: str, code: str):
     """A 股指数 → 官方 PE 日频可不可得（**族级判定，先于取数**）。
 
@@ -758,12 +912,16 @@ def _band_mults(values):
 def _finish_payload(market: str, code: str, kind: str, window: str,
                     dates, closes, values, denoms, dropped: int,
                     is_index: bool, source: str, dropped_reason: str,
-                    empty_error: str):
-    """两条取数链的公共收口：分档 + 统计 + 对外字段。
+                    empty_error: str, indicator=None, pb_label=None):
+    """三条取数链的公共收口：分档 + 统计 + 对外字段。
 
-    个股与指数只在「怎么拿到 dates/closes/values」上不同，画在图上之后完全一样
-    （同一个 ``_band_mults``、同一套 stats），所以收口必须只有一处 —— 分成两份
-    实现的话，日后改口径必然改漏一边。
+    个股（A 股 / 港股）与指数只在「怎么拿到 dates/closes/values」上不同，画在
+    图上之后完全一样（同一个 ``_band_mults``、同一套 stats），所以收口必须只有
+    一处 —— 分成三份实现的话，日后改口径必然改漏一边。
+
+    ``indicator`` / ``pb_label`` 是**口径标签的覆盖口**：A 股用 PE(TTM)/PB(MRQ)，
+    港股 PB 的分母是年报净资产 ⇒ 该链传 PB(年报)（实证见模块 docstring）。
+    不传时落回 `_KIND_LABEL`，即 A 股口径。
     """
     if not dates:
         raise DataFetchError(empty_error)
@@ -783,7 +941,10 @@ def _finish_payload(market: str, code: str, kind: str, window: str,
         "market": market,
         "code": code,
         "kind": kind,
-        "indicator": _KIND_LABEL[kind],
+        "indicator": indicator or _KIND_LABEL[kind],
+        # PB 签的口径标签（与当前 kind 无关）：前端切到 PB 时用它改写切换签，
+        # 免得「港股看 PB 却写着 MRQ」—— 分母到底是什么，只有后端知道。
+        "pb_label": pb_label or _KIND_LABEL["pb"],
         "window": window,
         "frequency": "daily",
         # 标的类型 + 取数链 + 指数有没有 PB：前端图注按 is_index 分叉（价格=官方
@@ -886,29 +1047,64 @@ def _stock_series(code: str, symbol: str, kind: str, window: str):
             raise
         raise err from exc
 
+    dates, closes, values, denoms, n_no_close, n_non_pos = _join_series(
+        raw_series, close_map)
+    drop_info = {"raw": len(raw_series), "no_close": n_no_close,
+                 "non_pos": n_non_pos}
+    return (dates, closes, values, denoms, n_no_close + n_non_pos,
+            raw_series[-1], drop_info)
+
+
+def _join_series(raw_series, close_map):
+    """估值序列 × 收盘映射 → 四条平行数组 + 两类剔除计数（**三条链共用**）。
+
+    A 股（估值 7615 + 日线 7709，两个源）与港股（同一响应自带收盘，``close_map``
+    由响应自己建）只是**收盘从哪来**不同；剔除判据、四舍五入位数、计数方式必须
+    只有一份 —— 否则同一只票在面板与扫描里会给出不同的隐含分母，而扫描的
+    「≤ D 线」判据正是建立在分母之上的。
+    """
     dates, closes, values, denoms = [], [], [], []
-    dropped = 0
     n_no_close = 0
     n_non_pos = 0
     for date_iso, value in raw_series:
         close = close_map.get(date_iso)
         if close is None or not math.isfinite(close) or close <= 0:
-            dropped += 1
             n_no_close += 1
             continue
         # 估值 ≤ 0：亏损期 PE 无意义（PB 极少为负，同样剔除）
         if not math.isfinite(value) or value <= 0:
-            dropped += 1
             n_non_pos += 1
             continue
         dates.append(date_iso)
         closes.append(round(close, 2))
         values.append(round(value, 4))
         denoms.append(round(close / value, 6))
+    return dates, closes, values, denoms, n_no_close, n_non_pos
 
-    drop_info = {"raw": len(raw_series), "no_close": n_no_close,
-                 "non_pos": n_non_pos}
-    return dates, closes, values, denoms, dropped, raw_series[-1], drop_info
+
+def _hk_series(code5: str, kind: str, window: str):
+    """港股：一次取数 → 与 `_stock_series` **同形的 7 元组**（面板与统计共用）。
+
+    收盘就在同一条响应里，所以 ``close_map`` 由自己建；剔除只剩「PE ≤ 0」一类，
+    ``no_close`` 恒为 0（服务端每一行都带收盘）。
+
+    传输层异常在这一层收敛成 `DataFetchError`（与 `_stock_series` 同一手法）：
+    网关超时不该穿透成 500，前端也就能把「不可达」与「没有这只票」分开显示。
+    """
+    try:
+        raw = _fetch_hk_series(code5, kind, window)
+    except Exception as exc:  # noqa: BLE001 —— 传输层异常收敛为领域异常（见下）
+        err = _as_fetch_error(exc, "港股估值网关", _F10_TIMEOUT_SEC,
+                              _VALUATION_RETRIES)
+        if err is None:
+            raise
+        raise err from exc
+    close_map = {d: c for d, c, _v in raw}
+    dates, closes, values, denoms, n_no_close, n_non_pos = _join_series(
+        [(d, v) for d, _c, v in raw], close_map)
+    drop_info = {"raw": len(raw), "no_close": n_no_close, "non_pos": n_non_pos}
+    return (dates, closes, values, denoms, n_no_close + n_non_pos,
+            (raw[-1][0], raw[-1][2]), drop_info)
 
 
 def _build_payload(market: str, code: str, kind: str, window: str):
@@ -924,6 +1120,28 @@ def _build_payload(market: str, code: str, kind: str, window: str):
         empty_error=(f"{symbol} 在 {window} 窗口内没有可用的 {label} 序列"
                      f"（剔除 {dropped} 个无价/非正值交易日）"))
 
+
+def _build_hk_payload(market: str, code: str, kind: str, window: str):
+    """港股：F10 一次取数（收盘 + 估值同源同日）+ 反算隐含分母 + 算统计。
+
+    与 `_build_payload` 的差别只在取数（以及 PB 的口径标签，见模块 docstring
+    「港股口径」）；分档、统计、对外字段全部走同一个 `_finish_payload`。
+    """
+    label = _HK_KIND_LABEL[kind]
+    dates, closes, values, denoms, dropped, _raw, drop = _hk_series(
+        code, kind, window)
+    empty_error = (f"{market}{code} 在 {window} 窗口内没有可用的 {label} 序列"
+                   f"（剔除 {dropped} 个非正值交易日）")
+    if not dates and drop["raw"] and drop["non_pos"] == drop["raw"]:
+        # 整段亏损（港股里很常见：康方生物 09926 的 10Y 全是负 PE）：报「没有
+        # 序列」会让人以为代码错了或接口坏了，真正原因是这条链**定义不出**带线。
+        empty_error = (f"{market}{code} 在 {window} 窗口内的 {drop['raw']} 个交易日"
+                       f"全部处于亏损期（{label} ≤ 0），画不出估值带")
+    return _finish_payload(
+        market, code, kind, window, dates, closes, values, denoms, dropped,
+        is_index=False, source="tdxhk", dropped_reason="亏损期",
+        empty_error=empty_error,
+        indicator=label, pb_label=_HK_KIND_LABEL["pb"])
 
 
 def _build_index_payload(market: str, code: str, kind: str, window: str):
@@ -979,11 +1197,13 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
     """PE/PB Band 数据（同步入口，REST 路由经 run_in_threadpool 调用）。
 
     - market/code 来自页面标的（``meta.market`` / ``meta.symbol``）。是不是指数由
-      `App.AppUtils.is_index`（页面级 SSOT）判定，这里**按判定结果走两条链**：
-      个股 → eltdx（PE 与 PB 都有日频）；指数 → 中证官网（**只有 PE**）。
-    - 指数侧的三道拒绝都在**取数之前**，所以都零网络开销、离线也报得准：
-      ① 市场不在 A 股（如 hk HSI）；② 族群本身无源（sz 399xxx / sh 88xxxx/99xxxx，
-      见 `_index_pe_source`）；③ kind='pb'（官方无 PB 日频）。
+      `App.AppUtils.is_index`（页面级 SSOT）判定，这里**按判定结果走三条链**：
+      A 股个股 → eltdx（PE 与 PB 都有日频）；港股个股 → F10 港股 band 入口
+      （PE 与 PB 都有 10Y 日频）；指数 → 中证官网（**只有 PE**）。
+    - 三道拒绝都在**取数之前**，所以都零网络开销、离线也报得准：
+      ① 市场不在白名单（A 股个股沪深京 + 港股个股；指数只认 A 股指数）；
+      ② 族群本身无源（sz 399xxx / sh 88xxxx/99xxxx，见 `_index_pe_source`）；
+      ③ kind='pb' 撞上指数（官方无 PB 日频）。
     - kind: 'pe' / 'pb'
     - window: 1Y / 3Y / 5Y / 10Y（默认 10Y，接口上限）。数据不足窗口时按数据起点起
       **全部显示**，`coverage.truncated` 标注截短，前端图注照实写。
@@ -1002,18 +1222,32 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
         raise DataFetchError(f"未知窗口: {window}（仅支持 {'/'.join(_WINDOWS)}）")
 
     is_idx = bool(is_index(market, code))
-    # 市场先于代码长度判：hk 是 5 位字母/数字代码，先判长度会得到「代码格式非法」
-    # 这种与真实原因（不支持港股）不符的报错。个股与指数的市场白名单不同：
-    # ds 段只有指数（中证扩展指数），个股白名单里不能有它。
-    allowed = _INDEX_MARKETS if is_idx else _ELTDX_MARKETS
-    if market not in allowed:
-        raise DataFetchError(
-            f"暂不支持 {market.upper() or '未知'} {'指数' if is_idx else '市场'}"
-            f"（仅 A 股{'指数' if is_idx else '个股：沪深京'}）")
-    if len(code) != 6 or not code.isdigit():
-        raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
+    # 市场先于代码长度判：港股是 4/5 位代码、指数名还是字母，先判长度会得到
+    # 「代码格式非法」这种与真实原因（市场不支持）不符的报错。
+    # 三类白名单互不相同：ds 段只有指数（中证扩展指数）；hk 只放个股（港股指数
+    # 没有日频估值源）；A 股个股段不能收 ds。
+    if is_idx:
+        if market not in _INDEX_MARKETS:
+            raise DataFetchError(
+                f"暂不支持 {market.upper() or '未知'} 指数（仅 A 股指数：上证/中证/"
+                f"北证50 族；港股指数没有日频估值源）")
+        if len(code) != 6 or not code.isdigit():
+            raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
+    elif market in _HK_MARKETS:
+        if not code.isdigit() or len(code) > 5:
+            raise DataFetchError(
+                f"代码格式非法: {code}（港股需要 4~5 位数字，如 00700）")
+        # 历史上 9926 / 00700 两种写法都在用：统一补到 5 位，缓存键与服务端
+        # 参数才不会因为「同一只票两种写法」各存一份。
+        code = code.zfill(5)
+    else:
+        if market not in _ELTDX_MARKETS:
+            raise DataFetchError(
+                f"暂不支持 {market.upper() or '未知'} 市场"
+                f"（仅 A 股个股：沪深京 + 港股个股）")
+        if len(code) != 6 or not code.isdigit():
+            raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
 
-    source = "eltdx"
     if is_idx:
         source, why = _index_pe_source(market, code)
         if source is None:
@@ -1030,11 +1264,16 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
         return cached
 
     t0 = time.time()
-    builder = _build_index_payload if is_idx else _build_payload
+    if is_idx:
+        builder = _build_index_payload
+    elif market in _HK_MARKETS:
+        builder = _build_hk_payload
+    else:
+        builder = _build_payload
     payload = builder(market, code, kind, window)
     _cache_put(key, payload)
     log.info("[PE/PB Band] %s%s [%s] %s %s：%d 点（%s ~ %s），剔除 %d，耗时 %.2fs",
-             market, code, payload["source"], _KIND_LABEL[kind], window,
+             market, code, payload["source"], payload["indicator"], window,
              payload["stats"]["days"], payload["stats"]["start_date"],
              payload["stats"]["end_date"], payload["stats"]["dropped"],
              time.time() - t0)
@@ -1109,9 +1348,13 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
     if window not in _WINDOWS:
         raise DataFetchError(f"未知窗口: {window}（仅支持 {'/'.join(_WINDOWS)}）")
     if market not in _ELTDX_MARKETS:
+        # 港股面板可用（见 `_build_hk_payload`），但**不进批量扫描**：扫描要有
+        # 全市场候选清单 + 网关级熔断，而 page2 这条链是「一票一次请求」且没有
+        # 对应的熔断账本（`AppScan` 的两道闸门只认 A 股估值链）。文案必须点明
+        # 「扫描的范围」，否则用户会以为港股也坏了。
         raise DataFetchError(
             f"暂不支持 {market.upper() or '未知'} 个股的 PE-Band 扫描"
-            f"（仅 A 股个股：沪深京）")
+            f"（扫描只覆盖 A 股个股：沪深京；港股可在面板查看，不参与批量扫描）")
     if len(code) != 6 or not code.isdigit():
         raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
     if not is_stock(market, code):

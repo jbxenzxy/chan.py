@@ -2,8 +2,9 @@
 """
 PE/PB Band（App/AppPEPB.py）行为护栏
 =====================================================================
-覆盖 call_pepb 的核心行为（个股 = eltdx 7615 F10 估值序列 PE-TTM/PB-MRQ 日频
-+ 7709 日线不复权收盘；指数 = 中证指数公司 perf 接口的官方滚动 PE + 点位）：
+覆盖 call_pepb 的核心行为（A 股个股 = eltdx 7615 F10 估值序列 PE-TTM/PB-MRQ
+日频 + 7709 日线不复权收盘；港股个股 = F10 港股 band 入口一次取全的日频序列；
+指数 = 中证指数公司 perf 接口的官方滚动 PE + 点位）：
 
   ① 日期归一：服务端 YYYYMMDD → 内部 YYYY-MM-DD → 对外斜杠 %Y/%m/%d
   ② 带线倍数：Wind PE-Band 口径（E=区间最低、C=区间中位数、五档等距、A=2C−E，
@@ -16,7 +17,7 @@ PE/PB Band（App/AppPEPB.py）行为护栏
      clear_cache() 之后重新取数
   ⑦ 拒绝路径（**全部零网络**，都在取数之前判）：
      深证系/国证系指数（sz399001）、通达信板块指数（sh880301）、指数要 PB、
-     港股指数 / 港股个股 / 非法 kind / 非法 window / 非 6 位代码，
+     港股指数 / 非法 kind / 非法 window / 非 6 位代码 / 超长港股代码，
      全部抛 DataFetchError 且**先判市场再判长度**（港股 5 位代码不该被报成
      「代码格式非法」）
   ⑧ 口径钉（源码级，防日后被人「顺手改口径」）：
@@ -44,6 +45,10 @@ PE/PB Band（App/AppPEPB.py）行为护栏
      coverage.truncated、回调参数（6 位代码 + YYYYMMDD 区间）
   ⑮ 数据不足窗口（用户口径：按全部显示）：个股与指数共用同一套 coverage —
      短序列 truncated=True 且 actual_years 照实算；满窗口时为 False
+  ⑯ 港股链路（**打桩取数，不联网**）：代码补零到 5 位、服务端降序翻成升序、
+     亏损期剔除、indicator/pb_label 走港股口径（PB(年报) 而非 MRQ）、
+     source=tdxhk / pb_available=True、整段亏损给「画不出估值带」、传输层
+     异常收敛成 DataFetchError、网关地址 SSOT 来自 eltdx（不写死域名）
 
 测试数据全部由内存打桩提供（不联网、不写任何生产数据文件）：
   交易日 = 2024-01-02 / 01-03 / 01-04(亏损) / 01-05 / 01-08 / 01-09(无收盘)
@@ -225,7 +230,7 @@ def test_reject_paths():
         (("sh", "000300", "pb", "10Y"), "指数要 PB 必须拒绝（官方无 PB 日频）"),
         (("bj", "899050", "pb", "10Y"), "北证50 要 PB 必须拒绝"),
         (("hk", "HSI", "pe", "10Y"), "港股指数必须拒绝（无估值源）"),
-        (("hk", "00700", "pe", "10Y"), "非 A 股市场必须拒绝"),
+        (("hk", "123456", "pe", "10Y"), "超长港股代码必须拒绝"),
         (("sh", "600519", "xxx", "10Y"), "非法 kind 必须拒绝"),
         (("sh", "600519", "pe", "20Y"), "非法 window 必须拒绝"),
         (("sh", "60051", "pe", "10Y"), "非 6 位代码必须拒绝"),
@@ -241,11 +246,13 @@ def test_reject_paths():
             continue
         _check(False, f"⑦ {label}：没有抛错")
 
-    # 港股先判市场、再判长度：报错必须是「市场」而非「代码格式」
+    # 港股有链之后，「先判市场再判长度」的落点变成指数与超长代码两类：
+    # 港股指数要指向「指数没有日频估值源」，而不是笼统的「市场不支持」
     try:
-        AppPEPB.call_pepb("hk", "00700", "pe", "10Y")
+        AppPEPB.call_pepb("hk", "HSI", "pe", "10Y")
     except DataFetchError as exc:
-        _check("市场" in str(exc), f"⑦ 港股报错应指向市场而非代码格式: {exc}")
+        _check("指数" in str(exc) and "估值源" in str(exc),
+               f"⑦ 港股指数报错应指向「没有估值源」: {exc}")
 
     # 拒绝文案必须说清「为什么不行」，不能只给「取数失败」—— 三种原因三种话
     for args, needle in ((("sz", "399001", "pe", "10Y"), "深证系"),
@@ -364,6 +371,14 @@ def test_frontend_contract():
     _check("coverage" in js and "按全部显示" in js,
            "⑨ 数据不足窗口时图注必须照实写（coverage / 按全部显示）")
 
+    # 港股（v1.7）：个股放开、**指数仍灰**；口径标签走后端 pb_label —— 港股是个股
+    # PB(年报)、A 股是 PB(MRQ)，前端写死任何一个字面量都会在两个市场之间串味。
+    _check('market === "hk" && isIndex' in js,
+           "⑨ 港股可用性判据应只在「港股 + 指数」时灰化（个股要放开）")
+    _check("tdxhk" in js, "⑨ 图注必须按 source=tdxhk 识别港股链（口径与台阶措辞不同）")
+    _check("data.pb_label" in js,
+           "⑨ PB 签文案必须取后端 pb_label（港股 PB(年报) / A 股 PB(MRQ)）")
+
     # 会话缓存必须带时间戳并按 300s 过期（2026-12-06 复审 P2-2）：原先只按条数
     # 上限整表清、没有 TTL ⇒ 不刷新 SPA 就永远渲染会话里那一份旧序列，后端也没有
     # 能穿透它的强刷口（原 ?nocache=1 于同日删除：前端从未接线，清了也看不见）。
@@ -439,7 +454,12 @@ function mkEl(id) {
     return els[id];
 }
 ["pepb-current", "pepb-min", "pepb-max", "pepb-pct", "pepb-l-current",
- "pepb-note", "pepb-note-main", "pepb-note-drop", "pepb-empty"].forEach(mkEl);
+ "pepb-note", "pepb-note-main", "pepb-note-drop", "pepb-empty",
+ "pepb-tab-pb"].forEach(mkEl);
+// PB 切换签在 HTML 里自带「PB(MRQ)」文案 —— 后端没下发 pb_label 时不许被改写，
+// 所以这里先按上线初值种好，才能验证「有下发才改、置灰态不改 title」。
+els["pepb-tab-pb"].textContent = "PB(MRQ)";
+els["pepb-tab-pb"].title = "PB-Band（置灰态原始 title）";
 var ctx = {
     clearRect: function() {},
     beginPath: function() { calls.beginPath++; },
@@ -460,6 +480,8 @@ var _PEPB_BAND_COLORS = ["#e94560", "#e8a33d", "#8892b0", "#4a9eff", "#64ffda"];
 var _pepbWindow = "10Y";   // renderPepbChart 会把它写进口径注
 %FUNCS%
 var DATA = %DATA%;
+// 置灰态由测试样本用 __disablePbTab 模拟（renderPepbChart 本身不看这个字段）
+els["pepb-tab-pb"].disabled = (DATA.__disablePbTab === true);
 renderPepbChart(DATA);
 console.log(JSON.stringify({
     calls: calls,
@@ -476,6 +498,7 @@ console.log(JSON.stringify({
     noteDrop: els["pepb-note-drop"].textContent,
     noteDropDisplay: els["pepb-note-drop"].style.display,
     emptyDisplay: els["pepb-empty"].style.display,
+    pbTab: {text: els["pepb-tab-pb"].textContent, title: els["pepb-tab-pb"].title},
     texts: calls.texts,
     xy: calls.xy
 }));
@@ -852,6 +875,251 @@ def test_coverage_truncation():
     print("[PASS] ⑮ 数据不足窗口")
 
 
+# ── ⑯ 港股链路（打桩取数，不联网）────────────────────────────────────
+# 样本特意与 A 股那组同值：差别只剩「01-09 有收盘、只剔 01-04 的亏损」。
+# 取数层的「服务端降序 → 内部升序」在 _HK_WIRE_ROWS 那一组单独钉。
+_HK_ROWS = [
+    ("2024-01-02", 100.0, 20.0),
+    ("2024-01-03", 100.0, 25.0),
+    ("2024-01-04", 100.0, -8.0),     # 亏损期：剔除
+    ("2024-01-05", 120.0, 30.0),
+    ("2024-01-08", 200.0, 40.0),
+    ("2024-01-09", 200.0, 40.0),
+]
+
+# 线上原样（**降序**，首行最新）：喂给假 F10Client，验证 `_fetch_hk_series`
+# 自己翻成升序，而不是靠调用方兜底。
+_HK_WIRE_ROWS = [
+    {"N001": "2024-01-09", "N002": 200.0, "N009": 40.0},
+    {"N001": "2024-01-04", "N002": 100.0, "N009": -8.0},
+    {"N001": "2024-01-02", "N002": 100.0, "N009": 20.0},
+]
+
+
+def _install_hk_stub(rows=None, exc=None):
+    """把港股取数换成内存数据；返回 (还原函数, 调用记录)。"""
+    orig = AppPEPB._fetch_hk_series
+    calls = []
+
+    def fake(code5, kind, window):
+        calls.append((code5, kind, window))
+        if exc is not None:
+            raise exc
+        return list(_HK_ROWS if rows is None else rows)
+
+    AppPEPB._fetch_hk_series = fake
+
+    def restore():
+        AppPEPB._fetch_hk_series = orig
+
+    return restore, calls
+
+
+def test_hk_chain():
+    """⑯ 港股：补零 / 升序 / 剔除 / 口径标签 / 缓存键归一。"""
+    _check(AppPEPB._HK_TAB == {"pe": "PE", "pb": "PB"},
+           f"⑯ 港股 tab 参数不是线上枚举 PE/PB: {AppPEPB._HK_TAB}")
+    _check(AppPEPB._HK_PERIOD == "D",
+           f"⑯ 港股周期参数必须是 D（写成 0 会静默退化成只有末行）: {AppPEPB._HK_PERIOD}")
+    _check(AppPEPB._HK_KIND_LABEL.get("pb") == "PB(年报)",
+           f"⑯ 港股 PB 口径标签应为 PB(年报)（分母是年报净资产，不是 MRQ）: "
+           f"{AppPEPB._HK_KIND_LABEL}")
+
+    # ⓪ 取数层：服务端按日期**降序**给，必须自己翻成升序；参数按线上枚举传。
+    #    这一层不能用 `_fetch_hk_series` 的打桩来测（那正是被测对象）。
+    seen = {}
+
+    class _RS:
+        def __init__(self, rows):
+            self.rows = tuple(dict(r) for r in rows)
+
+    class _Resp:
+        def __init__(self, code=0, rows=None):
+            self.error_code = code
+            self.result_sets = (_RS(rows),) if rows is not None else ()
+
+    class _Client:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def hk_pepb_band(self, code, *, sjfw="", tab_value="", hqzq=""):
+            seen.update(code=code, sjfw=sjfw, tab_value=tab_value, hqzq=hqzq)
+            return self._resp
+
+    orig_client = AppPEPB._hk_client
+    try:
+        AppPEPB._hk_client = lambda: _Client(_Resp(rows=_HK_WIRE_ROWS))
+        rows = AppPEPB._fetch_hk_series("00700", "pe", "5Y")
+        _check([r[0] for r in rows] == ["2024-01-02", "2024-01-04", "2024-01-09"],
+               f"⑯ 取数层未把降序响应翻成升序: {rows}")
+        _check(seen == {"code": "00700", "sjfw": "5Y", "tab_value": "PE", "hqzq": "D"},
+               f"⑯ 港股参数没按线上枚举传（hqzq 写错会静默只回末行）: {seen}")
+
+        # 服务端 ErrorCode != 0（代码不存在 → -1005）必须收敛成领域异常
+        AppPEPB._hk_client = lambda: _Client(_Resp(code=-1005))
+        try:
+            AppPEPB._fetch_hk_series("00000", "pe", "10Y")
+        except DataFetchError as exc:
+            _check("-1005" in str(exc),
+                   f"⑯ 网关 ErrorCode 未进文案（排查时会误判成没这只票）: {exc}")
+        else:
+            _check(False, "⑯ ErrorCode=-1005 时没有抛错")
+
+        # 旧版依赖（没有 hk_pepb_band）→ 可读的「升级 eltdx」，不是 AttributeError
+        class _OldClient:
+            pass
+
+        AppPEPB._hk_client = lambda: _OldClient()
+        try:
+            AppPEPB._fetch_hk_series("00700", "pe", "10Y")
+        except DataFetchError as exc:
+            _check("eltdx" in str(exc), f"⑯ 缺接口的报错应指向升级 eltdx: {exc}")
+        else:
+            _check(False, "⑯ 旧版客户端没有 hk_pepb_band 却没抛错")
+    finally:
+        AppPEPB._hk_client = orig_client
+
+    restore, calls = _install_hk_stub()
+    AppPEPB.clear_cache()
+    try:
+        # ① 4 位写法必须补到 5 位再取数（9926 / 00926 是同一只票）
+        d = AppPEPB.call_pepb("hk", "700", "pe", "10Y")
+        _check(calls and calls[0][0] == "00700",
+               f"⑯ 港股代码未补零到 5 位: {calls}")
+        _check(d["symbol"] == "hk00700" and d["market"] == "hk",
+               f"⑯ 对外代码未归一: {d['symbol']}")
+        _check(d["source"] == "tdxhk", f"⑯ source 应为 tdxhk: {d['source']}")
+        _check(d["is_index"] is False and d["pb_available"] is True,
+               "⑯ 港股个股必须是 is_index=False / pb_available=True")
+        _check(d["indicator"] == "PE(TTM)", f"⑯ 港股 PE 标签不对: {d['indicator']}")
+        _check(d["pb_label"] == "PB(年报)",
+               f"⑯ 港股 pb_label 应为 PB(年报): {d['pb_label']}")
+
+        # ② 升序 + 亏损期剔除后与 A 股同解
+        _check(d["dates"] == ["2024/01/02", "2024/01/03", "2024/01/05",
+                              "2024/01/08", "2024/01/09"],
+               f"⑯ 升序 / 剔除不对: {d['dates']}")
+        _check(d["close"] == [100.0, 100.0, 120.0, 200.0, 200.0],
+               f"⑯ 收盘序列不对: {d['close']}")
+        _check(d["value"] == [20.0, 25.0, 30.0, 40.0, 40.0],
+               f"⑯ 估值序列不对: {d['value']}")
+        _check(d["denom"] == [5.0, 4.0, 4.0, 5.0, 5.0],
+               f"⑯ 隐含分母不是 close/value: {d['denom']}")
+        _check(d["stats"]["dropped"] == 1 and d["stats"]["dropped_reason"] == "亏损期",
+               f"⑯ 港股只该剔「亏损期」一天: {d['stats']['dropped']}/"
+               f"{d['stats']['dropped_reason']}")
+
+        # ③ 缓存键按补零后的代码算：700 与 00700 是同一只票，只取一次数
+        AppPEPB.call_pepb("hk", "00700", "pe", "10Y")
+        _check(len(calls) == 1,
+               f"⑯ 700 与 00700 应命中同一条缓存（实际取数 {len(calls)} 次）")
+
+        # ④ PB 走另一套序列与另一套标签
+        d_pb = AppPEPB.call_pepb("hk", "00700", "pb", "10Y")
+        _check(d_pb["indicator"] == "PB(年报)",
+               f"⑯ 港股 PB 的 indicator 应为 PB(年报): {d_pb['indicator']}")
+        _check(len(calls) == 2, "⑯ PB 是另一套序列，不该命中 PE 的缓存")
+    finally:
+        restore()
+        AppPEPB.clear_cache()
+
+    # ⑤ 整段亏损：报「画不出估值带」，而不是「没有序列 / 取数失败」
+    restore, _calls = _install_hk_stub(
+        rows=[("2024-01-02", 100.0, -8.0), ("2024-01-03", 100.0, -9.0)])
+    AppPEPB.clear_cache()
+    try:
+        AppPEPB.call_pepb("hk", "09926", "pe", "1Y")
+    except DataFetchError as exc:
+        _check("亏损" in str(exc) and "画不出" in str(exc),
+               f"⑯ 整段亏损的报错文案不对: {exc}")
+    else:
+        _check(False, "⑯ 整段亏损时没有抛错")
+    finally:
+        restore()
+        AppPEPB.clear_cache()
+
+    # ⑥ 传输层异常收敛为 DataFetchError（不许穿透成 500）
+    class TransportError(Exception):
+        """模拟 eltdx.exceptions.TransportError（按类名命中）。"""
+
+    restore, _calls = _install_hk_stub(exc=TransportError("boom"))
+    AppPEPB.clear_cache()
+    try:
+        AppPEPB.call_pepb("hk", "00700", "pe", "10Y")
+    except DataFetchError as exc:
+        _check("港股估值网关" in str(exc),
+               f"⑯ 传输层异常未收敛成「港股估值网关」: {exc}")
+    else:
+        _check(False, "⑯ 传输层异常没有抛错")
+    finally:
+        restore()
+        AppPEPB.clear_cache()
+
+    # ⑦ 源码级：入口名 / 网关 SSOT 来自 eltdx，不硬编码域名
+    src = io.open(os.path.join(REPO_ROOT, "App", "AppPEPB.py"), encoding="utf-8").read()
+    _check("hk_pepb_band" in src, "⑯ 港股序列必须走 eltdx 的 hk_pepb_band 入口")
+    _check("DEFAULT_MG_HK_BASE_URL" in src,
+           "⑯ 港股网关地址的 SSOT 必须是 eltdx（不硬编码域名/IP）")
+    _check("page2.tdx.com.cn" not in src,
+           "⑯ 不许把 page2 域名写死在 AppPEPB（换网关时会两边不同步）")
+
+    # ⑧ 前端口径横向钉：同一份序列只改 source / pb_label，图注与切换签必须整体换口径。
+    #    港股 PB 的分母是**年报**净资产，若沿用 A 股的 MRQ 文案，图上会出现
+    #    「PB(年报)（分母 = 最新报告期净资产 MRQ）」这种自相矛盾的图注。
+    hk = dict(_SAMPLE_RENDER)
+    hk["kind"] = "pb"
+    hk["indicator"] = "PB(年报)"
+    hk["pb_label"] = "PB(年报)"
+    hk["source"] = "tdxhk"
+    res_hk, err_hk = _run_render(hk)
+    if res_hk is None:
+        if err_hk and err_hk.startswith("SKIP"):
+            print(f"[SKIP] ⑯ 港股口径渲染（{err_hk}）")
+        else:
+            _check(False, f"⑯ 港股口径渲染失败: {err_hk}")
+    else:
+        hk_note = res_hk["note"]
+        _check("PB(年报)" in hk_note,
+               f"⑯ 港股 PB 图注指标名应为 PB(年报): {hk_note[:100]}")
+        _check("BPS(年报)" in hk_note,
+               f"⑯ 港股 PB 的隐含分母标签应为 BPS(年报): {hk_note[:140]}")
+        _check("港股不复权收盘" in hk_note,
+               f"⑯ 港股图注价格口径应为「港股不复权收盘」: {hk_note[:140]}")
+        _check("MRQ" not in hk_note,
+               "⑯ 港股图注不得出现 MRQ（分母是年报净资产）: " + hk_note[:160])
+        _check("TTM" not in hk_note,
+               "⑯ 港股 PB 图注不得出现 TTM（TTM=流量）: " + hk_note[:160])
+        _check(res_hk["pbTab"]["text"] == "PB(年报)",
+               f"⑯ PB 切换签文案应跟随后端 pb_label: {res_hk['pbTab']}")
+        _check("PB(年报)" in res_hk["pbTab"]["title"],
+               f"⑯ PB 切换签 title 应写明口径: {res_hk['pbTab']['title']!r}")
+
+        # 同一样本去掉 pb_label（A 股 / 指数旧 payload）→ 切换签不许被改写
+        ashare = dict(hk)
+        ashare.pop("pb_label")
+        ashare["source"] = "tdx"
+        res_as, err_as = _run_render(ashare)
+        if res_as is None:
+            _check(False, f"⑯ A 股口径渲染失败: {err_as}")
+        else:
+            _check(res_as["pbTab"]["text"] == "PB(MRQ)",
+                   "⑯ 后端未下发 pb_label 时不许改写切换签（文案 SSOT 在后端）: "
+                   f"{res_as['pbTab']}")
+
+        # 置灰态（港股指数）的 title 是「为什么不能用」，即便带 pb_label 也不许覆盖
+        off = dict(hk)
+        off["is_index"] = True
+        off["__disablePbTab"] = True
+        res_off, err_off = _run_render(off)
+        if res_off is None:
+            _check(False, f"⑯ 置灰态渲染失败: {err_off}")
+        else:
+            _check(res_off["pbTab"]["title"] == "PB-Band（置灰态原始 title）",
+                   "⑯ 置灰态切换签的 title 不能被口径说明覆盖: "
+                   f"{res_off['pbTab']['title']!r}")
+    print("[PASS] ⑯ 港股链路")
+
+
 def main():
     print("===== PE/PB Band 行为护栏（eltdx 估值序列口径）=====")
     for fn in (test_norm_date, test_band_mults,
@@ -859,7 +1127,7 @@ def main():
                test_reject_paths, test_caliber_pins,
                test_frontend_contract, test_route_registered,
                test_no_persistence, test_real_render, test_label_avoidance,
-               test_index_chain, test_coverage_truncation):
+               test_index_chain, test_coverage_truncation, test_hk_chain):
         fn()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:

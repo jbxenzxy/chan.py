@@ -125,13 +125,16 @@
                  「仅股票日K可用」。 -->
             <button class="btn" id="btn-amo" onclick="toggleAmoPanel()" title="盘后量能">盘后量能</button>
             <button class="btn" id="btn-margin" onclick="toggleMarginPanel()" title="两融余额（全A股沪深北三市）">两融余额</button>
-            <!-- 「PE/PB BAND」对**个股与 A 股指数**都可用（从 v1.6 起不再按
-                 meta.is_index 灰化）：个股走 eltdx 估值序列（PE-TTM / PB-MRQ 都有），
-                 中证/上证/北证50 族指数走中证官网（**只有 PE**，PB 签按返回体的
-                 pb_available 置灰）。深证系/国证系/板块指数没有日频估值源，那是
-                 「族群级」判定，SSOT 在 App.AppPEPB._index_pe_source —— 由后端给
-                 拒绝文案、面板里显示，前端**不复制**判定规则。
-                 这里只灰掉整个没有估值源的港股（app.js dataBtnAvailability）。
+            <!-- 「PE/PB BAND」对**个股（A 股 / 港股）与 A 股指数**都可用（从 v1.6 起
+                 不再按 meta.is_index 灰化，v1.7 起放开港股个股）：A 股个股走 eltdx
+                 估值序列（PE-TTM / PB-MRQ 都有），港股个股走 F10 港股 band 入口
+                 （PE-TTM / PB(年报) 都有 10Y），中证/上证/北证50 族指数走中证官网
+                 （**只有 PE**，PB 签按返回体的 pb_available 置灰）。深证系/国证系/
+                 板块指数没有日频估值源，那是「族群级」判定，SSOT 在
+                 App.AppPEPB._index_pe_source —— 由后端给拒绝文案、面板里显示，
+                 前端**不复制**判定规则。
+                 仍灰掉的只有港股**指数**（恒生系没有日频估值源）与期货页
+                 （app.js dataBtnAvailability）。
                  disabled/title 的唯一运行期写入点是 window.syncDataBtnState()，
                  下面静态写的是初始值。
                  位置：排在「股票扫描」**之前**（2026-12-05 用户口径）。 -->

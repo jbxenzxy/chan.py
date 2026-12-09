@@ -57,9 +57,11 @@ log = get_logger(__name__)
 _RSI_BAD_THRESHOLD_WARNED = False
 
 # A 股个股市场白名单（扫描侧）—— 与 `AppPEPB._ELTDX_MARKETS` 同集合：PE-Band
-# 扫描（mode="pepb"）走 eltdx 估值链，只覆盖沪深京个股；港股（hk）只有 A 股以外
-# 的 F10 口径，本模式按「不参评」处理。此处不 import 那个私有常量，避免扫描层
-# 反向依赖估值模块的内部实现 —— 两边都只是「市场代码词表」，由本注释钉住同源。
+# 扫描（mode="pepb"）走 eltdx 估值链，只覆盖沪深京个股；港股（hk）另有**面板**用
+# 的 F10 港股 band 链（`AppPEPB._build_hk_payload`，2026-12-09 加），但本模式不
+# 覆盖：批量扫描要有全市场候选清单与网关级熔断，两者都只对 A 股估值链成立，
+# 故港股按「不参评」处理。此处不 import 那个私有常量，避免扫描层反向依赖估值
+# 模块的内部实现 —— 两边都只是「市场代码词表」，由本注释钉住同源。
 _A_SHARE_MARKETS = ("sh", "sz", "bj")
 
 # ── 估值网关（7615 F10）连续失败熔断 ──────────────────────────────────
@@ -1632,7 +1634,8 @@ class Scanner:
 
         if market not in _A_SHARE_MARKETS:
             # 港股 / 期货代码混进自选股：本模式只有 A 股估值链，按「不参评」处理
-            # （不是错误 —— 用户的自选股本来就允许有港股）。
+            # （不是错误 —— 用户的自选股本来就允许有港股；港股的面板链见
+            # AppPEPB._build_hk_payload，与批量扫描无关）。
             return {"code": qualified, "is_pepb": False, "skipped": True,
                     "reason": f"{market.upper() or '未知'} 无 A 股口径 PE"}
 
