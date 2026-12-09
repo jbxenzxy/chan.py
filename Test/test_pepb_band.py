@@ -373,11 +373,26 @@ def test_frontend_contract():
 
     # 港股（v1.7）：个股放开、**指数仍灰**；口径标签走后端 pb_label —— 港股是个股
     # PB(年报)、A 股是 PB(MRQ)，前端写死任何一个字面量都会在两个市场之间串味。
-    _check('market === "hk" && isIndex' in js,
-           "⑨ 港股可用性判据应只在「港股 + 指数」时灰化（个股要放开）")
-    _check("tdxhk" in js, "⑨ 图注必须按 source=tdxhk 识别港股链（口径与台阶措辞不同）")
-    _check("data.pb_label" in js,
-           "⑨ PB 签文案必须取后端 pb_label（港股 PB(年报) / A 股 PB(MRQ)）")
+    # 判据用**行为断言**（抽真函数体交 node 执行），不用裸子串：等价改写会假红、
+    # 注释里出现同名串会假绿（P3-③）。pb_label 的契约由 ⑯ 的 pbTab 行为断言覆盖。
+    av, av_err = _run_availability()
+    if av is None:
+        if av_err and av_err.startswith("SKIP"):
+            print(f"[SKIP] ⑨ 按钮可用性矩阵（{av_err}）")
+        else:
+            _check(False, f"⑨ 可用性矩阵执行失败: {av_err}")
+    else:
+        _check(av["a_stock"] is True and av["a_index"] is True
+               and av["ds_index"] is True,
+               f"⑨ A 股个股 / A 股指数 / 中证扩展指数都应可用: {av}")
+        _check(av["hk_stock"] is True,
+               f"⑨ 港股个股必须放开（v1.7）: {av}")
+        _check(av["hk_index"] is False,
+               f"⑨ 港股指数必须灰化（恒生系没有日频估值源）: {av}")
+        _check(av["futures"] is False and av["no_chart"] is False,
+               f"⑨ 期货页 / 无图表必须灰化: {av}")
+        _check(av["weekly"] is True,
+               f"⑨ PE/PB Band 不要求日K（固定窗口估值序列）: {av}")
 
     # 会话缓存必须带时间戳并按 300s 过期（2026-12-06 复审 P2-2）：原先只按条数
     # 上限整表清、没有 TTL ⇒ 不刷新 SPA 就永远渲染会话里那一份旧序列，后端也没有
@@ -478,9 +493,20 @@ var document = {getElementById: function(id) { return els[id] || null; }};
 function fmtAxisDate(d) { return (d && d.length >= 10) ? d.slice(2) : d; }
 var _PEPB_BAND_COLORS = ["#e94560", "#e8a33d", "#8892b0", "#4a9eff", "#64ffda"];
 var _pepbWindow = "10Y";   // renderPepbChart 会把它写进口径注
+// setPepbPbEnabled 会写这个开关；harness 只需要它存在
+var _pepbKindEnabled = {pe: true, pb: true};
 %FUNCS%
 var DATA = %DATA%;
-// 置灰态由测试样本用 __disablePbTab 模拟（renderPepbChart 本身不看这个字段）
+// ①「取数前 / 取数失败」态：loadPepbData 在发请求前先调 setPepbPbEnabled。
+//    先按 HTML 初值复位，再调一次，记下 render 之前签长什么样 —— 港股失败态
+//    若停在这里的 MRQ 口径就是错的（P3-① 的可达路径）。
+els["pepb-tab-pb"].textContent = "PB(MRQ)";
+els["pepb-tab-pb"].title = "PB-Band（PB-MRQ：分母为最新报告期净资产）";
+setPepbPbEnabled(DATA.__disablePbTab !== true, DATA.__market || "");
+var pre = {text: els["pepb-tab-pb"].textContent, title: els["pepb-tab-pb"].title};
+// ② 复位成 harness 基线，再跑 render（置灰态由 __disablePbTab 模拟）
+els["pepb-tab-pb"].textContent = "PB(MRQ)";
+els["pepb-tab-pb"].title = "PB-Band（置灰态原始 title）";
 els["pepb-tab-pb"].disabled = (DATA.__disablePbTab === true);
 renderPepbChart(DATA);
 console.log(JSON.stringify({
@@ -499,6 +525,8 @@ console.log(JSON.stringify({
     noteDropDisplay: els["pepb-note-drop"].style.display,
     emptyDisplay: els["pepb-empty"].style.display,
     pbTab: {text: els["pepb-tab-pb"].textContent, title: els["pepb-tab-pb"].title},
+    // 「请求发出前 / 取数失败」态的签（renderPepbChart 未执行时的样子）
+    pbTabPre: pre,
     texts: calls.texts,
     xy: calls.xy
 }));
@@ -543,19 +571,81 @@ def _run_render(data):
     body = _extract_fn(src, "renderPepbChart")
     if body is None:
         return None, "抽不到 renderPepbChart"
-    # 空态分支会调 pepbShowEmpty（同区块内的辅助函数）—— 一并抽出来，
-    # 否则空数据用例会在 harness 里抛 ReferenceError。
-    show_empty = _extract_fn(src, "pepbShowEmpty")
-    if show_empty is None:
-        return None, "抽不到 pepbShowEmpty"
+    # 同区块内的辅助函数一并抽出来，否则 harness 里会抛 ReferenceError：
+    #   · pepbShowEmpty —— 空数据分支会调；
+    #   · pepbPbDenom / setPepbPbEnabled —— PB 签口径与可用性，P3-① 要单独验；
+    funcs = []
+    for name in ("pepbPbDenom", "setPepbPbEnabled", "pepbShowEmpty"):
+        fn = _extract_fn(src, name)
+        if fn is None:
+            return None, "抽不到 " + name
+        funcs.append(fn)
+    funcs.append(body)
     code = (_PEPB_RENDER_HARNESS
-            .replace("%FUNCS%", show_empty + "\n" + body)
+            .replace("%FUNCS%", "\n".join(funcs))
             .replace("%DATA%", json.dumps(data, ensure_ascii=False)))
     tmpdir = tempfile.mkdtemp(prefix="pepb_render_")
     jf = os.path.join(tmpdir, "harness.js")
     try:
         with io.open(jf, "w", encoding="utf-8") as f:
             f.write(code)
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            return None, (proc.stderr or proc.stdout)[:300]
+        return json.loads(proc.stdout.strip().splitlines()[-1]), None
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ── 按钮可用性矩阵（抽 dataBtnAvailability 真函数体执行）─────────────────
+# 原先 ⑨ 用 `'market === "hk" && isIndex' in js` 这类裸子串断言，功能没坏也会红
+# （改成先算 hkNoSource 再引用就假红）、注释里写同样字符串又会假绿（P3-③）。
+# 这里按 §4.3 的手法直接跑真函数，矩阵覆盖「谁该亮 / 谁该灰」。
+_AVAIL_HARNESS = r"""
+var currentFreq = "d";
+var chartData = null;
+function isFuturesMode() { return false; }
+%FN%
+function probe(market, isIndex, futures, hasChart, freq) {
+    // hasChart 缺省 = true（只有显式传 false 才模拟「没打开图表」）
+    chartData = (hasChart === false)
+        ? null
+        : {meta: {market: market, is_index: isIndex, symbol: market + "000001"}};
+    currentFreq = freq || "d";
+    return dataBtnAvailability(futures).pepb;
+}
+console.log(JSON.stringify({
+    a_stock: probe("sh", false, false),
+    a_index: probe("sh", true, false),
+    ds_index: probe("ds", true, false),
+    hk_stock: probe("hk", false, false),
+    hk_index: probe("hk", true, false),
+    futures: probe("futures", false, true),
+    no_chart: probe("", false, false, false),
+    weekly: probe("sh", false, false, true, "w")
+}));
+"""
+
+
+def _run_availability():
+    """抽 `dataBtnAvailability` 真函数体跑 node → (矩阵 dict, error)。"""
+    node = _find_node()
+    if not node:
+        return None, "SKIP: 无 node"
+    js_path = os.path.join(REPO_ROOT, "Frontend", "app.js")
+    with io.open(js_path, encoding="utf-8", newline="") as f:
+        src = f.read().replace("\r\n", "\n")
+    fn = _extract_fn(src, "dataBtnAvailability")
+    if fn is None:
+        return None, "抽不到 dataBtnAvailability"
+    tmpdir = tempfile.mkdtemp(prefix="pepb_avail_")
+    jf = os.path.join(tmpdir, "harness.js")
+    try:
+        with io.open(jf, "w", encoding="utf-8") as f:
+            f.write(_AVAIL_HARNESS.replace("%FN%", fn))
         proc = subprocess.run([node, jf], capture_output=True, text=True,
                               timeout=60)
         if proc.returncode != 0:
@@ -1071,6 +1161,8 @@ def test_hk_chain():
     hk["indicator"] = "PB(年报)"
     hk["pb_label"] = "PB(年报)"
     hk["source"] = "tdxhk"
+    # loadPepbData 取 meta.market 传给 setPepbPbEnabled —— 失败态也靠它定口径
+    hk["__market"] = "hk"
     res_hk, err_hk = _run_render(hk)
     if res_hk is None:
         if err_hk and err_hk.startswith("SKIP"):
@@ -1093,6 +1185,21 @@ def test_hk_chain():
                f"⑯ PB 切换签文案应跟随后端 pb_label: {res_hk['pbTab']}")
         _check("PB(年报)" in res_hk["pbTab"]["title"],
                f"⑯ PB 切换签 title 应写明口径: {res_hk['pbTab']['title']!r}")
+        # 跨 ref 评审 P3-①：loadPepbData 在**发请求之前**就调 setPepbPbEnabled，
+        # 取数失败时 renderPepbChart 根本不执行 —— 失败态的签必须已经是港股口径，
+        # 否则用户悬停看到「PB-MRQ / 分母为最新报告期净资产」，与港股年报口径矛盾。
+        _check(res_hk["pbTabPre"]["text"] == "PB(年报)",
+               "⑯ 港股取数前/失败态：PB 签文本就必须是 PB(年报): "
+               f"{res_hk['pbTabPre']}")
+        _check("年报" in res_hk["pbTabPre"]["title"]
+               and "MRQ" not in res_hk["pbTabPre"]["title"],
+               "⑯ 港股取数前/失败态：title 必须写年报、不得残留 MRQ: "
+               f"{res_hk['pbTabPre']['title']!r}")
+        # 跨 ref 评审 P3-②：分母说明要具体到「最新年报净资产」，不能泛化成
+        # 「见底部图注」—— 那是拿 A 股原来更具体的一句换来的退步。
+        _check("最新年报净资产" in res_hk["pbTab"]["title"],
+               "⑯ 港股成功态 title 应写明分母 = 最新年报净资产: "
+               f"{res_hk['pbTab']['title']!r}")
 
         # 同一样本去掉 pb_label（A 股 / 指数旧 payload）→ 切换签不许被改写
         ashare = dict(hk)
@@ -1105,6 +1212,26 @@ def test_hk_chain():
             _check(res_as["pbTab"]["text"] == "PB(MRQ)",
                    "⑯ 后端未下发 pb_label 时不许改写切换签（文案 SSOT 在后端）: "
                    f"{res_as['pbTab']}")
+
+        # A 股成功态：分母说明必须保留「最新报告期净资产」（P3-② 的反向断言）——
+        # 旧实现把它泛化成「分母与台阶见底部图注」，信息量是净下降的。
+        a_ok = dict(_SAMPLE_RENDER)
+        a_ok["kind"] = "pb"
+        a_ok["indicator"] = "PB(MRQ)"
+        a_ok["pb_label"] = "PB(MRQ)"
+        a_ok["source"] = "tdx"
+        a_ok["__market"] = "sh"
+        res_aok, err_aok = _run_render(a_ok)
+        if res_aok is None:
+            _check(False, f"⑯ A 股成功态渲染失败: {err_aok}")
+        else:
+            _check("最新报告期净资产" in res_aok["pbTab"]["title"],
+                   "⑯ A 股成功态 title 不许把分母说明泛化掉: "
+                   f"{res_aok['pbTab']['title']!r}")
+            _check(res_aok["pbTabPre"]["text"] == "PB(MRQ)"
+                   and "最新报告期净资产" in res_aok["pbTabPre"]["title"],
+                   "⑯ A 股取数前态：签文本与 title 都应保持 MRQ 口径: "
+                   f"{res_aok['pbTabPre']}")
 
         # 置灰态（港股指数）的 title 是「为什么不能用」，即便带 pb_label 也不许覆盖
         off = dict(hk)

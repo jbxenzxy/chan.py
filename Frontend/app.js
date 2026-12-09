@@ -10881,14 +10881,30 @@
             if (lc) lc.textContent = kind === "pe" ? "当前 PE" : "当前 PB";
         }
 
+        // PB 分母的**市场默认口径**：只服务「取数前 / 取数失败」这两个没有响应体的
+        // 时刻 —— 成功态一律用后端下发的 `pb_label`（唯一事实源，见 AppPEPB 的
+        // _KIND_LABEL / _HK_KIND_LABEL）。港股 PB 的分母是最新年报净资产（实测腾讯
+        // 只在 3~4 月跳一次），A 股是最新报告期（MRQ）；失败态若停在 HTML 初值，
+        // 港股签就会显示成 A 股口径。
+        function pepbPbDenom(market) {
+            return market === "hk" ? "最新年报净资产" : "最新报告期净资产";
+        }
+
         // PB 签可用性：指数没有官方 PB 日频 → 置灰并说明原因（不是「加载失败」）。
-        function setPepbPbEnabled(ok) {
+        // `market` 参与文案：港股个股放开后，签文本与分母说明都要在**请求发出之前**
+        // 写对 —— 取数失败时 renderPepbChart 不执行，没有第二次纠正的机会。
+        function setPepbPbEnabled(ok, market) {
             _pepbKindEnabled.pb = !!ok;
             var tb = document.getElementById("pepb-tab-pb");
             if (!tb) return;
             tb.disabled = !ok;
-            tb.title = ok ? "PB-Band（PB-MRQ：分母为最新报告期净资产）"
-                          : "PB-Band 不可用：指数没有官方 PB 日频序列（中证指数公司只公开 PE，PB 仅当日快照）";
+            if (!ok) {
+                tb.title = "PB-Band 不可用：指数没有官方 PB 日频序列（中证指数公司只公开 PE，PB 仅当日快照）";
+                return;
+            }
+            // 成功态会被后端 `pb_label` 覆盖；这里管的是「加载中 / 加载失败」态
+            tb.textContent = (market === "hk") ? "PB(年报)" : "PB(MRQ)";
+            tb.title = "PB-Band（分母为" + pepbPbDenom(market) + "，台阶见底部图注）";
         }
 
         window.switchPepbKind = function(kind) {
@@ -10960,9 +10976,11 @@
             }
             // 指数：官方只有 PE，PB 签置灰。若面板此刻还停在上一只个股的 PB，
             // 先退回 PE —— 否则会拿 indexCode 去请求一个必然被拒的 kind。
-            setPepbPbEnabled(!meta.is_index);
-            if (meta.is_index && _pepbKind === "pb") pepbApplyKind("pe");
+            // market 必须先取：PB 签的分母口径按市场写（港股=年报），而这一步
+            // 发生在请求之前，取数失败后不会再有纠正机会。
             var market = meta.market || "";
+            setPepbPbEnabled(!meta.is_index, market);
+            if (meta.is_index && _pepbKind === "pb") pepbApplyKind("pe");
             var symbol = meta.symbol || "";
             var code = symbol.indexOf(market) === 0 ? symbol.slice(market.length) : symbol;
             if (!market || !code) {
@@ -11190,9 +11208,12 @@
                 var pbTab = document.getElementById("pepb-tab-pb");
                 if (pbTab && data.pb_label) {
                     pbTab.textContent = data.pb_label;
-                    // 置灰态（指数）的 title 是「为什么不能用」，不能被这里覆盖
+                    // 置灰态（指数）的 title 是「为什么不能用」，不能被这里覆盖。
+                    // 分母说明按市场给（港股=年报 / A 股=报告期）：写成「见底部图注」
+                    // 会把 A 股原来那句「分母为最新报告期净资产」一起泛化掉（P3-②）。
                     if (!pbTab.disabled) {
-                        pbTab.title = "PB-Band（" + data.pb_label + "：分母与台阶见底部图注）";
+                        pbTab.title = "PB-Band（" + data.pb_label + "：分母为"
+                            + pepbPbDenom(isHk ? "hk" : "") + "，台阶见底部图注）";
                     }
                 }
                 var denomLabel = isPe ? "EPS(TTM)" : (isHk ? "BPS(年报)" : "BPS(MRQ)");
