@@ -44,15 +44,21 @@ A 股个股数据源（在线，无本地兜底）：
     这两个「填错不报错」的坑是本模块接港股时最容易踩的，别改成数字。
   - 10Y 日频实测 2462 行、单次 0.55~1.7s，**不翻页**（`_PAGE_SIZE` /
     `TotalNum` 那套翻页判停只服务 A 股接口）。
+  - **字段缺失按「剔除」处理，不静默丢行**：``N002``（收盘）/ ``N009``（估值）为
+    null 或空串时折成 NaN 交给 `_join_series` 计进 ``dropped``，图注的「剔除 N 天」
+    与实际一致；只有「连日期都解析不出」的行才丢（协议级噪声，无法定位到某一天）。
+    依赖的 eltdx 版本较新：缺 ``hk_pepb_band`` / ``mg_hk_base_url`` /
+    ``DEFAULT_MG_HK_BASE_URL`` 三处任一，都会收敛成「请升级 eltdx」的 `DataFetchError`。
 
 ## 港股口径（与 A 股的两处差异，别照抄）
   - **PB 的分母是「最新年报」每股净资产，不是 MRQ**：港股 F10 的资产负债表本身
     有季报（腾讯 2026-09-30 净资产 1639 亿元、06-30 1496 亿元），但 PB 序列的
     分母从 2026-04 起一直停在年报值（140.5），下一次跳变要等 2027 年 3~4 月
     ⇒ 标签只能写 ``PB(年报)``，套 A 股的 MRQ 会让图注与数据自相矛盾。
-  - **收盘与估值同一个响应** ⇒ 不存在「估值日缺收盘」这类剔除，``dropped``
-    只剩「PE ≤ 0（亏损期）」一种；整段亏损时服务端把 N004~N008 置 null，
-    本模块只用正 PE 样本分档，与 A 股同解。
+  - **收盘与估值同一个响应** ⇒ 不存在 A 股那种「估值日缺收盘」的两源对齐剔除；
+    ``dropped`` 的成因是「PE ≤ 0（亏损期）」与「该行缺收盘/缺估值」两类（后者由
+    `_wire_float` 折成 NaN 后仍进 `_join_series` 计数，不会静默丢行）。整段亏损时
+    服务端把 N004~N008 置 null，本模块只用正 PE 样本分档，与 A 股同解。
 
 指数数据源（在线，无本地兜底）：
   - 一个请求同时给点位与估值：``GET perf/index-perf?indexCode=&startDate=&endDate=``，
@@ -233,6 +239,10 @@ _HK_PERIOD = "D"                       # D=日频 / W=周 / M=月
 # 港股口径标签：PB 的分母是**最新年报**每股净资产（实证见模块 docstring），
 # 不套 A 股的 MRQ —— 两处用同一个词，图注会与数据自相矛盾。
 _HK_KIND_LABEL = {"pe": "PE(TTM)", "pb": "PB(年报)"}
+# 旧版 eltdx 的兜底文案（SSOT）：requirements 只卡 >=3.3.2，而港股这条链要的是
+# 三样东西 —— `hk_pepb_band` 方法、`mg_hk_base_url` 构造参数、`DEFAULT_MG_HK_BASE_URL`
+# 常量。三处任一缺失都不能让面板裸炸成 500，所以缺口的文案统一引这一句。
+_ELTDX_HK_HINT = "请升级 eltdx（pip install -U eltdx）后重试"
 
 # 指数市场白名单：比个股多一个 ds —— ds 段只有指数（中证扩展指数 932xxx 等），
 # 但 eltdx 的估值序列不认它，所以它不在上面的个股白名单里。
@@ -681,6 +691,23 @@ def _hk_client():
     return F10Client(timeout=_F10_TIMEOUT_SEC, mg_hk_base_url=_hk_base_url_v4())
 
 
+def _wire_float(raw) -> float:
+    """网关字段 → float；**缺失 / 非数值 / 非有限值统一折成 NaN**，不在这里丢行。
+
+    港股的收盘（N002）与估值（N009）在同一个响应里，但两者都可能是 null 或空串
+    （服务端按标的/日期给不全时）。若在这一层 `continue`，这些行既不会进 `raw`、
+    也不会进任何剔除计数 —— 图注的「剔除 N 天」就会比实际少，与 A 股链
+    （`n_no_close` / `n_non_pos` 两类都计数）的契约不一致。
+    NaN 交给 `_join_series` 后会被归到「无价」（收盘 NaN）或「非正值」（估值 NaN）
+    那一格，计数与留痕都在同一处产生。
+    """
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float("nan")
+    return val if math.isfinite(val) else float("nan")
+
+
 def _fetch_hk_series(code5: str, kind: str, window: str):
     """港股 F10 **一次取全**日频序列 → [(YYYY-MM-DD, 收盘, 估值), ...]（升序）。
 
@@ -693,14 +720,27 @@ def _fetch_hk_series(code5: str, kind: str, window: str):
     页级重试沿用 `_VALUATION_RETRIES`（丢连接是同一个网关家族的老毛病）。
     服务端 ``ErrorCode != 0``（实测代码不存在 → -1005「数据库执行失败」）在这里
     收敛成领域异常，不留给调用方去猜「空序列 = 没这只票」。
+
+    **字段缺失不在这里丢行**：能解析出日期的行一律返回，``N002`` / ``N009`` 缺失
+    折成 NaN 交给 `_join_series` 计数（见 `_wire_float`）—— 「这一天没收盘」和
+    「这一天亏损」在图注上是两个数，但都必须出现在剔除账里。
     """
-    client = _hk_client()
+    try:
+        client = _hk_client()
+    except (ImportError, AttributeError, TypeError) as exc:
+        # `_hk_client` 只做「导入 F10Client + 解析网关地址 + 构造」三件事，这里抛的
+        # 三类异常都等价于「所装 eltdx 没有港股支持」：旧版缺 `DEFAULT_MG_HK_BASE_URL`
+        # 是 ImportError、缺 `mg_hk_base_url` 形参是 TypeError（实测老版本两者都缺）。
+        # 不收敛的话面板拿到的是 500 + ImportError 栈，读不出「装个新版就好」。
+        raise DataFetchError(
+            f"当前 eltdx 版本不支持港股 PE/PB band"
+            f"（{type(exc).__name__}: {exc}）：{_ELTDX_HK_HINT}") from exc
     fetch = getattr(client, "hk_pepb_band", None)
     if fetch is None:
         # 旧版 eltdx 没有这个入口（本机实测 3.3.7 有；requirements 只卡 >=3.3.2）。
         # 不接的话用户看到的是 500 + AttributeError，读不出「升级依赖」这件事。
         raise DataFetchError(
-            "当前 eltdx 没有 hk_pepb_band（港股 PE/PB band）接口，请升级 eltdx 后重试")
+            f"当前 eltdx 没有 hk_pepb_band（港股 PE/PB band）接口：{_ELTDX_HK_HINT}")
     resp = None
     last = None
     for attempt in range(1 + _VALUATION_RETRIES):
@@ -732,13 +772,11 @@ def _fetch_hk_series(code5: str, kind: str, window: str):
             continue
         date_iso = _norm_date(row.get("N001"))
         if len(date_iso) != 10:
+            # 没有日期就画不到横轴上，这不是"这一天缺值"，是协议级噪声 —— 只能丢，
+            # 也没法留痕（连它是哪天都不知道）。有日期但没价/没估值的行不在此列。
             continue
-        try:
-            close = float(row.get("N002"))
-            value = float(row.get("N009"))
-        except (TypeError, ValueError):
-            continue
-        parsed.append((date_iso, close, value))
+        parsed.append((date_iso, _wire_float(row.get("N002")),
+                       _wire_float(row.get("N009"))))
     # 服务端按日期**降序**给（首行是最新一天）：统一翻成升序再按日去重，
     # 与 A 股链的 `_fetch_valuation_series` 同一条「升序 + 同日留最后一条」契约。
     dedup = {}
@@ -1085,8 +1123,11 @@ def _join_series(raw_series, close_map):
 def _hk_series(code5: str, kind: str, window: str):
     """港股：一次取数 → 与 `_stock_series` **同形的 7 元组**（面板与统计共用）。
 
-    收盘就在同一条响应里，所以 ``close_map`` 由自己建；剔除只剩「PE ≤ 0」一类，
-    ``no_close`` 恒为 0（服务端每一行都带收盘）。
+    收盘就在同一条响应里，所以 ``close_map`` 由自己建。剔除仍走共用的
+    `_join_series` 两格，另在 ``drop_info`` 里单独记 ``missing``（估值字段缺失的
+    行数）：这些行与「亏损期」在 `_join_series` 里同归 ``non_pos``，但对外文案
+    必须分得清「亏」和「没数据」—— ``non_pos == raw`` 只有在 ``missing == 0``
+    时才能解释成「整段亏损」。
 
     传输层异常在这一层收敛成 `DataFetchError`（与 `_stock_series` 同一手法）：
     网关超时不该穿透成 500，前端也就能把「不可达」与「没有这只票」分开显示。
@@ -1100,9 +1141,11 @@ def _hk_series(code5: str, kind: str, window: str):
             raise
         raise err from exc
     close_map = {d: c for d, c, _v in raw}
+    missing = sum(1 for _d, _c, v in raw if not math.isfinite(v))
     dates, closes, values, denoms, n_no_close, n_non_pos = _join_series(
         [(d, v) for d, _c, v in raw], close_map)
-    drop_info = {"raw": len(raw), "no_close": n_no_close, "non_pos": n_non_pos}
+    drop_info = {"raw": len(raw), "no_close": n_no_close, "non_pos": n_non_pos,
+                 "missing": missing}
     return (dates, closes, values, denoms, n_no_close + n_non_pos,
             (raw[-1][0], raw[-1][2]), drop_info)
 
@@ -1131,15 +1174,26 @@ def _build_hk_payload(market: str, code: str, kind: str, window: str):
     dates, closes, values, denoms, dropped, _raw, drop = _hk_series(
         code, kind, window)
     empty_error = (f"{market}{code} 在 {window} 窗口内没有可用的 {label} 序列"
-                   f"（剔除 {dropped} 个非正值交易日）")
-    if not dates and drop["raw"] and drop["non_pos"] == drop["raw"]:
-        # 整段亏损（港股里很常见：康方生物 09926 的 10Y 全是负 PE）：报「没有
-        # 序列」会让人以为代码错了或接口坏了，真正原因是这条链**定义不出**带线。
-        empty_error = (f"{market}{code} 在 {window} 窗口内的 {drop['raw']} 个交易日"
-                       f"全部处于亏损期（{label} ≤ 0），画不出估值带")
+                   f"（剔除 {dropped} 个无价/非正值交易日）")
+    # 剔除措辞：只有「估值 ≤ 0 且一行不缺」才叫亏损期；一旦有缺收盘 / 缺估值的行，
+    # 就退回与 A 股同一个词「亏损/无价」—— 天数仍是准确的合计，别把它说成全是亏损。
+    dropped_reason = "亏损期"
+    if drop["missing"] or drop["no_close"]:
+        dropped_reason = "亏损/无价"
+    if not dates and drop["raw"]:
+        if drop["missing"]:
+            # 估值字段缺失（N009 null / 空串）：与亏损期同归 non_pos，但**不能说成亏损**
+            # —— 服务端也可能只是这一段没给估值。文案要能区分"亏"与"没数据"。
+            empty_error = (f"{market}{code} 在 {window} 窗口内的 {drop['raw']} 个交易日"
+                           f"全部没有可用估值（{label} 缺失或 ≤ 0），画不出估值带")
+        elif drop["non_pos"] == drop["raw"]:
+            # 整段亏损（港股里很常见：康方生物 09926 的 10Y 全是负 PE）：报「没有
+            # 序列」会让人以为代码错了或接口坏了，真正原因是这条链**定义不出**带线。
+            empty_error = (f"{market}{code} 在 {window} 窗口内的 {drop['raw']} 个交易日"
+                           f"全部处于亏损期（{label} ≤ 0），画不出估值带")
     return _finish_payload(
         market, code, kind, window, dates, closes, values, denoms, dropped,
-        is_index=False, source="tdxhk", dropped_reason="亏损期",
+        is_index=False, source="tdxhk", dropped_reason=dropped_reason,
         empty_error=empty_error,
         indicator=label, pb_label=_HK_KIND_LABEL["pb"])
 

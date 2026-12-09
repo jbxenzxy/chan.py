@@ -1120,6 +1120,134 @@ def test_hk_chain():
     print("[PASS] ⑯ 港股链路")
 
 
+# ── ⑰ 港股字段缺失 / 旧版依赖 ─────────────────────────────────────────
+def _wire_client(rows):
+    """把一组 wire 行包成假 F10Client（只提供 hk_pepb_band）。"""
+    class _RS:
+        def __init__(self, rws):
+            self.rows = tuple(dict(r) for r in rws)
+
+    class _Resp:
+        error_code = 0
+
+        def __init__(self, rws):
+            self.result_sets = (_RS(rws),)
+
+    class _Client:
+        def hk_pepb_band(self, code, *, sjfw="", tab_value="", hqzq=""):
+            return _Resp(rows)
+
+    return _Client()
+
+
+def test_hk_missing_fields():
+    """⑰ 缺字段必须进剔除账（不许静默丢行）+ 旧版 eltdx 一律收敛成「升级」。"""
+    orig = AppPEPB._hk_client
+
+    # ① N009 为 null 的行：既要留在 raw 里（不静默丢），又必须计进 dropped；
+    #    能用的行照常出图，措辞不能说成「全是亏损」。
+    rows = [
+        {"N001": "2024-01-09", "N002": 200.0, "N009": None},   # 估值缺失
+        {"N001": "2024-01-08", "N002": 200.0, "N009": 40.0},
+        {"N001": "2024-01-05", "N002": 120.0, "N009": 30.0},
+        {"N001": "2024-01-04", "N002": 100.0, "N009": -8.0},   # 亏损期
+        {"N001": "2024-01-03", "N002": 100.0, "N009": "25.0"},  # 字符串数值照收
+    ]
+    AppPEPB._hk_client = lambda: _wire_client(rows)
+    AppPEPB.clear_cache()
+    try:
+        d = AppPEPB.call_pepb("hk", "00700", "pe", "10Y")
+        raw = AppPEPB._fetch_hk_series("00700", "pe", "10Y")
+        series = AppPEPB._hk_series("00700", "pe", "10Y")
+    finally:
+        AppPEPB._hk_client = orig
+        AppPEPB.clear_cache()
+
+    _check(len(raw) == 5,
+           f"⑰ 解析层把有日期的行丢了（连日期都没有才允许丢）: {len(raw)}")
+    _check(d["dates"] == ["2024/01/03", "2024/01/05", "2024/01/08"],
+           f"⑰ 缺估值/亏损行应被剔除、其余照出: {d['dates']}")
+    _check(d["value"] == [25.0, 30.0, 40.0], f"⑰ 估值序列不对: {d['value']}")
+    _check(d["stats"]["dropped"] == 2,
+           f"⑰ N009 为 null 的行没进剔除账（图注会少算一天）: {d['stats']['dropped']}")
+    _check(d["stats"]["dropped_reason"] == "亏损/无价",
+           "⑰ 有缺字段行时措辞不许说成全是亏损: "
+           f"{d['stats']['dropped_reason']}")
+    drop = series[-1]
+    _check(drop == {"raw": 5, "no_close": 0, "non_pos": 2, "missing": 1},
+           f"⑰ drop_info 口径不对（missing 要单独记）: {drop}")
+
+    # ② N002（收盘）为 null：归「无价」那格，同样要计数
+    rows2 = [
+        {"N001": "2024-01-02", "N002": None, "N009": 20.0},
+        {"N001": "2024-01-03", "N002": 100.0, "N009": 20.0},
+    ]
+    AppPEPB._hk_client = lambda: _wire_client(rows2)
+    AppPEPB.clear_cache()
+    try:
+        d2 = AppPEPB.call_pepb("hk", "00700", "pe", "1Y")
+    finally:
+        AppPEPB._hk_client = orig
+        AppPEPB.clear_cache()
+    _check(d2["dates"] == ["2024/01/03"] and d2["stats"]["dropped"] == 1,
+           f"⑰ 缺收盘的行没进剔除账: {d2['dates']}/{d2['stats']['dropped']}")
+    _check(d2["stats"]["dropped_reason"] == "亏损/无价",
+           f"⑰ 缺收盘时措辞不对: {d2['stats']['dropped_reason']}")
+
+    # ③ 整段 N009 为 null：文案必须说「没有可用估值」，不能说成「全部亏损」
+    AppPEPB._hk_client = lambda: _wire_client(
+        [{"N001": "2024-01-02", "N002": 100.0, "N009": None}])
+    AppPEPB.clear_cache()
+    try:
+        AppPEPB.call_pepb("hk", "00700", "pe", "1Y")
+    except DataFetchError as exc:
+        msg = str(exc)
+        _check("全部没有可用估值" in msg and "画不出估值带" in msg,
+               f"⑰ 整段缺估值的文案没区分「亏」与「没数据」: {msg}")
+        _check("亏损期" not in msg,
+               f"⑰ 整段缺估值不许说成亏损期: {msg}")
+    else:
+        _check(False, "⑰ 整段缺估值时没有抛错")
+    finally:
+        AppPEPB._hk_client = orig
+        AppPEPB.clear_cache()
+
+    # ④ 旧版 eltdx：缺网关常量（ImportError）/ 构造参数（TypeError）都要说「升级」
+    for exc_type in (ImportError, TypeError):
+        def _raise(_t=exc_type):
+            raise _t("mock: no hk support")
+
+        AppPEPB._hk_client = _raise
+        AppPEPB.clear_cache()
+        try:
+            AppPEPB.call_pepb("hk", "00700", "pe", "1Y")
+        except DataFetchError as exc:
+            _check("升级 eltdx" in str(exc),
+                   f"⑰ {exc_type.__name__} 没收敛成「升级 eltdx」的文案: {exc}")
+        else:
+            _check(False, f"⑰ _hk_client 抛 {exc_type.__name__} 时没有抛错")
+        finally:
+            AppPEPB._hk_client = orig
+            AppPEPB.clear_cache()
+
+    # ⑤ 回归：全负 N009（无缺失）仍判「全部处于亏损期」
+    AppPEPB._hk_client = lambda: _wire_client([
+        {"N001": "2024-01-02", "N002": 100.0, "N009": -8.0},
+        {"N001": "2024-01-03", "N002": 100.0, "N009": -9.0}])
+    AppPEPB.clear_cache()
+    try:
+        AppPEPB.call_pepb("hk", "09926", "pe", "1Y")
+    except DataFetchError as exc:
+        _check("全部处于亏损期" in str(exc),
+               f"⑰ 纯亏损样本被改口径了: {exc}")
+    else:
+        _check(False, "⑰ 纯亏损样本没有抛错")
+    finally:
+        AppPEPB._hk_client = orig
+        AppPEPB.clear_cache()
+    print("[PASS] ⑰ 港股字段缺失 / 旧版依赖")
+
+
 def main():
     print("===== PE/PB Band 行为护栏（eltdx 估值序列口径）=====")
     for fn in (test_norm_date, test_band_mults,
@@ -1127,7 +1255,8 @@ def main():
                test_reject_paths, test_caliber_pins,
                test_frontend_contract, test_route_registered,
                test_no_persistence, test_real_render, test_label_avoidance,
-               test_index_chain, test_coverage_truncation, test_hk_chain):
+               test_index_chain, test_coverage_truncation, test_hk_chain,
+               test_hk_missing_fields):
         fn()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:
