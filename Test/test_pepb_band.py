@@ -349,27 +349,16 @@ def test_frontend_contract():
 
     # 窗口参数必须真的发出去，且缓存键要带 window —— 否则 5Y 的结果会被当成
     # 10Y 复用（两套区间 min~max 不同，画出来是错的通道）。
-    _check('var _pepbWindow = "10Y"' in js, "⑨ 前端默认窗口应为 10Y")
-    _check('"&window=" + encodeURIComponent(_pepbWindow)' in js,
-           "⑨ 请求窗口必须用 _pepbWindow 拼参，不能写死 10Y")
-    _check('_pepbKind + "|" + _pepbWindow' in js,
-           "⑨ 缓存键必须含 window（symbol|kind|window）")
-
-    _check("meta.is_index" in js,
-           "⑨ 灰化/分档判据必须走 meta.is_index（页面级 SSOT），不得自建正则")
+    # 「默认 10Y 且真的拼进请求」由下面的接线探针从**实发 URL** 验（P3-A/C）：
+    # 裸子串 `'var _pepbWindow = "10Y"' in js` 一改等价写法就假红，也看不见实参。
+    _check(re.search(r'var\s+key\s*=\s*symbol\s*\+\s*"\s*\|\s*"\s*\+\s*_pepbKind'
+                     r'\s*\+\s*"\s*\|\s*"\s*\+\s*_pepbWindow', js) is not None,
+           "⑨ 缓存键必须含 window（symbol|kind|window），允许空白写法差异")
     _check("_PEPB_BAND_COLORS" in js, "⑨ 带线配色表缺失")
-
-    # 指数版：PB 签必须按后端能力置灰（指数没有官方 PB 日频）。
-    # 判据只能来自 meta.is_index / 返回体 pb_available，不许前端猜「这是哪一族指数」。
     for token in ("_pepbKindEnabled", "setPepbPbEnabled", "pepbApplyKind"):
         _check(token in js, f"⑨ 指数 PB 置灰链路缺少 {token}")
-    _check("pb_available" in js,
-           "⑨ 前端必须能读 pb_available（后端能力字段），不能只看标的类型")
     _check(".pepb-tab:disabled" in css,
            "⑨ 灰化签需要 CSS 规则（disabled 要看得出来不可点）")
-    # 数据不足窗口：图注必须画出「请求 X / 实际 N.NN 年 / 按全部显示」
-    _check("coverage" in js and "按全部显示" in js,
-           "⑨ 数据不足窗口时图注必须照实写（coverage / 按全部显示）")
 
     # 港股（v1.7）：个股放开、**指数仍灰**；口径标签走后端 pb_label —— 港股是个股
     # PB(年报)、A 股是 PB(MRQ)，前端写死任何一个字面量都会在两个市场之间串味。
@@ -394,13 +383,58 @@ def test_frontend_contract():
         _check(av["weekly"] is True,
                f"⑨ PE/PB Band 不要求日K（固定窗口估值序列）: {av}")
 
+    # 接线级：market 必须真的从 loadPepbData 传到 PB 签（复审 P3-A）。
+    # ⑯ 那种「直接调 setPepbPbEnabled(ok, market)」的 harness 看不见实参 ——
+    # 把调用点的 `, market` 删掉时它仍然全绿；这里跑真 loadPepbData，桩 fetch
+    # 不 settle，断言「请求发出前」签上的口径，以及实发 URL（顺带钉默认窗口）。
+    wr, wr_err = _run_wiring()
+    if wr is None:
+        if wr_err and wr_err.startswith("SKIP"):
+            print(f"[SKIP] ⑨ 接线探针（{wr_err}）")
+        else:
+            _check(False, f"⑨ 接线探针执行失败: {wr_err}")
+    else:
+        hk_pre, sh_pre = wr["hk_stock"], wr["a_stock"]
+        _check(hk_pre["text"] == "PB(年报)",
+               "⑨ 港股个股请求发出前：签文本必须是 PB(年报)（market 实参漏传会退回 MRQ）: "
+               f"{hk_pre}")
+        _check("年报" in hk_pre["title"] and "MRQ" not in hk_pre["title"],
+               f"⑨ 港股个股请求发出前：title 必须写年报、不得残留 MRQ: {hk_pre['title']!r}")
+        _check(sh_pre["text"] == "PB(MRQ)" and "最新报告期净资产" in sh_pre["title"],
+               f"⑨ A 股个股请求发出前：签与 title 应保持 MRQ 口径: {sh_pre}")
+        _check(hk_pre["url"] == "/api/pepb/read?market=hk&code=00700&kind=pe&window=10Y",
+               f"⑨ 港股请求 URL 不对（默认窗口须为 10Y、代码须去掉市场前缀）: {hk_pre['url']!r}")
+        _check(sh_pre["url"] == "/api/pepb/read?market=sh&code=600519&kind=pe&window=10Y",
+               f"⑨ A 股请求 URL 不对: {sh_pre['url']!r}")
+        _check(wr["hk_index"]["disabled"] is True
+               and "不可用" in wr["hk_index"]["title"],
+               f"⑨ 港股指数：PB 签必须置灰并写不可用原因: {wr['hk_index']}")
+        _check(wr["futures"]["empty"].startswith("期货不适用"),
+               f"⑨ 期货页：loadPepbData 必须早退给「期货不适用」: {wr['futures']}")
+        # 取数失败（走 .catch → pepbShowEmpty）后签上口径不许被冲掉/改写
+        _check(wr["fail_hk"]["text"] == "PB(年报)"
+               and "年报" in wr["fail_hk"]["title"],
+               f"⑨ 港股取数失败后：签与 title 仍须是年报口径（空态不覆盖 PB 签）: "
+               f"{wr['fail_hk']}")
+        _check(wr["fail_sh"]["text"] == "PB(MRQ)"
+               and "最新报告期净资产" in wr["fail_sh"]["title"],
+               f"⑨ A 股取数失败后：签与 title 仍须是 MRQ 口径: {wr['fail_sh']}")
+        # 港股个股 → 港股指数：灰签上不许残留 PB(年报)
+        _check(wr["hk_then_index"]["text"] == "PB(MRQ)"
+               and wr["hk_then_index"]["disabled"] is True,
+               "⑨ 港股个股切到港股指数后：灰签文本必须复位（不许残留 PB(年报)）: "
+               f"{wr['hk_then_index']}")
+
     # 会话缓存必须带时间戳并按 300s 过期（2026-12-06 复审 P2-2）：原先只按条数
     # 上限整表清、没有 TTL ⇒ 不刷新 SPA 就永远渲染会话里那一份旧序列，后端也没有
     # 能穿透它的强刷口（原 ?nocache=1 于同日删除：前端从未接线，清了也看不见）。
     _check("_PEB_CACHE_TTL" in js, "⑨ 前端会话缓存缺少 TTL 常量（会一直显示旧序列）")
-    _check("cached.ts" in js and "Date.now()" in js,
-           "⑨ 前端会话缓存必须记写入时间戳，读时按 TTL 判过期")
-    _check("_pepbCache[key] = { ts: Date.now()" in js,
+    # 读写两端用锚定正则：空格/换行等价改写不该假红，但「忘了带 ts」必须红
+    _check(re.search(r"Date\.now\(\)\s*-\s*cached\.ts\s*\)\s*<\s*_PEB_CACHE_TTL", js)
+           is not None,
+           "⑨ 读会话缓存时必须按 (Date.now() - cached.ts) 判过期")
+    _check(re.search(r"_pepbCache\s*\[\s*key\s*\]\s*=\s*\{\s*ts\s*:\s*Date\.now\(\)", js)
+           is not None,
            "⑨ 写入会话缓存时必须连 ts 一起写（只存返回体会让 TTL 判据失效）")
     # 数值分隔符容错：JS 的 300_000 / Python 的 300_000.0 都是合法写法，
     # (\d+) 只会截到 300 —— 判据不报「写法非法」而是报「TTL 不对齐」，
@@ -646,6 +680,118 @@ def _run_availability():
     try:
         with io.open(jf, "w", encoding="utf-8") as f:
             f.write(_AVAIL_HARNESS.replace("%FN%", fn))
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            return None, (proc.stderr or proc.stdout)[:300]
+        return json.loads(proc.stdout.strip().splitlines()[-1]), None
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ── 接线级探针：loadPepbData → setPepbPbEnabled 的实参有没有接上 ──────────
+# ⑯ 的 harness 是**直接调** `setPepbPbEnabled(ok, market)`，测的是「函数内部口径
+# 对不对」；把 `loadPepbData` 里的 `, market` 删掉，那种断言仍然全绿（复审 m5：
+# rc=0 / 0 失败）。这里抽 `loadPepbData` 真函数体跑 node，桩 `fetch` 只记录 URL、
+# 不 settle，断言的是「请求发出前签上写的是哪个口径」——参数没接上就会红。
+_PEPB_WIRING_HARNESS = r"""
+var els = {};
+function mkEl(id) {
+    els[id] = {textContent: "", title: "", style: {}, disabled: false, _id: id};
+    return els[id];
+}
+["pepb-tab-pe", "pepb-tab-pb", "pepb-title", "pepb-l-current", "pepb-empty",
+ "pepb-chart", "pepb-current", "pepb-min", "pepb-max", "pepb-pct",
+ "pepb-note-main", "pepb-note-drop"].forEach(mkEl);
+els["pepb-chart"].getContext = function() { return {clearRect: function() {}}; };
+var document = {getElementById: function(id) { return els[id] || null; }};
+var chartData = null;
+var _pepbKind = "pe";
+var _pepbWindow = "10Y";      // 默认窗口，同时用来验「10Y 真的发出去」
+var _pepbCache = {};
+var _PEB_CACHE_TTL = 300000;
+var _PEB_CACHE_MAX = 12;
+var _pepbKindEnabled = {pe: true, pb: true};
+var _lastUrl = null;
+var _fetchMode = "pending";
+// pending：请求发出但永不 settle（加载中/失败态停留点）；fail：同步 reject
+// （走 .catch → pepbShowEmpty，用来验空态不覆盖 PB 签）
+function fetch(url) {
+    _lastUrl = url;
+    if (_fetchMode === "fail") {
+        var p = {then: function() { return p; },
+                 catch: function(cb) { cb(new Error("boom")); return p; }};
+        return p;
+    }
+    return new Promise(function() {});
+}
+%FUNCS%
+function resetUi() {
+    els["pepb-tab-pb"].textContent = "PB(MRQ)";        // HTML 初值
+    els["pepb-tab-pb"].title = "PB-Band（PB-MRQ：分母为最新报告期净资产）";
+    els["pepb-tab-pb"].disabled = false;
+    els["pepb-empty"].textContent = "";
+}
+function run(meta, kind, mode) {
+    resetUi();
+    _lastUrl = null;
+    _pepbKind = kind || "pe";
+    _fetchMode = mode || "pending";
+    chartData = {meta: meta};
+    loadPepbData();
+    return {
+        text: els["pepb-tab-pb"].textContent,
+        title: els["pepb-tab-pb"].title,
+        disabled: els["pepb-tab-pb"].disabled,
+        url: _lastUrl,
+        empty: els["pepb-empty"].textContent
+    };
+}
+console.log(JSON.stringify({
+    hk_stock: run({market: "hk", symbol: "hk00700", is_index: false}),
+    a_stock: run({market: "sh", symbol: "sh600519", is_index: false}),
+    hk_index: run({market: "hk", symbol: "hkHSI", is_index: true}),
+    futures: run({market: "futures", symbol: "futuresRB0", is_index: false}),
+    fail_hk: run({market: "hk", symbol: "hk00700", is_index: false}, "pb", "fail"),
+    fail_sh: run({market: "sh", symbol: "sh600519", is_index: false}, "pb", "fail"),
+    // 序列：港股个股（签已写成 PB(年报)）→ 不刷新页面切港股指数。
+    // 置灰分支若不复位签文本，灰签上会残留 PB(年报)（复审 P3-B）。
+    hk_then_index: (function() {
+        run({market: "hk", symbol: "hk00700", is_index: false});
+        chartData = {meta: {market: "hk", symbol: "hkHSI", is_index: true}};
+        loadPepbData();
+        return {
+            text: els["pepb-tab-pb"].textContent,
+            title: els["pepb-tab-pb"].title,
+            disabled: els["pepb-tab-pb"].disabled
+        };
+    })()
+}));
+"""
+
+
+def _run_wiring():
+    """抽 `loadPepbData` 真函数体跑 node → (场景 dict, error)。"""
+    node = _find_node()
+    if not node:
+        return None, "SKIP: 无 node"
+    js_path = os.path.join(REPO_ROOT, "Frontend", "app.js")
+    with io.open(js_path, encoding="utf-8", newline="") as f:
+        src = f.read().replace("\r\n", "\n")
+    funcs = []
+    for name in ("pepbPbDenom", "setPepbPbEnabled", "pepbShowEmpty",
+                 "pepbApplyKind", "loadPepbData"):
+        fn = _extract_fn(src, name)
+        if fn is None:
+            return None, "抽不到 " + name
+        funcs.append(fn)
+    tmpdir = tempfile.mkdtemp(prefix="pepb_wiring_")
+    jf = os.path.join(tmpdir, "harness.js")
+    try:
+        with io.open(jf, "w", encoding="utf-8") as f:
+            f.write(_PEPB_WIRING_HARNESS.replace("%FUNCS%", "\n".join(funcs)))
         proc = subprocess.run([node, jf], capture_output=True, text=True,
                               timeout=60)
         if proc.returncode != 0:

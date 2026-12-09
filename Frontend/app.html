@@ -129,7 +129,7 @@
                  不再按 meta.is_index 灰化，v1.7 起放开港股个股）：A 股个股走 eltdx
                  估值序列（PE-TTM / PB-MRQ 都有），港股个股走 F10 港股 band 入口
                  （PE-TTM / PB(年报) 都有 10Y），中证/上证/北证50 族指数走中证官网
-                 （**只有 PE**，PB 签按返回体的 pb_available 置灰）。深证系/国证系/
+                 （**只有 PE**，PB 签按 meta.is_index 置灰）。深证系/国证系/
                  板块指数没有日频估值源，那是「族群级」判定，SSOT 在
                  App.AppPEPB._index_pe_source —— 由后端给拒绝文案、面板里显示，
                  前端**不复制**判定规则。

@@ -5938,8 +5938,9 @@
             var stock = !!(chartData && chartData.meta) && !fut;
             // PE/PB Band 对个股（A 股 / 港股）与 A 股指数都可用（v1.6 起不再按
             // is_index 灰化，v1.7 起放开港股个股）：三条取数链见下面第二段。
-            // 判据是后端下发的 meta.is_index / meta.market / 返回体的 pb_available
-            // （页面级 SSOT = App.AppUtils.is_index），前端不复制判定规则。
+            // 判据是后端下发的 meta.is_index / meta.market（页面级 SSOT =
+            // App.AppUtils.is_index），前端不复制判定规则。返回体的 pb_available
+            // 当前前端**不读**（PB 置灰只认 meta.is_index），注释别写反。
             // 与 panels 的差别：本按钮**不要求日K** —— 数据本身是固定窗口
             // （10Y 日频）的估值序列，跟当前看的是哪根周期无关。
             var isIndex = !!(chartData && chartData.meta && chartData.meta.is_index);
@@ -10819,7 +10820,7 @@
         //     4 个月），图上用到了当时市场
         //     不可能知道的分母；
         //   · 断点：PE ≤ 0（亏损期）的交易日后端已剔除，图上直接跨过去。
-        // 「指数有没有日频估值源」的判据走后端下发的 meta.is_index / pb_available
+        // 「指数有没有日频估值源」的判据走后端下发的 meta.is_index
         // （页面级 SSOT = App.AppUtils.is_index + AppPEPB._index_pe_source），
         // 前端**不复制**判定规则。
         // 浮层位置与「两融余额 / 市场量能」相撞 → 三者互斥；
@@ -10837,8 +10838,8 @@
         // 后端 300s + 前端 300s ≈ 10 分钟陈旧，可接受；要立刻看新数据得重开页面。
         var _PEB_CACHE_TTL = 300000;
         // 当前标的下各切换签是否可点。指数只有 PE（官方无 PB 日频）→ pb 置灰。
-        // 判据来自后端 meta.is_index（页面级 SSOT）+ 返回体的 pb_available，
-        // 前端不按代码段自行推断「这是哪一族指数」。
+        // 判据来自后端 meta.is_index（页面级 SSOT）；返回体的 pb_available 只作为
+        // payload 字段契约留着，前端当前不读 —— 也不按代码段推测「这是哪一族指数」。
         var _pepbKindEnabled = { pe: true, pb: true };
 
         // 带线颜色：从「历史高位」到「历史低位」由暖到冷，与站内红涨绿跌不冲突
@@ -10899,6 +10900,10 @@
             if (!tb) return;
             tb.disabled = !ok;
             if (!ok) {
+                // 置灰标的（指数）没有 PB 序列：任何按市场的口径标签都会暗示
+                // 「有数据、只是这里不可用」，所以统一复位成 HTML 初值 ——
+                // 否则「港股个股 → 港股指数」会残留 PB(年报)（复审 P3-B）。
+                tb.textContent = "PB(MRQ)";
                 tb.title = "PB-Band 不可用：指数没有官方 PB 日频序列（中证指数公司只公开 PE，PB 仅当日快照）";
                 return;
             }
