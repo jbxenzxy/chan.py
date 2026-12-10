@@ -5703,16 +5703,34 @@
         }
         window.deleteSelectedDraw = deleteSelectedDraw;
 
+        // 清空当前页面（code+freq）全部图元：水平线 / 倾斜线 / 文字标注一次清完。
+        //   2026-12-10 用户口径：「清空」是唯一入口，不再单独设「清空标注」——
+        //   画线是本页自有图元、标注在服务端（delete_all 一次请求），两者同一颗按钮收口。
+        //   本函数只做操作、不弹框：确认框在 UI 层 clearAllDrawsConfirm（行为测试直测本函数）。
         function clearAllDraws() {
             const key = _drawCurrentKey();
+            const before = _drawLines.length;
             _drawLines = _drawLines.filter(function(l) { return l.key !== key; });
-            _drawPersist();
+            if (_drawLines.length !== before) _drawPersist();   // 没删到线就不写盘
             _drawSelected = null;
             _drawSelMulti = [];
             _drawCancelGesture();
+            _deleteAllAnnotations();    // 标注侧：空集时内部直接返回，不发请求
             render();
         }
         window.clearAllDraws = clearAllDraws;
+
+        // 「清空」按钮的 UI 层：有东西才弹确认（空图点了不弹、不闪），确认后调核心。
+        //   文案点明「画线与标注」—— 一颗按钮管两类图元，别让人以为只清线。
+        function clearAllDrawsConfirm() {
+            const key = _drawCurrentKey();
+            const hasLines = _drawLines.some(function(l) { return l.key === key; });
+            const hasAnn = !!(annotations && annotations.length);
+            if (!hasLines && !hasAnn) return;
+            showConfirm("确定清空当前页面全部画线与文字标注吗？此操作不可撤销。")
+            .then(function(ok) { if (ok) clearAllDraws(); });
+        }
+        window.clearAllDrawsConfirm = clearAllDrawsConfirm;
 
         // ── 工具条拖拽（同花顺式：按住左端「画线」标题移动整条工具条）──
         // 纯几何：给定按下点/当前点/起始 left/top，算钳制后的新 left/top。
@@ -12457,39 +12475,37 @@
             }, 100);
         };
 
-        // 删除当前股票/周期全部标注
-        //   确认走 showConfirm（自实现模态，与全站同一个框）：点框外 / Esc 都＝取消，
-        //   与原生 confirm 的语义一致 —— 换自实现只改观感与样式，不改「怎样才算删」。
-        window.annotationDeleteAllGlobal = function() {
-            document.getElementById("annotation-menu").classList.remove("show");
+        // 清空当前股票/周期全部标注（服务端 delete_all，一次请求）。
+        //   入口只有画线工具条的「清空」（2026-12-10：与画线同一颗按钮收口，不再单独设
+        //   「清空标注」；原 window.annotationDeleteAllGlobal 随之下线 —— 唯一调用方没了）。
+        //   确认框在 clearAllDrawsConfirm，本函数只做删除，不弹框、不碰右键菜单 DOM。
+        function _deleteAllAnnotations() {
             if (!chartData || !chartData.meta) return;
+            if (!annotations || !annotations.length) return;   // 空集不发请求
             const code = chartData.meta.symbol;
             const freq = currentFreq;
-            showConfirm("确定删除当前股票 (" + code + ") " + freq + " 周期下的全部标注吗？")
-            .then(function(ok) {
-                if (!ok) return;
-                fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        action: "delete_all",
-                        code: code,
-                        freq: freq
-                    })
+            fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    action: "delete_all",
+                    code: code,
+                    freq: freq
                 })
-                .then(function(resp) { return resp.json(); })
-                .then(function(data) {
-                    if (data.ok) {
-                        annotations = [];
-                        // 整库清空了，选中键全部作废（否则 Del 会再去删不存在的一条）
-                        _annSelKey = null;
-                        _annSelMulti = [];
-                        render();
-                    }
-                })
-                .catch(function(err) { console.error("删除全部标注失败:", err); });
-            });
-        };
+            })
+            .then(function(resp) { return resp.json(); })
+            .then(function(data) {
+                if (data && data.ok) {
+                    annotations = [];
+                    // 整库清空了，选中键全部作废（否则 Del 会再去删不存在的一条）
+                    _annSelKey = null;
+                    _annSelMulti = [];
+                    _annotationClickTarget = null;
+                    render();
+                }
+            })
+            .catch(function(err) { console.error("清空标注失败:", err); });
+        }
 
         // 标注对话框键盘事件
         window.annotationDialogKeydown = function(e) {

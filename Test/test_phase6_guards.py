@@ -77,7 +77,10 @@ KLINE_PIPELINE = [
 #      都不许写死在此，否则每加一项都要来改注释 —— 而漏改不会有任何东西报红。）
 WINDOW_BASELINE = {
     '_dualZsDebugCount', '_isRenderingBottom', '_lastCalcRedRangeError', '_lastGrayStatus',
-    '_lastRedFrameStatus', 'annotationAdd', 'annotationDeleteAllGlobal', 'annotationDeleteAnnotation',
+    # 2026-12-10：annotationDeleteAllGlobal 随「清空标注」按钮一并下线 ——
+    #   清空标注并入工具条「清空」（clearAllDraws → _deleteAllAnnotations），
+    #   该 window 函数已无任何调用方，故从基线移除（不是漏登记）。
+    '_lastRedFrameStatus', 'annotationAdd', 'annotationDeleteAnnotation',
     'annotationDialogCancel', 'annotationDialogConfirm', 'annotationDialogKeydown', 'annotationEditAnnotation',
     'annotationReplayToHere', 'bspFilterSelectAll', 'bspFilterSelectNone', 'cancelSelectedPoint',
     'clearHistory', 'clearInput', 'closeAmoPanel', 'closeBspSettings',
@@ -104,7 +107,11 @@ WINDOW_ALLOWED_NEW = {"ChanApp", "stockTpslFromMenu", "stockTpslCancel",
                       # app.js 内部的「点击面板外」监听与 toggleEnergyPanel 调用，
                       # app.html 没有任何内联事件引用它 ⇒ 归「登记性新增」，
                       # 不进 WINDOW_INLINE_BRIDGES（③b 要求桥必须被 html 引用）。
-                      "closeEnergyPanel"}
+                      "closeEnergyPanel",
+                      # clearAllDraws：2026-12-10 起不再是 html 内联桥（「清空」按钮改指
+                      # clearAllDrawsConfirm，确认框那一层），但 window 绑定保留为调试口径，
+                      # 故按「登记性新增」归此处。③b 的「登记 => 必被 html 引用」对它不适用。
+                      "clearAllDraws"}
 # 允许的登记性新增（HTML 内联事件桥）
 # app.html 的 on* 属性在**全局作用域**执行，而 app.js 的业务函数都在 IIFE
 # 闭包内 —— 不挂 window 时点击即抛 ReferenceError。两起真实故障（自动下单开关
@@ -134,7 +141,12 @@ WINDOW_INLINE_BRIDGES = {
     "onCodeInputFocus",
     # 画线工具（同花顺式线段/水平线，2026-11-18）：app.html 工具条/按钮的
     # onclick 内联桥，四个均在 app.html 有引用、app.js 有 window 绑定。
-    "toggleDrawToolbar", "setDrawMode", "deleteSelectedDraw", "clearAllDraws",
+    "toggleDrawToolbar", "setDrawMode", "deleteSelectedDraw",
+    #   clearAllDrawsConfirm <- app.html onclick="clearAllDrawsConfirm()"（工具条「清空」）
+    #     2026-12-10：确认框从核心操作里分出来单挂一层，html 引用的就是它。
+    #     clearAllDraws 因此**退出 ③b 桥名单**（html 不再直接引用它），改登记在
+    #     WINDOW_ALLOWED_NEW —— window 绑定本身保留（控制台/调试口径，S8 仍钉着）。
+    "clearAllDrawsConfirm",
     # 图层开关（2026-11-20）：原顶栏「分型 / 笔 / 线段 / 中枢 / 买卖点」5 颗常驻按钮
     # （≈260–310px，窄屏把「设置 / 刷新」挤出横向视野）收进「显示设置」抽屉，抽屉里的
     # checkbox 用内联 onchange="onOverlayChange(this)" 引用它 ⇒ 必须挂 window 才调得到。

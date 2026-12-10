@@ -27,9 +27,11 @@
      Ctrl 不参与多选 —— 原生「Ctrl+点击=区间选择 / Ctrl+拖动=测量框」全保留。
   ⑥ 文字标注上工具条（2026-12-10 用户口径）：倾斜线后的「A」= 原右键「添加标注」
      （点 A 再点 K 线 → 弹输入框，落定即回选择模式）；标注与画线共用同一套选中
-     范式（单击选中转红框 / Shift 多选 / 「删除」与 Del 一次删整组）；「清空标注」=
-     原右键「删除全部」；双击标注改文字。右键菜单只剩「取消选点 / 翻转视图 /
-     止盈止损 / 复盘」。**标注的落盘结构与后端 action 集合一个都没动** ——
+     范式（单击选中转红框 / Shift 多选 / 「删除」与 Del 一次删整组）；双击标注改
+     文字。右键菜单只剩「取消选点 / 翻转视图 / 止盈止损 / 复盘」。
+     ⑦ 清空收口（2026-12-10 用户口径）：不单独设「清空标注」——原「清空」一次清掉
+     本页所有水平线 / 倾斜线 / 文字标注（原右键「删除全部」的 delete_all 搬进核心），
+     有内容才弹确认；两条 title 按用户原文钉住。**标注的落盘结构与后端 action 集合一个都没动** ——
      「股票扫描 → 标注扫描」读的还是同一份标注库（S32 把这层钉住）。
 
 抽取手法与 test_measure_gesture.py 同型：注释感知花括号配平抽真实函数，
@@ -190,9 +192,10 @@ def static_checks():
         "t.tagName === 'INPUT'" in js and "deleteSelectedDraw(); e.preventDefault();" in js)
     rec("S7", "画线手势 click 守卫吞掉尾巴 click",
         "if (_drawClickGuardArmed) { _drawClickGuardArmed = false; return; }" in js)
-    rec("S8", "导出工具条入口供内联 onclick 调用",
+    rec("S8", "导出工具条入口供内联 onclick 调用（含「清空」的确认层）",
         all(x in js for x in ("window.toggleDrawToolbar", "window.setDrawMode",
-                              "window.deleteSelectedDraw", "window.clearAllDraws")))
+                              "window.deleteSelectedDraw", "window.clearAllDraws",
+                              "window.clearAllDrawsConfirm")))
     rec("S9", "画布事件注册齐全（down/move/up/leave）",
         all(x in js for x in ('canvas.addEventListener("mousedown", onMouseDown)',
                               'canvas.addEventListener("mousemove", onMouseMove)',
@@ -316,6 +319,8 @@ def static_checks():
         _a_pos > 0 and
         "setDrawMode('annotation')" in html and
         'aria-label="添加标注"' in html and '>A</button>' in _bar2 and
+        # 2026-12-10 用户原文（鼠标悬停提示）
+        'title="标注：点K线添加文字标注"' in _bar2 and
         '.draw-tool-a {' in css and 'draw-tool-icon draw-tool-a' not in html)
     rec("S27", "右键菜单撤净标注四项（节点与 onContextMenu 引用同去，视图类仍在）",
         all(x not in html for x in ('annotation-menu-add', 'annotation-menu-del-all',
@@ -324,13 +329,31 @@ def static_checks():
         all(x not in _ctx_fn for x in ('menuDeleteOne', 'menuEditOne', 'menuAdd', 'menuDelAll')) and
         'menuDivider.' not in _ctx_fn and
         'annotation-menu-tpsl' in html and 'annotation-menu-replay' in html)
-    rec("S28", "「删除」同时覆盖画线与标注；「清空标注」= 原「删除全部」",
+    rec("S28", "「删除」同时覆盖画线与标注（一次删整个选中集）",
         "[_drawSelected].concat(_drawSelMulti)" in _del_fn and
         "_annPruneSelection()" in _del_fn and
         "_deleteAnnotations(annKeys)" in _del_fn and
-        'id="draw-tool-clear-ann"' in _bar2 and
-        'onclick="annotationDeleteAllGlobal()"' in _bar2 and
         "deleteSelectedDraw(); e.preventDefault();" in js)
+    # ── 2026-12-10 用户口径 ⑵⑶：「清空」收口画线+标注，两条 title 换成原文 ──
+    _clear_fn = seg(js, "function clearAllDraws()", "window.clearAllDraws = clearAllDraws;")
+    _clear_ui = seg(js, "function clearAllDrawsConfirm()",
+                    "window.clearAllDrawsConfirm = clearAllDrawsConfirm;")
+    _del_all_fn = seg(js, "function _deleteAllAnnotations()", "// 标注对话框键盘事件")
+    rec("S33", "「清空」= 本页画线+标注一次清；无独立「清空标注」；两条 title 为原文",
+        _clear_fn != "" and _clear_ui != "" and _del_all_fn != "" and
+        "_deleteAllAnnotations();" in _clear_fn and
+        "return l.key !== key;" in _clear_fn and
+        "if (!hasLines && !hasAnn) return;" in _clear_ui and
+        "clearAllDraws();" in _clear_ui and
+        'action: "delete_all"' in _del_all_fn and
+        "if (!annotations || !annotations.length) return;" in _del_all_fn and
+        'id="draw-tool-clear-ann"' not in _bar2 and
+        "annotationDeleteAllGlobal" not in _bar2 and
+        # 只钉「绑定本身」下线：注释里留档旧函数名是有意义的考古线索，不该被判红
+        "window.annotationDeleteAllGlobal =" not in js and
+        'id="draw-tool-clear" onclick="clearAllDrawsConfirm()" '
+        'title="清空当前页面所有画线/标注"' in _bar2 and
+        'title="标注：点K线添加文字标注"' in _bar2)
     rec("S29", "标注选中范式与画线同款：键身份 + Shift toggle + 主选中退位 + 不启动拖动",
         "let _annSelKey = null;" in js and "let _annSelMulti = [];" in js and
         "_annSelKey = _annSelMulti.pop() || null" in _down_fn and
@@ -374,7 +397,8 @@ FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxT
        "_drawReanchor", "drawGlobalIdxToX", "drawXToGlobalIdx",
        "drawPointSegDist", "drawHitTest", "drawDrawings", "_drawMousePos",
        "_drawHandleDown", "_drawHandleMove", "_drawHandleUp", "_drawCancelGesture",
-       "deleteSelectedDraw", "clearAllDraws", "_drawToolbarPos", "_drawToolbarDock",
+       "deleteSelectedDraw", "clearAllDraws", "clearAllDrawsConfirm",
+       "_drawToolbarPos", "_drawToolbarDock",
        "_drawBindToolbarDrag", "_drawToolbarDragArmed",
        "getAnnotationLayout", "_annKeyOf", "_annByKey", "_annIsSelected",
        "_annPruneSelection", "_annHitTest", "_klineDateAt",
@@ -417,6 +441,7 @@ function reset(){ _drawLines=[]; _drawMode='segment'; _drawSelected=null; _drawS
   annotations=[]; _annSelKey=null; _annSelMulti=[]; _annotationClickTarget=null;
   _annotationTargetDate=''; _annotationTargetY=0; viewOffset=0;
   annAddCalls.length=0; annEditCalls.length=0; annDeleted.length=0;
+  _clearAnnCalls=0; confirmCalls.length=0; _confirmAnswer=true;
   chartData=mkChart(); currentFreq='5m'; renderCalls.length=0; _stroke.length=0; _syncCalls.length=0; }
 const ev=(x,y,btn)=>({clientX:x,clientY:y,button:btn===undefined?0:btn,preventDefault(){}});
 const res=[];
@@ -464,6 +489,14 @@ window.annotationEditAnnotation = function(){
   annEditCalls.push(_annotationClickTarget ? (_annotationClickTarget.date + '|' + _annotationClickTarget.text) : null);
 };
 function _deleteAnnotations(keys){ annDeleted.push(keys.slice()); }
+// 清空标注（服务端 delete_all）：真实现走 fetch，这里只记调用 —— 请求体与
+// 「annotations 空集不发请求」由静态 S32/S33 覆盖，行为段只验「清空确实连标注一起收」
+let _clearAnnCalls=0;
+function _deleteAllAnnotations(){ _clearAnnCalls++; }
+// 「清空」确认框桩：返回同步 thenable（真 showConfirm 返回 Promise）——
+// clearAllDrawsConfirm 的回调因此同步执行，行为断言不必等微任务。
+const confirmCalls=[]; let _confirmAnswer=true;
+function showConfirm(msg){ confirmCalls.push(msg); return { then(cb){ cb(_confirmAnswer); } }; }
 // 可视 K 线（真机口径见 getVisibleKlines：slice(start, start+viewCount+2)）
 function getVisibleKlines(){
   if (!chartData || !chartData.klines) return [];
@@ -1000,6 +1033,53 @@ check('B55d',[_annSelKey,_drawSelected],[K1,null]);
 _press(760,190);                               // 点空白 ⇒ 两个选中集都清
 check('B55e',[_annSelKey,_annSelMulti.length],[null,0]);
 check('B55f',_drawLines.length,1);
+
+// ── B56 「清空」一次清掉本页画线与标注，其他图不动、没删到线不写盘 ──
+reset();
+_drawLines.push({id:1,key:'IF2606|5m',type:'horizontal',py:3500});
+_drawLines.push({id:2,key:'IF2606|5m',type:'segment',gx0:2,py0:3500,gx1:6,py1:3600});
+_drawLines.push({id:3,key:'rb|d',type:'horizontal',py:3400});
+annotations=[{date:'d001',text:'支撑',y_offset:0}];
+_drawSelected=_drawLines[0]; _drawSelMulti=[_drawLines[1]];
+_clearAnnCalls=0; persistCalls.length=0;
+clearAllDraws();
+check('B56a',_drawLines.length,1);            // 只剩别的图（rb|d）
+check('B56b',_drawLines[0].key,'rb|d');
+check('B56c',[_drawSelected,_drawSelMulti.length],[null,0]);
+check('B56d',_clearAnnCalls,1);               // 标注侧被叫到（水平线+倾斜线同一次收口）
+check('B56e',persistCalls.length,1);          // 真删到线 ⇒ 写盘一次
+
+// ── B56f 当前图无画线时清空不写盘（避免空写盘）──
+reset();
+_drawLines.push({id:9,key:'rb|d',type:'horizontal',py:3400});
+persistCalls.length=0;
+clearAllDraws();
+check('B56f',[_drawLines.length,persistCalls.length],[1,0]);
+
+// ── B57 确认口径：空图不弹框；有画线才弹；取消 = 什么都不动 ──
+reset();
+confirmCalls.length=0; _clearAnnCalls=0;
+clearAllDrawsConfirm();                       // 空图（无线无标注）
+check('B57a',[confirmCalls.length,_clearAnnCalls],[0,0]);
+_drawLines.push({id:1,key:'IF2606|5m',type:'horizontal',py:3500});
+_confirmAnswer=false;                         // 用户点「取消」
+clearAllDrawsConfirm();
+check('B57b',confirmCalls.length,1);
+check('B57c',_drawLines.length,1);            // 取消 ⇒ 线还在
+check('B57d',_clearAnnCalls,0);
+check('B57e',confirmCalls[0].indexOf('画线与文字标注')>=0,true);   // 文案点明两类图元
+_confirmAnswer=true;                          // 用户点「确定」
+clearAllDrawsConfirm();
+check('B57f',_drawLines.length,0);
+check('B57g',_clearAnnCalls,1);
+
+// ── B58 只有标注、没有画线时也必须能清（否则标注就删不掉了）──
+reset();
+annotations=[{date:'d001',text:'压力',y_offset:0}];
+confirmCalls.length=0; _clearAnnCalls=0;
+clearAllDrawsConfirm();
+check('B58a',confirmCalls.length,1);
+check('B58b',_clearAnnCalls,1);
 
 console.log(JSON.stringify(res));
 """
