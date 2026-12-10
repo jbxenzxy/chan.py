@@ -131,6 +131,11 @@
         .draw-tool-icon { display: inline-flex; align-items: center; justify-content: center;
             line-height: 0; padding: 3px 7px; }
         .draw-tool-icon svg { width: 14px; height: 14px; fill: currentColor; }
+        /* 文字标注工具「A」（同花顺文字工具同形）：衬线粗体字母。
+           刻意不套 .draw-tool-icon —— 那条 line-height:0 是给 SVG 用的，
+           压在文字上会把字高吃掉，看着像空按钮。 */
+        .draw-tool-a { font-family: Georgia, "Times New Roman", serif;
+            font-size: 13px; font-weight: bold; line-height: 1; padding: 2px 8px; }
         .draw-toolbar-sep {
             width: 1px; height: 16px; background: #0f3460; margin: 0 2px;
         }

@@ -25,6 +25,12 @@
   ⑤ Shift 多选（2026-12-07）：Shift+点击逐条入组/出组（无选中时升为主选中），
      删除/Del 一次删整个选中集；拖动整组一起移动，取消整组回滚。
      Ctrl 不参与多选 —— 原生「Ctrl+点击=区间选择 / Ctrl+拖动=测量框」全保留。
+  ⑥ 文字标注上工具条（2026-12-10 用户口径）：倾斜线后的「A」= 原右键「添加标注」
+     （点 A 再点 K 线 → 弹输入框，落定即回选择模式）；标注与画线共用同一套选中
+     范式（单击选中转红框 / Shift 多选 / 「删除」与 Del 一次删整组）；「清空标注」=
+     原右键「删除全部」；双击标注改文字。右键菜单只剩「取消选点 / 翻转视图 /
+     止盈止损 / 复盘」。**标注的落盘结构与后端 action 集合一个都没动** ——
+     「股票扫描 → 标注扫描」读的还是同一份标注库（S32 把这层钉住）。
 
 抽取手法与 test_measure_gesture.py 同型：注释感知花括号配平抽真实函数，
 零网络、零浏览器、秒级。
@@ -44,6 +50,8 @@ REPO_ROOT = os.path.dirname(TEST_DIR)
 APP_JS = os.path.join(REPO_ROOT, "Frontend", "app.js")
 APP_HTML = os.path.join(REPO_ROOT, "Frontend", "app.html")
 APP_CSS = os.path.join(REPO_ROOT, "Frontend", "app.css")
+# 需求⑶「标注扫描仍可用」的骨架层证据：标注增删改与扫描两个路由都在后端原样存在
+FRONTAPI = os.path.join(REPO_ROOT, "FrontAPI.py")
 
 _passed = 0
 _failed = []
@@ -93,6 +101,22 @@ def _to_matching_brace(src, b):
                 return i + 1
         i += 1
     raise AssertionError("花括号不配对")
+
+
+def seg(src, a, b):
+    """从 a 切到 b 的源码片段；任一锚点缺失返回空串。
+
+    刻意不用 str.index：锚点被删/被改写时它抛 ValueError，而 static_checks()
+    外层只 catch AssertionError ⇒ 整段静态断言 traceback、后面一条都不跑。
+    返回空串则表现为「那一条断言为红」，失败清单能指出到底断在哪。
+    """
+    i = src.find(a)
+    if i < 0:
+        return ""
+    j = src.find(b, i)
+    if j < 0:
+        return ""
+    return src[i:j]
 
 
 def fn_src(src, name):
@@ -278,6 +302,71 @@ def static_checks():
         "for (let k = 0; k < items.length; k++) _drawReanchor(items[k].ln);" in _up_fn and
         "for (let k = 0; k < d.items.length; k++)" in _cancel_fn)
 
+    # ── 2026-12-10 用户口径：标注四项从右键菜单搬进画线工具条 ──
+    _bar2 = html[html.index('id="draw-toolbar"'):html.index('id="range-slider"')]
+    _ctx_fn = fn_src(js, "onContextMenu")
+    _ann_sel_seg = seg(_down_fn, "const annKey = _annKeyOf(annHit);",
+                       "if (_drawMode === 'horizontal')")
+    _dbl_seg = seg(js, 'canvas.addEventListener("dblclick"',
+                   "// 2. 计算当前可见K线和参数")
+    _a_pos = _bar2.find('id="draw-tool-annotation"')
+    rec("S26", "标注工具 A：位于倾斜线之后/删除之前，字形样式不套图标规则",
+        _a_pos > _bar2.find('id="draw-tool-segment"') and
+        _a_pos < _bar2.find('id="draw-tool-delete"') and
+        _a_pos > 0 and
+        "setDrawMode('annotation')" in html and
+        'aria-label="添加标注"' in html and '>A</button>' in _bar2 and
+        '.draw-tool-a {' in css and 'draw-tool-icon draw-tool-a' not in html)
+    rec("S27", "右键菜单撤净标注四项（节点与 onContextMenu 引用同去，视图类仍在）",
+        all(x not in html for x in ('annotation-menu-add', 'annotation-menu-del-all',
+                                    'annotation-menu-delete-one', 'annotation-menu-edit-one',
+                                    'id="annotation-menu-divider"')) and
+        all(x not in _ctx_fn for x in ('menuDeleteOne', 'menuEditOne', 'menuAdd', 'menuDelAll')) and
+        'menuDivider.' not in _ctx_fn and
+        'annotation-menu-tpsl' in html and 'annotation-menu-replay' in html)
+    rec("S28", "「删除」同时覆盖画线与标注；「清空标注」= 原「删除全部」",
+        "[_drawSelected].concat(_drawSelMulti)" in _del_fn and
+        "_annPruneSelection()" in _del_fn and
+        "_deleteAnnotations(annKeys)" in _del_fn and
+        'id="draw-tool-clear-ann"' in _bar2 and
+        'onclick="annotationDeleteAllGlobal()"' in _bar2 and
+        "deleteSelectedDraw(); e.preventDefault();" in js)
+    rec("S29", "标注选中范式与画线同款：键身份 + Shift toggle + 主选中退位 + 不启动拖动",
+        "let _annSelKey = null;" in js and "let _annSelMulti = [];" in js and
+        "_annSelKey = _annSelMulti.pop() || null" in _down_fn and
+        "else if (_annSelKey) _annSelMulti.push(annKey);" in _down_fn and
+        "else _annSelKey = annKey;" in _down_fn and
+        "_drawDrag = {" not in _ann_sel_seg and
+        "function _annPruneSelection" in js and "_annIsSelected(_annKeyOf(ann))" in js)
+    _ann_mode_pos = _down_fn.find("if (_drawMode === 'annotation')")
+    rec("S30", "A 模式落点：排在命中判定之前；按 K 线日期落点；落定回选择并开弹窗",
+        _ann_mode_pos >= 0 and
+        _ann_mode_pos < _down_fn.find("const hit = drawHitTest(") and
+        "_klineDateAt(pos.x, g.area, g.barStep, g.subPixelOffset)" in _down_fn and
+        "window.annotationAdd();" in _down_fn and
+        'annotation: "draw-tool-annotation"' in js)
+    rec("S31", "双击标注改文字：只在工具条开着时接管，且在「手选进入段」之前",
+        "1.5 工具条开着且双击落在标注框上" in _dbl_seg and
+        "if (_drawMode) {" in _dbl_seg and
+        "_annHitTest(clickX, clickY, _drawGeom)" in _dbl_seg and
+        "window.annotationEditAnnotation();" in _dbl_seg)
+    # 后端三项只在仓库树内必验（交付包只带改动的 Frontend/ + Test/，不含 FrontAPI.py）
+    _api_ok, _api_note = True, ""
+    if os.path.exists(FRONTAPI):
+        _api_src = read(FRONTAPI)
+        _api_ok = all(x in _api_src for x in ('/api/stocks/{code}/save/annotation',
+                                             '/api/stocks/{code}/read/annotation',
+                                             '/api/stocks/scan/annotation'))
+    else:
+        _api_note = "（无 FrontAPI.py：后端三项跳过）"
+    rec("S32", "标注链路零改动（需求⑶）：同一套 action + 同一读/写/扫描入口 + 同一 y_offset"
+        + _api_note,
+        all(x in js for x in ('action: "add"', 'action: "update"', 'action: "delete"',
+                              'action: "delete_all"')) and
+        '"/read/annotation?freq="' in js and '"/save/annotation"' in js and
+        '"/api/stocks/scan/annotation"' in js and
+        "y_offset: yOffset || 0" in js and _api_ok)
+
 
 # ══════════════════ node 行为断言 ══════════════════
 FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxToX",
@@ -287,10 +376,16 @@ FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxT
        "_drawHandleDown", "_drawHandleMove", "_drawHandleUp", "_drawCancelGesture",
        "deleteSelectedDraw", "clearAllDraws", "_drawToolbarPos", "_drawToolbarDock",
        "_drawBindToolbarDrag", "_drawToolbarDragArmed",
+       "getAnnotationLayout", "_annKeyOf", "_annByKey", "_annIsSelected",
+       "_annPruneSelection", "_annHitTest", "_klineDateAt",
        "_drawSerialize", "_drawDeserialize", "_drawNextIdFrom", "priceToY", "yToPrice"]
 
 PREAMBLE = r"""
 let _drawLines=[], _drawMode=null, _drawSelected=null, _drawSelMulti=[], _drawDraft=null, _drawDrag=null;
+// 标注侧状态（真实声明在 app.js 的 [STATE] 区，这里只补桩让抽出的函数跑得起来）
+let annotations=[], _annSelKey=null, _annSelMulti=[], _annotationClickTarget=null;
+let _annotationTargetDate='', _annotationTargetY=0, _annotationTargetX=0;
+let viewOffset=0, viewCount=5;
 let _drawGeom=null, _drawClickGuardArmed=false, _drawNextId=1, _drawDateMapCache=null;
 const DRAW_HIT_PX=6, DRAW_MIN_PX=4;
 let chartData=null, currentFreq='5m', _logScale=false, _isMirrorMode=false;
@@ -305,7 +400,11 @@ const canvas={ getBoundingClientRect(){ return {left:0,top:0}; } };
 const _stroke=[];
 const ctx={ save(){},restore(){},beginPath(){},rect(){},clip(){},setLineDash(){},
   moveTo(x,y){ this._m=[x,y]; }, lineTo(x,y){ _stroke.push([this._m[0],this._m[1],x,y]); },
-  stroke(){}, arc(){}, fill(){}, fillStyle:'',strokeStyle:'',lineWidth:1 };
+  stroke(){}, arc(){}, fill(){}, fillStyle:'',strokeStyle:'',lineWidth:1,
+  // getAnnotationLayout 用到的两个画布能力（宽度 = 字数×7，几何可手算）
+  measureText(t){ return { width:String(t).length*7 }; },
+  fillText(){}, strokeRect(){}, set font(v){}, get font(){ return ''; },
+  textAlign:'', textBaseline:'', shadowColor:'', shadowBlur:0 };
 const AREA={x:0,y:0,w:800,h:400}, PR={min:3000,max:4000};
 function G(globalStart,subPx){ return {area:AREA,priceRange:PR,barStep:80,subPixelOffset:(subPx||0),globalStart:globalStart||0}; }
 function mkChart(sym,klines){ return {meta:{symbol:sym||'IF2606',freq:'5m'},klines:klines||[]}; }
@@ -315,6 +414,9 @@ function mkDates(from,n){ const a=[];
 function reset(){ _drawLines=[]; _drawMode='segment'; _drawSelected=null; _drawSelMulti=[]; _drawDraft=null;
   _drawDrag=null; _drawGeom=G(0); _drawClickGuardArmed=false; _drawNextId=1;
   _drawDateMapCache=null; persistCalls.length=0;
+  annotations=[]; _annSelKey=null; _annSelMulti=[]; _annotationClickTarget=null;
+  _annotationTargetDate=''; _annotationTargetY=0; viewOffset=0;
+  annAddCalls.length=0; annEditCalls.length=0; annDeleted.length=0;
   chartData=mkChart(); currentFreq='5m'; renderCalls.length=0; _stroke.length=0; _syncCalls.length=0; }
 const ev=(x,y,btn)=>({clientX:x,clientY:y,button:btn===undefined?0:btn,preventDefault(){}});
 const res=[];
@@ -355,6 +457,21 @@ const document = {
 };
 const _winHandlers = {};
 const window = { addEventListener(k, f) { (_winHandlers[k] = _winHandlers[k] || []).push(f); } };
+// 标注弹窗 / 后端批量删：真实实现走 DOM 与 fetch，这里只记调用（接线由 S30/S31/S28 静态覆盖）
+const annAddCalls=[], annEditCalls=[], annDeleted=[];
+window.annotationAdd = function(){ annAddCalls.push(_annotationTargetDate + '@' + _annotationTargetY); };
+window.annotationEditAnnotation = function(){
+  annEditCalls.push(_annotationClickTarget ? (_annotationClickTarget.date + '|' + _annotationClickTarget.text) : null);
+};
+function _deleteAnnotations(keys){ annDeleted.push(keys.slice()); }
+// 可视 K 线（真机口径见 getVisibleKlines：slice(start, start+viewCount+2)）
+function getVisibleKlines(){
+  if (!chartData || !chartData.klines) return [];
+  const total = chartData.klines.length;
+  let start = Math.max(0, Math.floor(viewOffset));
+  if (total > 0 && start >= total) start = Math.max(0, total - viewCount);
+  return chartData.klines.slice(start, start + viewCount + 2);
+}
 let _drawToolbarDragged = false;
 let _drawToolbarDrag = null;
 let _countdownBounds = null;
@@ -801,6 +918,88 @@ _drawCancelGesture();
 check('B48j',_drawLines[0].gx0,2);
 check('B48k',_drawLines[1].gx0,2);
 check('B48l',persistCalls.length,1);                // 只有前面单选落定那一笔
+
+// ── B49 「A」标注模式：单击落点（按 K 线日期 + 点的高度），落定即回选择 ──
+// 几何：AREA 800x400，barStep 80 ⇒ x=400 → idx 5；可见 K 线 = slice(0, viewCount+2)=7 根
+const K1='d001\u0001A1', K3='d003\u0001A3', K5='d005\u0001A5';
+function mkAnn(date,text,y){ return {date:date, text:text, y_offset:y}; }
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+_drawMode='annotation';
+check('B49a',_drawHandleDown(ev(400,200)),true);
+check('B49b',_annotationTargetDate,'d006');
+check('B49c',_annotationTargetY,200);
+check('B49d',_drawMode,'select');            // 单发范式（与水平线/倾斜线一致）
+check('B49e',annAddCalls.length,1);
+check('B49f',_drawLines.length,0);           // 没有顺带画出一条线
+
+// ── B50 越界下标不落点，且不切模式（可原地重点） ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+_drawMode='annotation';
+check('B50a',_drawHandleDown(ev(700,200)),true);   // idx=8 ≥ 可见 7 根
+check('B50b',annAddCalls.length,0);
+check('B50c',_drawMode,'annotation');
+
+// ── B51 A 模式不判命中：点在已有标注框上照样落新标注（不是选中它） ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d002','支撑',200)];
+_drawMode='annotation';
+check('B51a',_drawHandleDown(ev(120,190)),true);
+check('B51b',annAddCalls.length,1);
+check('B51c',_annSelKey,null);                // 没把已有标注选上
+
+// ── B52 标注命中测试 + 单击单选（不启动拖动） ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d002','支撑',200)];       // 盒 x∈[107,133] y∈[178,200]
+check('B52a',_annHitTest(120,190,G(0))!==null,true);
+check('B52b',_annHitTest(300,190,G(0)),null);
+check('B52c',_drawHandleDown(ev(120,190)),true);
+check('B52d',_annSelKey,'d002\u0001支撑');
+check('B52e',_drawDrag,null);                 // 标注不参与拖动
+check('B52f',[_drawSelected,_drawSelMulti.length],[null,0]);
+
+// ── B53 Shift 多选标注 + 「删除」一次删整组（画线侧零影响） ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d001','A1',200), mkAnn('d003','A3',280), mkAnn('d005','A5',200)];
+_drawMode='select';
+_press(40,190);                                // idx0 x=40 → A1
+check('B53a',_annSelKey,K1);
+_pressS(200,270);                              // idx2 x=200 → A3 入组
+check('B53b',_annSelMulti,[K3]);
+_pressS(360,190);                              // idx4 x=360 → A5 入组
+check('B53c',_annSelMulti,[K3,K5]);
+deleteSelectedDraw();
+check('B53d',annDeleted.length,1);
+check('B53e',annDeleted[0],[K1,K3,K5]);
+check('B53f',[_drawSelected,_drawSelMulti.length],[null,0]);
+check('B53g',_drawLines.length,0);
+
+// ── B54 残留键作废：标注回读后不在了 ⇒ 选中集清空，且不误删 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d001','A1',200)];
+_drawMode='select';
+_press(40,190);
+check('B54a',_annSelKey,K1);
+annotations=[];                                // 模拟 loadAnnotations() 回读为空
+check('B54b',_annPruneSelection(),[]);
+check('B54c',_annSelKey,null);
+deleteSelectedDraw();
+check('B54d',annDeleted.length,0);
+
+// ── B55 单选语义互斥 + 点空白清标注选中 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d001','A1',200)];
+_drawLines.push({id:1,key:'IF2606|5m',type:'horizontal',py:3200});   // y=320
+_drawMode='select';
+_press(40,190);                                // 选中标注
+check('B55a',_annSelKey,K1);
+_press(400,320);                               // 点中画线 ⇒ 标注选中集让位
+check('B55b',_annSelKey,null);
+check('B55c',_drawSelected.id,1);
+_press(40,190);                                // 再选标注 ⇒ 画线让位
+check('B55d',[_annSelKey,_drawSelected],[K1,null]);
+_press(760,190);                               // 点空白 ⇒ 两个选中集都清
+check('B55e',[_annSelKey,_annSelMulti.length],[null,0]);
+check('B55f',_drawLines.length,1);
 
 console.log(JSON.stringify(res));
 """

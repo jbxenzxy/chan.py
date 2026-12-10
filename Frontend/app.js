@@ -340,7 +340,13 @@
 
         let _annotationTargetX = 0;     // 右键点击的X坐标（用于菜单定位）
 
-        let _annotationClickTarget = null; // 右键点击命中的标注对象 {date, text, y_offset}，null表示未命中
+        let _annotationClickTarget = null; // 点中/双击命中的标注对象 {date, text, y_offset}，null表示未命中
+        // 标注选中态（2026-12-10 用户口径⑵：与画线共用「主选中 + Shift 多选」范式，
+        // 复用工具条「删除」/ Del）。存**稳定键**不存对象引用 —— loadAnnotations()
+        // 每次都整体替换 annotations（全是新对象），引用会悬空，键不会；
+        // 键 = date+"\u0001"+text，正是后端 action=delete 的匹配口径。
+        let _annSelKey = null;         // 主选中标注的键
+        let _annSelMulti = [];         // Shift 多选的其余键
 
         let _annotationEditOldText = "";   // 编辑模式下被修改的旧文字
 
@@ -969,6 +975,20 @@
                 if (clickX < area.x || clickX > area.x + area.w ||
                     clickY < area.y || clickY >= area.y + area.h) {
                     return;
+                }
+                // 1.5 工具条开着且双击落在标注框上 ⇒ 改文字
+                //     （原右键「修改标注」的唯一替代入口：标注的增删已上工具条，
+                //      改字留在这个自然手势上。只在工具条开着时接管，免得顶掉下面的
+                //      「双击分型 K 线 = 手选进入段」与「双击空白 = 恢复全视图」）
+                if (_drawMode) {
+                    const annHitDbl = _drawGeom ? _annHitTest(clickX, clickY, _drawGeom) : null;
+                    if (annHitDbl) {
+                        _annSelKey = _annKeyOf(annHitDbl);
+                        _annSelMulti = [];
+                        _annotationClickTarget = annHitDbl;
+                        window.annotationEditAnnotation();
+                        return;
+                    }
                 }
                 // 2. 计算当前可见K线和参数
                 const klines = getVisibleKlines();
@@ -5217,6 +5237,74 @@
             return null;
         }
 
+        // ── 标注的选择态 / 命中测试（2026-12-10：标注并入画线工具条的选中集）──
+        // 身份 =（日期, 文字）：标注没有 id，后端 action=delete 的匹配口径就是这两个
+        // 字段（AppData.add_annotation 也按它去重），故键用这两个字段拼，与后端同源。
+        function _annKeyOf(ann) {
+            return String(ann.date) + '\u0001' + String(ann.text);
+        }
+
+        // 键 → 当前标注对象；已删 / 换了标的或周期 ⇒ null
+        function _annByKey(key) {
+            if (!key) return null;
+            for (let i = 0; i < annotations.length; i++) {
+                if (_annKeyOf(annotations[i]) === key) return annotations[i];
+            }
+            return null;
+        }
+
+        function _annIsSelected(key) {
+            return !!key && (key === _annSelKey || _annSelMulti.indexOf(key) >= 0);
+        }
+
+        // 选中态只对「当前这一批标注」有效 —— 与 _drawPruneSelection 同款：残留键
+        // 一律作废（否则 Del 会删掉画面上根本看不见的一条标注，且没有任何反馈）。
+        // 返回仍然有效的键列表（主选中在前），调用方按它删。
+        function _annPruneSelection() {
+            if (_annSelKey && !_annByKey(_annSelKey)) _annSelKey = null;
+            if (_annSelMulti.length) {
+                _annSelMulti = _annSelMulti.filter(function(k) {
+                    return k !== _annSelKey && !!_annByKey(k);
+                });
+            }
+            // 不变式：多选非空 ⇒ 主选中非空（Del / 删除只按主选中是否为空早退）
+            if (!_annSelKey && _annSelMulti.length) _annSelKey = _annSelMulti.pop();
+            return _annSelKey ? [_annSelKey].concat(_annSelMulti) : [];
+        }
+
+        // 标注方框命中测试：几何与绘制同源（getAnnotationLayout），倒序遍历
+        //（后加的在上，与 drawHitTest 同口径）。
+        function _annHitTest(px, py, g) {
+            if (!g || !annotations.length) return null;
+            const klines = getVisibleKlines();
+            if (!klines.length) return null;
+            const area = g.area, dateToIdx = {};
+            for (let i = 0; i < klines.length; i++) dateToIdx[klines[i].date] = i;
+            for (let i = annotations.length - 1; i >= 0; i--) {
+                const ann = annotations[i];
+                const idx = dateToIdx[ann.date];
+                if (idx === undefined) continue;
+                const annX = area.x + g.barStep * idx + g.barStep / 2 - g.subPixelOffset;
+                const annY = ann.y_offset || (priceToY(klines[idx].high, area, g.priceRange) - 8);
+                const layout = getAnnotationLayout(ann, annX, annY, area);
+                if (px >= layout.boxX && px <= layout.boxX + layout.boxW &&
+                    py >= layout.boxY && py <= layout.boxY + layout.boxH) return ann;
+            }
+            return null;
+        }
+
+        // 屏幕 X → 该处 K 线日期：右键菜单与工具条「A」共用这一份口径
+        //（原先两处各算一遍 barStep / idx，改一处漏一处就成了「标注挂错 K 线」）。
+        function _klineDateAt(px, area, barStep, subPixelOffset) {
+            if (!area || !barStep) return null;
+            const klines = getVisibleKlines();
+            if (!klines.length) return null;
+            const idx = Math.floor((px - area.x + subPixelOffset) / barStep);
+            if (idx < 0 || idx >= klines.length) return null;
+            const k = klines[idx];
+            return (k && k.date) ? k.date : null;
+        }
+
         // 绘制全部画线（在 _renderChart 内调用，裁剪到主绘图区）
         function drawDrawings(area, priceRange, barStep, subPixelOffset) {
             if (!_drawGeom) return;
@@ -5283,6 +5371,26 @@
             // （否则水平线会在区外生成一条看不见的线并落盘，还把尾巴 click 吞掉）
             if (pos.x < g.area.x || pos.x > g.area.x + g.area.w ||
                 pos.y < g.area.y || pos.y > g.area.y + g.area.h) return false;
+            // 「A」标注模式必须在命中判定**之前**：选它就是来放标注的，点到已有的
+            // 画线/标注也照放（同花顺文字工具同语义）。放到后面会被「点中即选中」
+            // 抢先吃掉，用户只能躲着已有图元点，手感是错的。
+            if (_drawMode === 'annotation') {
+                // 文字标注（原右键「添加标注」搬家，用户口径⑴）：点哪根 K 线就挂哪根，
+                // 与右键版同一坐标口径（_annotationTargetDate = 该 K 线日期、
+                // _annotationTargetY = 点的 y）⇒ 落盘结构、后端校验、
+                // 「股票扫描 → 标注扫描」读的那份标注库全都不用动。
+                const annDate = _klineDateAt(pos.x, g.area, g.barStep, g.subPixelOffset);
+                if (annDate) {
+                    _annotationTargetDate = annDate;
+                    _annotationTargetY = pos.y;
+                    _annotationClickTarget = null;
+                    _drawMode = 'select';      // 单发范式：与水平线/倾斜线一致
+                    _drawSyncToolbar();
+                    render();
+                    window.annotationAdd();    // 打开「添加文字标注」弹窗
+                }
+                return true;                   // 本手势归标注工具，不起画线也不平移
+            }
             const hit = drawHitTest(pos.x, pos.y, g);
             if (hit && e.shiftKey) {
                 // Shift+点击：多选开关（再点一次取消），纯选择手势 —— 不启动拖动。
@@ -5309,6 +5417,7 @@
                 if (hit !== _drawSelected && _drawSelMulti.indexOf(hit) < 0) {
                     _drawSelected = hit;
                     _drawSelMulti = [];
+                    _annSelKey = null; _annSelMulti = [];   // 单选语义：标注选中集让位
                 }
                 const selLines = [_drawSelected].concat(_drawSelMulti);
                 const items = selLines.map(function(ln) {
@@ -5329,6 +5438,38 @@
                 _drawClickGuardArmed = true;
                 render();
                 return true;
+            }
+            // 标注进同一套选择范式（2026-12-10 用户口径⑵）。z 序是「画线在上、
+            // 标注在下」（_renderChart 先 drawAnnotations 再 drawDrawings），命中
+            // 优先级照 z 序走 ⇒ 只有没点到画线时才判标注。
+            if (!hit) {
+                const annHit = _annHitTest(pos.x, pos.y, g);
+                if (annHit) {
+                    const annKey = _annKeyOf(annHit);
+                    if (e.shiftKey) {
+                        // Shift+点击：入组/出组 toggle，语义与画线一字不差
+                        //（再点一次取消；无主选中时升为主选中；均不启动拖动）
+                        if (annKey === _annSelKey) {
+                            _annSelKey = _annSelMulti.pop() || null;
+                        } else {
+                            const ai = _annSelMulti.indexOf(annKey);
+                            if (ai >= 0) _annSelMulti.splice(ai, 1);
+                            else if (_annSelKey) _annSelMulti.push(annKey);
+                            else _annSelKey = annKey;
+                        }
+                    } else if (!_annIsSelected(annKey)) {
+                        // 点未选中的标注 = 单选语义：画线与标注两个选中集都让位
+                        _annSelKey = annKey;
+                        _annSelMulti = [];
+                        _drawSelected = null;
+                        _drawSelMulti = [];
+                    }
+                    // 双击改文字用（原右键「修改标注」）；标注本身不参与拖动
+                    _annotationClickTarget = annHit;
+                    _drawClickGuardArmed = true;
+                    render();
+                    return true;
+                }
             }
             if (_drawMode === 'horizontal') {
                 // 水平线：单击生成（同花顺范式）。
@@ -5359,7 +5500,9 @@
             // select 模式点空白：取消选中（红→橙）并立刻重绘（否则红框会留在
             // 画布上直到下一次渲染），然后交回默认手势（平移 / Ctrl 区间选择 /
             // Ctrl 测量 / 双窗红框）—— Ctrl 原生语义全部保留，不做任何消费。
-            if (_drawSelected || _drawSelMulti.length) {
+            const hadAnnSel = !!(_annSelKey || _annSelMulti.length);
+            _annSelKey = null; _annSelMulti = [];
+            if (_drawSelected || _drawSelMulti.length || hadAnnSel) {
                 _drawSelected = null; _drawSelMulti = []; render();
             }
             return false;
@@ -5502,7 +5645,8 @@
             const btn = document.getElementById("btn-draw");
             if (btn) btn.classList.toggle("active", open);
             const ids = { select: "draw-tool-select", segment: "draw-tool-segment",
-                          horizontal: "draw-tool-horizontal" };
+                          horizontal: "draw-tool-horizontal",
+                          annotation: "draw-tool-annotation" };
             for (const m in ids) {
                 const el = document.getElementById(ids[m]);
                 if (el) el.classList.toggle("active", _drawMode === m);
@@ -5514,6 +5658,7 @@
                 _drawMode = null;
                 _drawSelected = null;
                 _drawSelMulti = [];
+                _annSelKey = null; _annSelMulti = [];   // 退出工具条：标注选中集一并作废
                 _drawCancelGesture();
             } else {
                 _drawMode = 'select';
@@ -5528,16 +5673,21 @@
             _drawMode = mode;
             _drawCancelGesture();
             _drawSelMulti = [];   // 换工具 = 离开选择语境，Shift 多选集作废
+            _annSelKey = null; _annSelMulti = [];   // 标注选中集同理
             _drawSyncToolbar();
             render();
         };
 
+        // 删除选中集：画线 + 标注（2026-12-10 用户口径⑵ —— 标注与水平线/倾斜线
+        // 同一个删除范式：主选中 + Shift 多选，一次删整组；Del 键同源）。
         function deleteSelectedDraw() {
             // 跨图残留选中：切标的/换周期后主选中/Shift 多选可能仍指向别的图
             // ⇒ 先统一作废，绝不删画面外那条看不见的线（删了也没有任何反馈）
             _drawPruneSelection();
             const victims = _drawSelected ? [_drawSelected].concat(_drawSelMulti) : [];
-            if (!victims.length) return;
+            // 标注同理：键还在、对象已不在（已删 / 换图 / 换周期）就不算选中
+            const annKeys = _annPruneSelection();
+            if (!victims.length && !annKeys.length) return;
             let removed = 0;
             for (let i = 0; i < victims.length; i++) {
                 const idx = _drawLines.indexOf(victims[i]);
@@ -5545,7 +5695,10 @@
             }
             _drawSelected = null;
             _drawSelMulti = [];
+            _annSelKey = null;
+            _annSelMulti = [];
             if (removed) _drawPersist();
+            if (annKeys.length) _deleteAnnotations(annKeys);   // 标注走后端删除
             render();
         }
         window.deleteSelectedDraw = deleteSelectedDraw;
@@ -12063,47 +12216,64 @@
                 if (data.ok) {
                     // 添加到本地缓存
                     annotations.push({ date: dateStr, text: text, y_offset: yOffset || 0 });
+                    // 顺手选中新标注（红框）：与画线「画完即选中」同一手感 ——
+                    // 刚画错想删，直接点「删除」/ Del 即可，不用再去画面里找它。
+                    _annSelKey = _annKeyOf({ date: dateStr, text: text });
+                    _annSelMulti = [];
                     render();
                 }
             })
             .catch(function(err) { console.error("保存标注失败:", err); });
         }
 
-        // 删除标注
-        function deleteAnnotationFromServer(dateStr, text) {
-            if (!chartData || !chartData.meta) return;
+        // 批量删除标注（工具条「删除」/ Del 的标注侧执行体）。
+        //   （2026-12-10：原「单条删除 deleteAnnotationFromServer」已并入本函数 ——
+        //    标注改走选中集后它再无调用方，留着就是两条删除路径各说各话。
+        //   后端只有单条 action=delete（按 date+text 匹配），故逐条发、并发等齐，
+        //   最后统一回读一次 —— 不像单条删除那样逐条弹提示：组里只要有一条没删掉
+        //   就汇总报一次，不刷一屏「未找到该标注」。
+        //   本地先摘掉再回读，界面不会出现「已经删了还留在图上」的那一帧。
+        function _deleteAnnotations(keys) {
+            if (!chartData || !chartData.meta || !keys || !keys.length) return;
             const code = chartData.meta.symbol;
             const freq = currentFreq;
-            fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    action: "delete",
-                    code: code,
-                    freq: freq,
-                    date: dateStr,
-                    text: text
+            const items = [];
+            for (let i = 0; i < keys.length; i++) {
+                const ann = _annByKey(keys[i]);
+                if (ann) items.push(ann);
+            }
+            if (!items.length) return;
+            const posts = items.map(function(ann) {
+                return fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        action: "delete",
+                        code: code,
+                        freq: freq,
+                        date: ann.date,
+                        text: ann.text
+                    })
                 })
-            })
-            .then(function(resp) { return resp.json(); })
-            .then(function(data) {
-                if (data.ok) {
-                    // 先本地移除，立即刷新界面
-                    annotations = annotations.filter(function(a) {
-                        return !(a.date === dateStr && a.text === text);
-                    });
-                    render();
-                    // 再从服务器重新加载，确保与后端真实状态完全一致
-                    loadAnnotations();
-                } else {
-                    // 后端未找到匹配标注：标注可能存在于其他周期下
-                    // 重新加载以同步本地状态，并提示用户
-                    console.warn("[标注] 后端未找到匹配标注(code=" + code + ", freq=" + freq + ")，重新加载标注数据");
-                    loadAnnotations();
-                    showAlert("未找到该标注，可能标注存在于其他周期下。\n当前周期: " + freq + "\n请切换到添加标注时使用的周期再试。");
+                .then(function(resp) { return resp.json(); })
+                .catch(function() { return { ok: false }; });
+            });
+            Promise.all(posts).then(function(res) {
+                let bad = 0;
+                for (let i = 0; i < res.length; i++) {
+                    if (!res[i] || !res[i].ok) bad++;
                 }
-            })
-            .catch(function(err) { console.error("删除标注失败:", err); });
+                const gone = {};
+                for (let i = 0; i < keys.length; i++) gone[keys[i]] = 1;
+                annotations = annotations.filter(function(a) {
+                    return !gone[_annKeyOf(a)];
+                });
+                render();
+                loadAnnotations();   // 回读后端真值（与单条删除同一口径）
+                if (bad) {
+                    showAlert("有 " + bad + " 条标注未删除成功，可能标注存在于其他周期。\n当前周期: " + freq);
+                }
+            });
         }
 
         // 右键菜单处理
@@ -12118,52 +12288,29 @@
             const clickX = e.clientX - rect.left;
             const clickY = e.clientY - rect.top;
 
-            // 确定点击的K线
+            // 确定点击的K线：现在只为「止盈止损 / 复盘至此」定位目标日期
+            //（标注的增删改已搬进画线工具条 ⇒ 菜单不再判标注命中）
             const area = getChartArea();
+            // 检查是否在K线主图区域内
+            if (clickY < area.y || clickY > area.y + area.h) return;
             const klines = getVisibleKlines();
             if (!klines.length) return;
             const barStep = area.w / (klines.length < viewCount ? klines.length : viewCount);
             const subPixelOffset = (viewOffset - Math.floor(viewOffset)) * barStep;
-            const idx = Math.floor((clickX - area.x + subPixelOffset) / barStep);
-            if (idx < 0 || idx >= klines.length) return;
-            const k = klines[idx];
-            if (!k) return;
-            // 检查是否在K线主图区域内
-            if (clickY < area.y || clickY > area.y + area.h) return;
-
-            _annotationTargetDate = k.date;
+            // 口径与工具条「A」同一份（_klineDateAt），不再两处各算一遍下标
+            const kdate = _klineDateAt(clickX, area, barStep, subPixelOffset);
+            if (!kdate) return;
+            _annotationTargetDate = kdate;
             _annotationTargetX = e.clientX;
             _annotationTargetY = clickY;
-            _annotationClickTarget = null;
 
-            // 检测点击是否在某个标注的方框区域内
-            const priceRange = getPriceRange(klines);
-            const dateToIdx = {};
-            for (let i = 0; i < klines.length; i++) { dateToIdx[klines[i].date] = i; }
-            for (let i = 0; i < annotations.length; i++) {
-                const ann = annotations[i];
-                const annIdx = dateToIdx[ann.date];
-                if (annIdx === undefined) continue;
-                const annK = klines[annIdx];
-                const annX = area.x + barStep * annIdx + barStep / 2 - subPixelOffset;
-                const annY = ann.y_offset || (priceToY(annK.high, area, priceRange) - 8);
-                const layout = getAnnotationLayout(ann, annX, annY, area);
-                if (clickX >= layout.boxX && clickX <= layout.boxX + layout.boxW &&
-                    clickY >= layout.boxY && clickY <= layout.boxY + layout.boxH) {
-                    _annotationClickTarget = ann;
-                    break;
-                }
-            }
-
-            // 显示菜单
+            // 显示菜单。2026-12-10：标注四项搬进工具条后菜单只剩「取消选点 / 翻转视图 /
+            // 止盈止损 / 复盘」—— 不再有 annotation-menu-add / -del-all / -delete-one /
+            // -edit-one / -divider 五个节点（HTML 侧已删；这里若还去取，拿到 null
+            // 就会在 .style 上抛 TypeError，把整个右键菜单打死）。
             const menu = document.getElementById("annotation-menu");
-            const menuDeleteOne = document.getElementById("annotation-menu-delete-one");
-            const menuEditOne = document.getElementById("annotation-menu-edit-one");
-            const menuAdd = document.getElementById("annotation-menu-add");
             const menuRestart = document.getElementById("annotation-menu-restart");
             const menuReplay = document.getElementById("annotation-menu-replay");
-            const menuDivider = document.getElementById("annotation-menu-divider");
-            const menuDelAll = document.getElementById("annotation-menu-del-all");
             const menuDivider2 = document.getElementById("annotation-menu-divider2");
             const menuMirror = document.getElementById("annotation-menu-mirror");
             const menuTpsl = document.getElementById("annotation-menu-tpsl");
@@ -12175,28 +12322,13 @@
             // 股票=请求带 end_date，期货=SSE end_time 软断开，两种复盘入场共用）
             const _replayActive = !!(chartData && chartData.meta && chartData.meta.is_replay);
             menuReplay.textContent = _replayActive ? "取消复盘" : "复盘至此";
-            if (_annotationClickTarget) {
-                menuDeleteOne.style.display = "block";
-                menuEditOne.style.display = "block";
-                menuAdd.style.display = "none";
-                menuRestart.style.display = "none";
-                menuReplay.style.display = "none";
-                // 复盘组已移到菜单末尾：div1 下面恒接翻转视图，恒显示（不再与 div2 相邻成双线）
-                menuDivider.style.display = "block";
-                menuDelAll.style.display = "none";
-            } else {
-                menuDeleteOne.style.display = "none";
-                menuEditOne.style.display = "none";
-                menuAdd.style.display = "block";
-                menuRestart.style.display = _restartEnabled ? "block" : "none";
-                menuReplay.style.display = "block";
-                menuDivider.style.display = "block";
-                menuDelAll.style.display = "block";
-            }
-            // 翻转视图始终显示（与标注操作无关，是全局视图模式）；
-            // 复盘激活时「取消复盘」同样始终显示（全局状态，点中标注也要能退出复盘）
+            // 取消选点：只在真能取消时出现（原先「点中标注就藏起来」那条分支是给
+            // 删除/修改标注让位的，标注项已撤 ⇒ 分支一并撤，避免菜单首项无谓消失）
+            menuRestart.style.display = _restartEnabled ? "block" : "none";
+            // 翻转视图始终显示（与是否点中标注无关，是全局视图模式）；
+            // 复盘激活时「取消复盘」同样始终显示（全局状态，任意位置右键都能退出复盘）
             menuMirror.style.display = "block";
-            if (_replayActive) menuReplay.style.display = "block";
+            menuReplay.style.display = "block";
 
             // 「止盈止损」仅股票页 + 命中 0123 类买卖点的 K 线显示（P2-1）；
             // 激活期间同根右键换成「取消盈损」（N1 方案 b：归一/取首/warn 在前端）
@@ -12292,11 +12424,18 @@
             }
         };
 
-        // 删除右键点击命中的标注
+        // 删除当前主选中的标注（原右键「删除标注」的替代入口：右键菜单已撤，
+        // 面板「删除」/ Del 走 deleteSelectedDraw 的选中集；本函数留给控制台/脚本
+        // 按单条调用，语义 = 只删主选中那一条，不动 Shift 多选集）
         window.annotationDeleteAnnotation = function() {
             document.getElementById("annotation-menu").classList.remove("show");
-            if (!_annotationClickTarget) return;
-            deleteAnnotationFromServer(_annotationClickTarget.date, _annotationClickTarget.text);
+            _annPruneSelection();
+            if (!_annSelKey) return;
+            const key = _annSelKey;
+            _annSelKey = null;
+            _annSelMulti = [];
+            render();
+            _deleteAnnotations([key]);
         };
 
         // 修改右键点击命中的标注
@@ -12342,6 +12481,9 @@
                 .then(function(data) {
                     if (data.ok) {
                         annotations = [];
+                        // 整库清空了，选中键全部作废（否则 Del 会再去删不存在的一条）
+                        _annSelKey = null;
+                        _annSelMulti = [];
                         render();
                     }
                 })
@@ -12455,6 +12597,9 @@
 
         // 绘制标注文字
         function drawAnnotations(klines, area, priceRange, barStep, subPixelOffset) {
+            // 换图/换周期后残留的选中键先作废（与 drawDrawings 里的 _drawPruneSelection
+            // 同一处理点），否则红框会画在一条已经不在画面上的标注上。
+            if (!window._isRenderingBottom) _annPruneSelection();
             if (!annotations || !annotations.length) return;
             const dateToIdx = {};
             for (let i = 0; i < klines.length; i++) {
@@ -12469,9 +12614,12 @@
                 const ky = ann.y_offset || (priceToY(k.high, area, priceRange) - 8);
 
                 const layout = getAnnotationLayout(ann, kx, ky, area);
+                // 选中态：与画线同色（红 #ff5252）+ 一圈红框。双窗下窗（副图）不画：
+                // 标注手势只归主图（与 _drawGeom 只登记主图同一约定）。
+                const selAnn = !window._isRenderingBottom && _annIsSelected(_annKeyOf(ann));
 
-                // 绘制每行文字（无背景框，文字左对齐，白色加阴影）
-                ctx.fillStyle = "#ffffff";
+                // 绘制每行文字（无背景框，文字左对齐，白色加阴影；选中转红）
+                ctx.fillStyle = selAnn ? "#ff5252" : "#ffffff";
                 ctx.textAlign = "left";
                 ctx.textBaseline = "middle";
                 ctx.font = "bold 12px 'PingFang SC', 'Microsoft YaHei', sans-serif";
@@ -12484,6 +12632,12 @@
                 }
                 ctx.shadowColor = "transparent";
                 ctx.shadowBlur = 0;
+                if (selAnn) {
+                    ctx.strokeStyle = "#ff5252";
+                    ctx.lineWidth = 1.4;
+                    ctx.setLineDash([]);
+                    ctx.strokeRect(layout.boxX, layout.boxY, layout.boxW, layout.boxH);
+                }
             });
             ctx.textBaseline = "alphabetic"; // 恢复默认基线
         }
