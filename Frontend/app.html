@@ -170,8 +170,14 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 2h2v9h9v2h-9v9h-2v-9H2v-2h9V2z"></path></svg>
             </button>
             <span class="draw-toolbar-sep"></span>
-            <button class="draw-tool" id="draw-tool-horizontal" onclick="setDrawMode('horizontal')" title="水平线：单击画一条，画完自动回到选择">水平线</button>
-            <button class="draw-tool" id="draw-tool-segment" onclick="setDrawMode('segment')" title="倾斜线：按住拖动画斜线，画完自动回到选择">倾斜线</button>
+            <!-- 线型按钮 = 通达信画图同形的图标（细线 + 两端方块），2026-12-10 用户口径：
+                 原文字「水平线 / 倾斜线」撤掉，名称移进 title / aria-label（别丢可访问性）。 -->
+            <button class="draw-tool draw-tool-icon draw-tool-ico" id="draw-tool-horizontal" onclick="setDrawMode('horizontal')" title="水平线：单击画一条，画完自动回到选择" aria-label="水平线">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="3.25" y1="12" x2="20.75" y2="12"></line><rect x="1" y="9.75" width="4.5" height="4.5"></rect><rect x="18.5" y="9.75" width="4.5" height="4.5"></rect></svg>
+            </button>
+            <button class="draw-tool draw-tool-icon draw-tool-ico" id="draw-tool-segment" onclick="setDrawMode('segment')" title="倾斜线：按住拖动画斜线，画完自动回到选择" aria-label="倾斜线">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="4"></line><rect x="1.75" y="17.75" width="4.5" height="4.5"></rect><rect x="17.75" y="1.75" width="4.5" height="4.5"></rect></svg>
+            </button>
             <!-- 文字标注（同花顺「文字」工具同形的 A）：点 A 后点 K 线即弹标注输入框，
                  等价于原先右键菜单的「添加标注」。 -->
             <button class="draw-tool draw-tool-a" id="draw-tool-annotation" onclick="setDrawMode('annotation')" title="标注：点K线添加文字标注" aria-label="添加标注">A</button>

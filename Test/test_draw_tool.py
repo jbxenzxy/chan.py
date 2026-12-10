@@ -231,10 +231,29 @@ def static_checks():
         "_drawDraft && _drawDraft.key === _drawCurrentKey()" in _draw_fn and
         "d.type === 'horizontal'" not in _draw_fn)
 
-    rec("S14", "工具条顺序：水平线在倾斜线左 + 倾斜线文案",
+    # 2026-12-10 用户口径：线型按钮由文字改成通达信画图同形的图标（细线 + 两端方块）。
+    # 口径随之从「文案在」翻成「图标在 + 文案撤净」—— 只加不减的话，
+    # 「图标与文字并存」这种半改形态会全绿。
+    _h_ico = seg(_bar_html, 'id="draw-tool-horizontal"', "</button>")
+    _s_ico = seg(_bar_html, 'id="draw-tool-segment"', "</button>")
+    # 按钮内容必须只剩一枚 <svg>：切掉开标签后判首尾 + 无中文字符。
+    # 只钉 '>水平线</button>' 这种原文形态抓不到「图标 + 文字并存」的半改（文字后面
+    # 还可能带换行/空格），实测变异能全绿 —— 故改用「内容形态」判据。
+    _h_in = _h_ico.split(">", 1)[1] if ">" in _h_ico else ""
+    _s_in = _s_ico.split(">", 1)[1] if ">" in _s_ico else ""
+    rec("S14", "工具条顺序：水平线在倾斜线左；两者为通达信同形图标（细线 + 两端方块）",
         _bar_html.index('id="draw-tool-horizontal"') < _bar_html.index('id="draw-tool-segment"') and
-        '>水平线</button>' in _bar_html and '>倾斜线</button>' in _bar_html and
+        _bar_html.count('class="draw-tool draw-tool-icon draw-tool-ico"') == 2 and
+        _h_ico.count("<line") == 1 and _h_ico.count("<rect") == 2 and
+        _s_ico.count("<line") == 1 and _s_ico.count("<rect") == 2 and
+        'aria-label="水平线"' in _h_ico and 'aria-label="倾斜线"' in _s_ico and
+        _h_in.strip().startswith("<svg") and _h_in.strip().endswith("</svg>") and
+        _s_in.strip().startswith("<svg") and _s_in.strip().endswith("</svg>") and
+        re.search(r"[\u4e00-\u9fff]", _h_in) is None and
+        re.search(r"[\u4e00-\u9fff]", _s_in) is None and
         'title="倾斜线：按住拖动画斜线，画完自动回到选择"' in _bar_html and
+        '.draw-tool-ico svg line' in css and 'stroke-width: 1.6' in css and
+        '.draw-tool-ico.active svg line' in css and
         '>线段</button>' not in _bar_html)
     rec("S13", "持久化健壮性：反序列化脏数据校验 + id 续号",
         all(x in js for x in ("function _drawDeserialize", "catch(e) { return []; }",

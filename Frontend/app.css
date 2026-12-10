@@ -131,6 +131,18 @@
         .draw-tool-icon { display: inline-flex; align-items: center; justify-content: center;
             line-height: 0; padding: 3px 7px; }
         .draw-tool-icon svg { width: 14px; height: 14px; fill: currentColor; }
+        /* 线型图标（2026-12-10 用户口径：文字按钮改成通达信画图同形的「细线 + 两端方块」）。
+           方块吃上面那条 fill: currentColor ⇒ 随 hover/active 一起变色：参考图里的纯黑方块
+           在 #1a1a2e 上等于不可见，而 currentColor 在选中态（红底白字）下不会出现蓝线压红底的
+           脏配色。线单独给色：通达信原蓝 #285A96 在深色底对比度不足 2:1，提亮到 #4a90d9。
+           16px / padding 2px 6px 让图标占满按钮、且按钮高与文字按钮齐平（21~22px）。 */
+        /* 两类连写是必要的：.draw-tool 在下面几十行、与单类 .draw-tool-ico 同权重且靠后，
+           单类会被它的 padding: 3px 9px 吃掉 —— 实测按钮 25px 高、比文字按钮高 4px。 */
+        .draw-tool.draw-tool-ico { padding: 2px 6px; }
+        .draw-tool-ico svg { width: 16px; height: 16px; }
+        .draw-tool-ico svg line { stroke: #4a90d9; stroke-width: 1.6; }
+        .draw-tool-ico:hover svg line { stroke: #7ab6ea; }
+        .draw-tool-ico.active svg line { stroke: currentColor; }
         /* 文字标注工具「A」（同花顺文字工具同形）：衬线粗体字母。
            刻意不套 .draw-tool-icon —— 那条 line-height:0 是给 SVG 用的，
            压在文字上会把字高吃掉，看着像空按钮。 */
