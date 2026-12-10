@@ -373,6 +373,16 @@ def static_checks():
         "if (_drawMode) {" in _dbl_seg and
         "_annHitTest(clickX, clickY, _drawGeom)" in _dbl_seg and
         "window.annotationEditAnnotation();" in _dbl_seg)
+    _hit_seg = seg(_down_fn, "if (hit) {", "const selLines = ")
+    _shift_seg = seg(_down_fn, "if (hit && e.shiftKey) {", "if (hit) {")
+    rec("S34", "评审 P3-1：普通点击命中画线一律清标注选中集；Shift 分支不动",
+        _hit_seg != "" and _shift_seg != "" and
+        "_annSelKey = null; _annSelMulti = [];" in _hit_seg and
+        _hit_seg.index("_annSelKey = null;") < _hit_seg.index("if (hit !== _drawSelected") and
+        "_annSelKey" not in _shift_seg and
+        # Shift 分支必须仍在 hit 分支之前（顺序反了就会把组合删除能力吃掉）
+        _down_fn.index("if (hit && e.shiftKey) {") < _down_fn.index("if (hit) {"))
+
     # 后端三项只在仓库树内必验（交付包只带改动的 Frontend/ + Test/，不含 FrontAPI.py）
     _api_ok, _api_note = True, ""
     if os.path.exists(FRONTAPI):
@@ -1080,6 +1090,34 @@ confirmCalls.length=0; _clearAnnCalls=0;
 clearAllDrawsConfirm();
 check('B58a',confirmCalls.length,1);
 check('B58b',_clearAnnCalls,1);
+
+// ── B59 评审 P3-1：点「已在选中集里」的画线，标注选中集也必须让位 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+_drawMode='select';
+_drawLines.push({id:1,key:'IF2606|5m',type:'horizontal',py:3500});   // y=200
+_drawLines.push({id:2,key:'IF2606|5m',type:'horizontal',py:3400});   // y=240
+annotations=[mkAnn('d001','A1',200)];        // 同一 y 上还有标注（z 序：画线优先命中）
+_drawSelected=_drawLines[0]; _drawSelMulti=[_drawLines[1]];
+_annSelKey=_annKeyOf(annotations[0]);
+// 直接驱动 down（_press 是 down+up，up 会把 _drawDrag 收掉，验不出「进了拖动」）
+const _b59ret = _drawHandleDown(ev(400,200));   // 普通点击「已在集里」的线 ⇒ 准备整组拖动
+check('B59a',_annSelKey,null);               // 标注红框必须熄掉（改前是 K1）
+check('B59b',_annSelMulti.length,0);
+check('B59c',_drawSelMulti.length,1);        // 画线整组保留：拖动仍带两条
+check('B59d',_drawSelected.id,1);
+check('B59e',[_b59ret,!!_drawDrag],[true,true]);   // 手势确实落到拖动上（没被别处吃掉）
+_drawCancelGesture();                        // 收掉手势，别把拖动状态漏给后面的用例
+
+// ── B59f Shift+点击画线：标注集不动，「画线+标注一起删」的组合能力保留 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+_drawMode='select';
+_drawLines.push({id:1,key:'IF2606|5m',type:'horizontal',py:3500});
+annotations=[mkAnn('d002','A2',240)];
+const _kB59=_annKeyOf(annotations[0]);
+_annSelKey=_kB59;
+_pressS(400,200);                            // Shift+点击画线 = 加入画线多选
+check('B59f',_annSelKey,_kB59);
+check('B59g',_drawSelected.id,1);
 
 console.log(JSON.stringify(res));
 """

@@ -5410,6 +5410,13 @@
                 return true;
             }
             if (hit) {
+                // 普通点击命中画线（**无论它是否已在选中集里**）= 交互焦点转到画线这组
+                // ⇒ 标注选中集一律让位（2026-12-10 评审 P3-1）。漏掉「已在集里」这一支
+                // 时，「点已在集里的线准备整组拖动」会留下标注红框 —— 看着像标注也会跟着
+                // 拖，而拖动只带画线（下面的 items 只装 selLines）。让位与否不该取决于
+                // 点到的是哪一条线，那种不一致用户没法预期。
+                // Shift+点击不在此列：它走上面的多选分支，「画线 + 标注一起删」的组合保留。
+                _annSelKey = null; _annSelMulti = [];
                 // 选中并准备整体移动：记录按下时的数据坐标与原线快照。
                 // 命中的线不在选中集里 ⇒ 单选语义（清掉 Shift 多选）；已在集里
                 // （含整组再按）⇒ 保留整组，拖动带着全部选中一起走。
@@ -5417,7 +5424,6 @@
                 if (hit !== _drawSelected && _drawSelMulti.indexOf(hit) < 0) {
                     _drawSelected = hit;
                     _drawSelMulti = [];
-                    _annSelKey = null; _annSelMulti = [];   // 单选语义：标注选中集让位
                 }
                 const selLines = [_drawSelected].concat(_drawSelMulti);
                 const items = selLines.map(function(ln) {
