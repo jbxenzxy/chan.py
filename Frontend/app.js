@@ -5371,35 +5371,58 @@
             return true;
         }
 
-        // 落盘：逐条 action=update（换锚定 K 线 + 平移 y 都在这条请求里），并发等齐
-        // 后回读后端真值；失败只汇总报一次，不刷屏。
+        // 整组同增量的提交顺序：右移从右往左、左移从左往右（先腾空落点）。
+        // 起因：后端 update 对「同 date 同 text」按 add 口径去重合并 —— A 的落点可能
+        // 正是 B 的原点（A→B 的位、B→C 的位），先提交 A 就会命中「新身份已存在」把 A
+        // 自己删掉、B 再挪走 ⇒ 两条标注静默剩一条（实测与提交顺序强相关，见
+        // Test/test_user_store_rmw.py ⑥）。先腾空落点即消除；date 同频同格式，字典序即时间序。
+        function _annMoveOrder(items) {
+            const list = items.slice();
+            if (list.length < 2) return list;
+            let dir = 0;
+            for (let i = 0; i < list.length; i++) {   // 取第一条真换了 K 线的判方向
+                if (list[i].ann.date !== list[i].date0) {
+                    dir = list[i].ann.date > list[i].date0 ? 1 : -1;
+                    break;
+                }
+            }
+            if (!dir) return list;                    // 纯竖向平移：身份没变，顺序无所谓
+            list.sort(function(a, b) {
+                return a.date0 < b.date0 ? dir : (a.date0 > b.date0 ? -dir : 0);
+            });
+            return list;
+        }
+
+        // 落盘：逐条 action=update（换锚定 K 线 + 平移 y 都在这条请求里）。
+        // **串行**：顺序是正确性的一部分（见 _annMoveOrder）—— 并行时到达顺序由线程
+        // 调度决定，同文字整组平移就会间歇丢条。全部结束后回读后端真值；失败只汇总报一次。
         function _annCommitMoves(items) {
             if (!chartData || !chartData.meta || !items || !items.length) return;
             const code = chartData.meta.symbol;
             const freq = currentFreq;
-            const posts = items.map(function(it) {
-                return fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        action: "update",
-                        code: code,
-                        freq: freq,
-                        date: it.date0,
-                        old_text: it.ann.text,
-                        text: it.ann.text,
-                        new_date: it.ann.date,
-                        y_offset: it.ann.y_offset || 0
+            let bad = 0;
+            const chain = _annMoveOrder(items).reduce(function(prev, it) {
+                return prev.then(function() {
+                    return fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            action: "update",
+                            code: code,
+                            freq: freq,
+                            date: it.date0,
+                            old_text: it.ann.text,
+                            text: it.ann.text,
+                            new_date: it.ann.date,
+                            y_offset: it.ann.y_offset || 0
+                        })
                     })
-                })
-                .then(function(resp) { return resp.json(); })
-                .catch(function() { return { ok: false }; });
-            });
-            Promise.all(posts).then(function(res) {
-                let bad = 0;
-                for (let i = 0; i < res.length; i++) {
-                    if (!res[i] || !res[i].ok) bad++;
-                }
+                    .then(function(resp) { return resp.json(); })
+                    .catch(function() { return { ok: false }; })
+                    .then(function(r) { if (!r || !r.ok) bad++; });
+                });
+            }, Promise.resolve());
+            chain.then(function() {
                 loadAnnotations();   // 回读后端真值（与改字 / 删除同一口径）
                 if (bad) showAlert("有 " + bad + " 条标注位置未保存成功。\n当前周期: " + freq);
             });

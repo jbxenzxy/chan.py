@@ -454,6 +454,19 @@ def static_checks():
     rec("S37", "落盘单点：update 带 new_date → AppData.update_annotation 单锁一次改写"
         + _bc_note, _bc_ok)
 
+    try:
+        _order_src = fn_src(js, "_annMoveOrder")
+        _commit_src = fn_src(js, "_annCommitMoves")
+    except AssertionError:
+        _order_src = _commit_src = ""
+    rec("S38", "整组平移的提交顺序：按位移方向先腾空落点 + 逐条串行（并行会间歇丢条）",
+        # 排序函数存在，且被落盘入口消费（局部名 posts 在别处也有，故按函数体判）
+        "_annMoveOrder(items).reduce(" in _commit_src and
+        "Promise.all(" not in _commit_src and
+        "list.sort(function(a, b) {" in _order_src and
+        "if (!dir) return list;" in _order_src and
+        "a.date0 < b.date0 ? dir" in _order_src)
+
     # 后端三项只在仓库树内必验（交付包只带改动的 Frontend/ + Test/，不含 FrontAPI.py）
     _api_ok, _api_note = True, ""
     if os.path.exists(FRONTAPI):
@@ -483,7 +496,7 @@ FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxT
        "_drawBindToolbarDrag", "_drawToolbarDragArmed",
        "getAnnotationLayout", "_annKeyOf", "_annByKey", "_annIsSelected",
        "_annPruneSelection", "_annHitTest", "_annVisualY", "_annDateIdx",
-       "_annRebindSel", "_annDragBegin", "_annDragMove", "_klineDateAt",
+       "_annRebindSel", "_annDragBegin", "_annDragMove", "_annMoveOrder", "_klineDateAt",
        "_drawSerialize", "_drawDeserialize", "_drawNextIdFrom", "priceToY", "yToPrice"]
 
 PREAMBLE = r"""
@@ -1266,6 +1279,24 @@ check('B64c',annotations.map(a=>a.date),['d002','d004']);
 check('B64d',annotations.map(a=>a.y_offset),[230,310]);
 check('B64e',_annSelKey,'d002\u0001A1');             // 主选中不因「按的是组内另一条」而换人
 check('B64f',[annMoves.length,annMoves[0].length],[1,2]);
+
+// ── B65 整组平移的提交顺序：右移从右往左、左移从左往右（先腾空落点） ──
+//     后端对「同 date 同 text」按 add 口径去重合并：A 的落点若正是 B 的原点，
+//     先提交 A 就会被合并删掉。排序函数是唯一防线，逐方向钉死。
+const _mo=function(pairs){
+  return _annMoveOrder(pairs.map(function(p){ return {ann:{date:p[1]},date0:p[0]}; }))
+    .map(function(it){ return it.date0; });
+};
+check('B65a',_mo([['d001','d003'],['d003','d005'],['d005','d007']]),['d005','d003','d001']);
+check('B65b',_mo([['d005','d003'],['d007','d005']]),['d005','d007']);
+check('B65c',_mo([['d002','d002'],['d004','d004']]),['d002','d004']);   // 纯竖向：身份没变
+check('B65d',_mo([['d001','d002'],['d002','d003']]),['d002','d001']);   // 错位一格：先腾空 d002
+check('B65e',_annMoveOrder([]).length,0);
+const _moOne=[{ann:{date:'d009'},date0:'d009'}];
+check('B65f',_annMoveOrder(_moOne).length,1);
+const _moIn=[{ann:{date:'d003'},date0:'d001'},{ann:{date:'d005'},date0:'d003'}];
+_annMoveOrder(_moIn);
+check('B65g',_moIn.map(function(it){ return it.date0; }),['d001','d003']);  // 不得就地改调用方数组
 
 console.log(JSON.stringify(res));
 """

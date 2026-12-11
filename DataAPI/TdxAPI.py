@@ -351,8 +351,10 @@ TDX_BLOCK_SERVERS = [
 # 按代码段猜必漏（B股/科创/北交所各有例外，且交易所会改规则），故改为**与同标的
 # 5 分钟文件交叉标定**：同一个交易日的收盘价，哪个 10 的幂次除数贴近 .lc5 的实际价
 # 就用哪个。标定不成立（无 .lc5 / 无同日记录 / 四种都差得远）→ 回退 100，即本函数
-# 引入前的原行为。
+# 引入前的原行为；**回退结论不进缓存**（补完 .lc5 不用重启），且首次失败打一条
+# WARNING 说明原因 —— 否则 ETF 10~100 倍错价是静默的。
 _DAY_PRICE_DIVISOR_CACHE = {}
+_DAY_DIVISOR_WARNED = set()      # 标定失败只告警一次（每标的），不刷屏
 _DAY_DIVISOR_CANDIDATES = (10, 100, 1000, 10000)
 
 
@@ -379,15 +381,20 @@ def _read_tail_bytes(path, nbytes, rec_size):
         return f.read(n)
 
 
-def _calibrate_day_divisor(market, code, look_days=5, tol=0.02):
-    """用 .lc5（浮点实际价）标定 .day 的整数价格除数。返回 10/100/1000/10000。
+def _calibrate_day_divisor_why(market, code, look_days=5, tol=0.02):
+    """标定 + 失败原因：返回 (除数, reason)，只有 reason == 'ok' 才算真标出来。
 
-    只在两侧都有**同一交易日**记录时才有结论；找不到就返回 100（原行为）。
+    reason：ok / no_min_file / no_day_file / no_min_data / no_overlap / out_of_tol
+    'no_min_file'（没下载 5 分钟数据）与 'no_overlap'（下载了但两侧没有同一交易日）
+    是两条完全不同的路：真机实测 sh501023 属于后者 —— .day 停在 2021-10-11（退市后
+    不再更新）、.lc5 只有近期数据，交集为空，只能回退。
     """
     min_path = _min_file_path(market, code)
     day_path = find_day_file(market, code)
-    if not (os.path.exists(min_path) and os.path.exists(day_path)):
-        return 100
+    if not os.path.exists(min_path):
+        return 100, "no_min_file"
+    if not os.path.exists(day_path):
+        return 100, "no_day_file"
 
     # .lc5 尾部 400 根 → {YYYYMMDD: 当日最后收盘(实际价)}
     lc5_dtype = np.dtype([
@@ -397,7 +404,7 @@ def _calibrate_day_divisor(market, code, look_days=5, tol=0.02):
     ])
     arr = np.frombuffer(_read_tail_bytes(min_path, 32 * 400, 32), dtype=lc5_dtype)
     if len(arr) == 0:
-        return 100
+        return 100, "no_min_data"
     years = arr["date_raw"].astype(np.int64) // 2048 + 2004
     months = (arr["date_raw"].astype(np.int64) % 2048) // 100
     days = arr["date_raw"].astype(np.int64) % 2048 % 100
@@ -406,7 +413,7 @@ def _calibrate_day_divisor(market, code, look_days=5, tol=0.02):
         if 1990 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31 and c > 0:
             real_close[y * 10000 + mo * 100 + int(d)] = float(c)
     if not real_close:
-        return 100
+        return 100, "no_min_data"
 
     # .day 尾部 200 根 → {YYYYMMDD: 收盘整数(未除)}
     raw_close = {}
@@ -426,23 +433,43 @@ def _calibrate_day_divisor(market, code, look_days=5, tol=0.02):
             continue
         best = min(_DAY_DIVISOR_CANDIDATES, key=lambda div: abs(raw / div - real))
         if abs(raw / best - real) / abs(real) <= tol:
-            return best
-    return 100
+            return best, "ok"
+    return 100, ("no_overlap" if not common else "out_of_tol")
+
+
+def _calibrate_day_divisor(market, code, look_days=5, tol=0.02):
+    """用 .lc5（浮点实际价）标定 .day 的整数价格除数。返回 10/100/1000/10000。
+
+    只在两侧都有**同一交易日**记录时才有结论；找不到就返回 100（原行为）。
+    失败原因走 `_calibrate_day_divisor_why`。
+    """
+    return _calibrate_day_divisor_why(market, code, look_days, tol)[0]
 
 
 def _day_price_divisor(market, code):
-    """日线价格除数（带进程内缓存；只读两个文件尾部，成本可忽略）。"""
+    """日线价格除数（进程内缓存**只记标定成功的结论**；失败每次重试）。
+
+    为什么失败不进缓存：`.lc5` 往往晚于 `.day` 才下载（先看日线、后补分钟数据），
+    把一次性的 100 钉死在缓存里，补完数据仍要重启才生效。失败重试的代价只有两次
+    `os.path.exists`（无 .lc5 时）或一次尾部读（600 条记录），可忽略。
+    """
     if market in ('hk', 'ds'):
         return 100  # 扩展市场是 float 实际价，不走整数折算
     key = (market, code)
-    divisor = _DAY_PRICE_DIVISOR_CACHE.get(key)
-    if divisor is None:
-        try:
-            divisor = _calibrate_day_divisor(market, code)
-        except Exception as e:  # 标定失败一律回退原行为，绝不让读数失败
-            log.warning(f"[警告] 日线价格精度标定失败({market}{code}): {type(e).__name__}: {e}")
-            divisor = 100
+    cached = _DAY_PRICE_DIVISOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        divisor, reason = _calibrate_day_divisor_why(market, code)
+    except Exception as e:  # 标定本身出错也不许影响读数，回退原行为
+        log.warning(f"[警告] 日线价格精度标定异常({market}{code}): {type(e).__name__}: {e}")
+        return 100
+    if reason == 'ok':
         _DAY_PRICE_DIVISOR_CACHE[key] = divisor
+    elif key not in _DAY_DIVISOR_WARNED:  # 每标的只告警一次，不刷屏
+        _DAY_DIVISOR_WARNED.add(key)
+        log.warning(f"[警告] 日线价格精度未标定({market}{code}): {reason} → 按旧口径 ÷100 读取；"
+                    f"ETF/LOF/可转债需同标的 5 分钟数据（.lc5）才能校正，缺数据时价格会差 10~100 倍")
     return divisor
 
 

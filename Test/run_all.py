@@ -1206,6 +1206,15 @@ COMPONENTS = [
     #   requirements 加回激活行 → ⑤；_GUARDED 加回 → ⑥。
     ("tdx_no_calendar_dep",
      [sys.executable, os.path.join("Test", "test_tdx_no_calendar_dep.py")]),
+    # ── 日线价格除数标定（2026-12-11，提交 76a7e27 新增逻辑的回归锚）──────
+    #   `.day` 的整数价格单位并不统一（股票 ÷100 / ETF·LOF ÷1000 / 可转债 ÷10000），
+    #   新逻辑拿同标的 `.lc5` 交叉标定。此前**零门禁覆盖**：标定错了只表现为
+    #   「ETF 图价格差 10~100 倍」，退化成「永远 100」也全绿，没有任何断言会红。
+    #   判据 9 条：三种品种各标对（并真的 read 出对的价格）/ 缺 .lc5 回退且
+    #   **不写缓存**（补数据后不用重启）/ 无同日交集只告警一次且原因可诊断 /
+    #   四种候选都超容差不瞎猜 / hk·ds 早退 / 缺省 divisor 仍走旧行为 / 成功结论命中缓存。
+    ("day_divisor_calib",
+     [sys.executable, os.path.join("Test", "test_day_divisor_calib.py")]),
     # ── 防回潮：AkshareAPI 模块顶层不得再 import akshare / pandas ──────
     #   背景：启动链（FrontAPI → AppOrch → AppRefresh / TdxAPI）只消费
     #   fetch_index_cons 与两个映射常量，而顶层 ``import akshare`` 让每次起服务、

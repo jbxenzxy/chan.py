@@ -212,6 +212,46 @@ def test_update_annotation_atomic():
         not errs, "；".join(errs) or f"终态 {lst()}")
 
 
+# ── ⑥ 同文字整组平移：提交顺序决定存活条数（前端 _annMoveOrder 是唯一防线）──
+def test_group_move_same_text_order():
+    """两条同文字标注 A(d05)/B(d07) 整组右移两格：A→d07、B→d09。
+
+    后端 update 对「新身份已存在」按 add 口径去重合并 ⇒ **先提交 A** 时，A 的落点
+    正是 B 的原点，A 被合并删掉、B 再挪走 → 两条剩一条（且两次都返回 True，静默）。
+    所以前端必须先腾空落点（右移从右往左）并串行提交。
+    """
+    code = _mk_code(990901)
+
+    def reset():
+        app_data.delete_all_annotations(code, "d")
+        app_data._annotations.pop(f"{code}_d", None)
+        app_data.add_annotation(code, "d", "2024-01-05", "支撑", 100)
+        app_data.add_annotation(code, "d", "2024-01-07", "支撑", 300)
+
+    def lst():
+        return sorted((a.get("date"), a.get("y_offset"))
+                      for a in app_data._annotations.get(f"{code}_d", []))
+
+    errs = []
+    # 先腾空落点（右移从右往左）：B 先走 d07→d09，A 再 d05→d07 ⇒ 两条都在
+    reset()
+    app_data.update_annotation(code, "d", "2024-01-07", "支撑", "2024-01-09", "支撑", 300)
+    app_data.update_annotation(code, "d", "2024-01-05", "支撑", "2024-01-07", "支撑", 100)
+    good = lst()
+    if good != [("2024-01-07", 100), ("2024-01-09", 300)]:
+        errs.append(f"按方向排序后应两条都在，实际 {good}")
+    # 顺序颠倒（A 先落 B 的原点）⇒ 去重合并剩 1 条：这正是前端必须排序的理由
+    reset()
+    ok1 = app_data.update_annotation(code, "d", "2024-01-05", "支撑", "2024-01-07", "支撑", 100)
+    ok2 = app_data.update_annotation(code, "d", "2024-01-07", "支撑", "2024-01-09", "支撑", 300)
+    bad = lst()
+    if not (ok1 and ok2) or len(bad) != 1:
+        errs.append(f"逆序的去重合并语义变了（ok={ok1}/{ok2}，实际 {bad}）"
+                    f"—— 前端排序前提需重审")
+    rec("⑥", "同文字整组平移：按位移方向排序两条全活；逆序按去重口径合并为 1 条",
+        not errs, "；".join(errs) or f"正序 {good} / 逆序 {bad}")
+
+
 def main():
     print("=" * 60)
     print("user_store 并发 RMW 守护（审计 v1.3 §四 选点/删点/标注行）")
@@ -231,6 +271,7 @@ def main():
             test_add_same_key_dedup()
             test_concurrent_delete()
             test_update_annotation_atomic()
+            test_group_move_same_text_order()
         finally:
             _cleanup()
     finally:
