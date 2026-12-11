@@ -38,7 +38,7 @@ from App.AppUtils import (
     _calc_zs_confirm_edt_from_bis, _find_left_shoulder_time,
     _FUTURES_DUAL_FREQ_MAP, _SSE_DEBUG, _inherit_metrics_for_preview_bar,
     calculate_rsi, RsiStream, RSI_CYCLE,
-    MacdStream, MACD_MIN_BARS,
+    MacdStream, MACD_MIN_BARS, _price_out,
 )
 # 业务数据层（选点/期货子窗缓存；与 AppEngine 同一 app_data 单例）
 from App.AppData import app_data
@@ -2170,10 +2170,10 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
                 "sdt_ts": int(begin_klu.time.ts * 1000) if begin_klu else 0,
                 "edt_ts": int(end_klu.time.ts * 1000) if end_klu else 0,
                 "direction": direction,
-                "fx_a_price": round(bi.get_begin_val(), 2),
-                "fx_b_price": round(bi.get_end_val(), 2),
-                "high": round(bi._high(), 2),
-                "low": round(bi._low(), 2),
+                "fx_a_price": _price_out(bi.get_begin_val()),
+                "fx_b_price": _price_out(bi.get_end_val()),
+                "high": _price_out(bi._high()),
+                "low": _price_out(bi._low()),
                 "power": round(abs(bi.get_end_val() - bi.get_begin_val()), 2),
                 "is_sure": getattr(bi, 'is_sure', True),
                 "end_fx_idx": end_fx_idx,
@@ -2210,17 +2210,17 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
             begin_klu = seg.get_begin_klu()
             end_klu = seg.get_end_klu()
             if direction == "up":
-                begin_price = round(begin_klu.low, 2) if begin_klu else round(seg._low(), 2)
-                end_price = round(end_klu.high, 2) if end_klu else round(seg._high(), 2)
+                begin_price = _price_out(begin_klu.low) if begin_klu else _price_out(seg._low())
+                end_price = _price_out(end_klu.high) if end_klu else _price_out(seg._high())
             else:
-                begin_price = round(begin_klu.high, 2) if begin_klu else round(seg._high(), 2)
-                end_price = round(end_klu.low, 2) if end_klu else round(seg._low(), 2)
+                begin_price = _price_out(begin_klu.high) if begin_klu else _price_out(seg._high())
+                end_price = _price_out(end_klu.low) if end_klu else _price_out(seg._low())
             segs.append({
                 "sdt": begin_klu.time.toFmtStr(date_fmt) if begin_klu else "",
                 "edt": end_klu.time.toFmtStr(date_fmt) if end_klu else "",
                 "direction": direction,
                 "begin_price": begin_price, "end_price": end_price,
-                "high": round(seg._high(), 2), "low": round(seg._low(), 2),
+                "high": _price_out(seg._high()), "low": _price_out(seg._low()),
                 "amp": round(seg.amp(), 2),
             })
         except Exception as e:
@@ -2233,8 +2233,8 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
                 "sdt": zs.begin.time.toFmtStr(date_fmt) if zs.begin and hasattr(zs.begin, 'time') else "",
                 "edt": zs.end.time.toFmtStr(date_fmt) if zs.end and hasattr(zs.end, 'time') else "",
                 "confirm_edt": _calc_zs_confirm_edt_from_bis(zs, kl_list.bi_list, date_fmt),
-                "zg": round(zs.high, 2), "zd": round(zs.low, 2),
-                "gg": round(zs.peak_high, 2), "dd": round(zs.peak_low, 2),
+                "zg": _price_out(zs.high), "zd": _price_out(zs.low),
+                "gg": _price_out(zs.peak_high), "dd": _price_out(zs.peak_low),
                 "dir": "up" if (zs.bi_in and zs.bi_in.is_up()) else "down",
             })
         except Exception as e:
@@ -2251,9 +2251,9 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
         star_date = begin_klu.time.toFmtStr(date_fmt)
         star_price = entry_bi.get_begin_val()
         if entry_bi.is_up():
-            zs_stars.append({"date": star_date, "price": round(star_price, 2), "mark": "D", "color": "red"})
+            zs_stars.append({"date": star_date, "price": _price_out(star_price), "mark": "D", "color": "red"})
         else:
-            zs_stars.append({"date": star_date, "price": round(star_price, 2), "mark": "G", "color": "green"})
+            zs_stars.append({"date": star_date, "price": _price_out(star_price), "mark": "G", "color": "green"})
 
     bsps = []
     try:
@@ -2432,9 +2432,9 @@ def _calc_futures_white_hline(kl_list, _freq, date_fmt):
     else:
         ls_date = ""
     if direction == "down":
-        white_hline = {"price": round(klc_high, 2), "start_date": ls_date}
+        white_hline = {"price": _price_out(klc_high), "start_date": ls_date}
     elif direction == "up":
-        white_hline = {"price": round(klc_low, 2), "start_date": ls_date}
+        white_hline = {"price": _price_out(klc_low), "start_date": ls_date}
     return white_hline
 
 

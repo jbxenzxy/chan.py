@@ -64,6 +64,7 @@ from App.AppUtils import (
     _make_chan_config, calculate_macd, calculate_rsi,
     INTRADAY_FREQS, _get_date_fmt,
     _calc_zs_confirm_edt_from_bis, _find_left_shoulder_time,
+    _price_out,
 )
 
 # ============================================================
@@ -1085,10 +1086,10 @@ def _extract_main_level_data(chan, freq, records, market, code, dual=False, sub_
             "sdt": sdt_str, "edt": edt_str,
             "sdt_ts": sdt_ts, "edt_ts": edt_ts,
             "direction": direction,
-            "fx_a_price": round(begin_val, 2),
-            "fx_b_price": round(end_val, 2),
-            "high": round(bi._high(), 2),
-            "low": round(bi._low(), 2),
+            "fx_a_price": _price_out(begin_val),
+            "fx_b_price": _price_out(end_val),
+            "high": _price_out(bi._high()),
+            "low": _price_out(bi._low()),
             "power": round(power, 2),
             "is_sure": getattr(bi, 'is_sure', True),
             "end_fx_idx": end_fx_idx,
@@ -1141,10 +1142,10 @@ def _extract_main_level_data(chan, freq, records, market, code, dual=False, sub_
             "sdt": zs.begin.time.toFmtStr(date_fmt),
             "edt": zs.end.time.toFmtStr(date_fmt),
             "confirm_edt": _calc_zs_confirm_edt_from_bis(zs, kl_list.bi_list, date_fmt),
-            "zg": round(zs.high, 2),
-            "zd": round(zs.low, 2),
-            "gg": round(zs.peak_high, 2),
-            "dd": round(zs.peak_low, 2),
+            "zg": _price_out(zs.high),
+            "zd": _price_out(zs.low),
+            "gg": _price_out(zs.peak_high),
+            "dd": _price_out(zs.peak_low),
             "dir": "up" if zs.bi_in and zs.bi_in.is_up() else "down",
         })
 
@@ -1166,14 +1167,14 @@ def _extract_main_level_data(chan, freq, records, market, code, dual=False, sub_
         if entry_bi.is_up():
             zs_stars.append({
                 "date": star_date,
-                "price": round(star_price, 2),
+                "price": _price_out(star_price),
                 "mark": "D",
                 "color": "red",
             })
         else:
             zs_stars.append({
                 "date": star_date,
-                "price": round(star_price, 2),
+                "price": _price_out(star_price),
                 "mark": "G",
                 "color": "green",
             })
@@ -1214,18 +1215,18 @@ def _extract_main_level_data(chan, freq, records, market, code, dual=False, sub_
         end_klu = seg.get_end_klu()
         sdt = (begin_klu.time.toFmtStr(_get_date_fmt(freq))) if begin_klu else ""
         edt = (end_klu.time.toFmtStr(_get_date_fmt(freq))) if end_klu else ""
-        begin_price = round(begin_klu.low, 2) if begin_klu else round(seg._low(), 2)
-        end_price = round(end_klu.high, 2) if end_klu else round(seg._high(), 2)
+        begin_price = _price_out(begin_klu.low) if begin_klu else _price_out(seg._low())
+        end_price = _price_out(end_klu.high) if end_klu else _price_out(seg._high())
         if direction == "down":
-            begin_price = round(begin_klu.high, 2) if begin_klu else round(seg._high(), 2)
-            end_price = round(end_klu.low, 2) if end_klu else round(seg._low(), 2)
+            begin_price = _price_out(begin_klu.high) if begin_klu else _price_out(seg._high())
+            end_price = _price_out(end_klu.low) if end_klu else _price_out(seg._low())
         seg_data.append({
             "sdt": sdt, "edt": edt,
             "direction": direction,
             "begin_price": begin_price,
             "end_price": end_price,
-            "high": round(seg._high(), 2),
-            "low": round(seg._low(), 2),
+            "high": _price_out(seg._high()),
+            "low": _price_out(seg._low()),
             "amp": round(seg.amp(), 2),
         })
 
@@ -1278,9 +1279,9 @@ def _extract_main_level_data(chan, freq, records, market, code, dual=False, sub_
             else:
                 ls_date = ""
             if direction == "down":
-                white_hline = {"price": round(klc_high, 2), "start_date": ls_date}
+                white_hline = {"price": _price_out(klc_high), "start_date": ls_date}
             elif direction == "up":
-                white_hline = {"price": round(klc_low, 2), "start_date": ls_date}
+                white_hline = {"price": _price_out(klc_low), "start_date": ls_date}
 
     # 8. 组装结果
     date_range = f"{kline_data[0]['date']} ~ {kline_data[-1]['date']}" if kline_data else ""
@@ -1431,10 +1432,10 @@ def _extract_sub_level_data(chan, sub_freq, code, market):
             "sdt": sdt_str, "edt": edt_str,
             "sdt_ts": sdt_ts, "edt_ts": edt_ts,
             "direction": direction,
-            "fx_a_price": round(begin_val, 2),
-            "fx_b_price": round(end_val, 2),
-            "high": round(bi._high(), 2),
-            "low": round(bi._low(), 2),
+            "fx_a_price": _price_out(begin_val),
+            "fx_b_price": _price_out(end_val),
+            "high": _price_out(bi._high()),
+            "low": _price_out(bi._low()),
             "power": round(power, 2),
             "is_sure": getattr(bi, 'is_sure', True),
             "end_fx_idx": end_fx_idx if end_fx_idx is not None else -1,
@@ -1486,10 +1487,10 @@ def _extract_sub_level_data(chan, sub_freq, code, market):
             "sdt": zs.begin.time.toFmtStr(date_fmt),
             "edt": zs.end.time.toFmtStr(date_fmt),
             "confirm_edt": _calc_zs_confirm_edt_from_bis(zs, sub_kl_list.bi_list, date_fmt),
-            "zg": round(zs.high, 2),
-            "zd": round(zs.low, 2),
-            "gg": round(zs.peak_high, 2),
-            "dd": round(zs.peak_low, 2),
+            "zg": _price_out(zs.high),
+            "zd": _price_out(zs.low),
+            "gg": _price_out(zs.peak_high),
+            "dd": _price_out(zs.peak_low),
             "dir": "up" if zs.bi_in and zs.bi_in.is_up() else "down",
         })
 
@@ -1511,12 +1512,12 @@ def _extract_sub_level_data(chan, sub_freq, code, market):
         star_price = entry_bi.get_begin_val()
         if entry_bi.is_up():
             zs_stars.append({
-                "date": star_date, "price": round(star_price, 2),
+                "date": star_date, "price": _price_out(star_price),
                 "mark": "D", "color": "red",
             })
         else:
             zs_stars.append({
-                "date": star_date, "price": round(star_price, 2),
+                "date": star_date, "price": _price_out(star_price),
                 "mark": "G", "color": "green",
             })
 
@@ -1555,18 +1556,18 @@ def _extract_sub_level_data(chan, sub_freq, code, market):
         end_klu = seg.get_end_klu()
         sdt = (begin_klu.time.toFmtStr(_get_date_fmt(sub_freq))) if begin_klu else ""
         edt = (end_klu.time.toFmtStr(_get_date_fmt(sub_freq))) if end_klu else ""
-        begin_price = round(begin_klu.low, 2) if begin_klu else round(seg._low(), 2)
-        end_price = round(end_klu.high, 2) if end_klu else round(seg._high(), 2)
+        begin_price = _price_out(begin_klu.low) if begin_klu else _price_out(seg._low())
+        end_price = _price_out(end_klu.high) if end_klu else _price_out(seg._high())
         if direction == "down":
-            begin_price = round(begin_klu.high, 2) if begin_klu else round(seg._high(), 2)
-            end_price = round(end_klu.low, 2) if end_klu else round(seg._low(), 2)
+            begin_price = _price_out(begin_klu.high) if begin_klu else _price_out(seg._high())
+            end_price = _price_out(end_klu.low) if end_klu else _price_out(seg._low())
         seg_data.append({
             "sdt": sdt, "edt": edt,
             "direction": direction,
             "begin_price": begin_price,
             "end_price": end_price,
-            "high": round(seg._high(), 2),
-            "low": round(seg._low(), 2),
+            "high": _price_out(seg._high()),
+            "low": _price_out(seg._low()),
             "amp": round(seg.amp(), 2),
         })
 

@@ -343,20 +343,127 @@ TDX_BLOCK_SERVERS = [
 # ============================================================
 # 通达信数据读取
 # ============================================================
-def read_tdx_day_file(filepath, max_records=None, market=None):
+
+# 日线 .day 的整数价格单位并不统一，实测至少三种：
+#   股票（sh6/sz00/sz30…）       0.01 元  → ÷100    （平安银行 raw 1209 = 12.09）
+#   ETF/LOF/基金（sh5/sz15/sz16）0.001 元 → ÷1000   （161725 raw 638 = 0.638）
+#   可转债（sz127045）           0.0001 元 → ÷10000 （raw 1114970 = 111.4970）
+# 按代码段猜必漏（B股/科创/北交所各有例外，且交易所会改规则），故改为**与同标的
+# 5 分钟文件交叉标定**：同一个交易日的收盘价，哪个 10 的幂次除数贴近 .lc5 的实际价
+# 就用哪个。标定不成立（无 .lc5 / 无同日记录 / 四种都差得远）→ 回退 100，即本函数
+# 引入前的原行为。
+_DAY_PRICE_DIVISOR_CACHE = {}
+_DAY_DIVISOR_CANDIDATES = (10, 100, 1000, 10000)
+
+
+def _min_file_path(market, code):
+    """分钟线 .lc5 文件路径（A股/港股/扩展市场共用一处，避免三份拷贝）。"""
+    if market == 'hk':
+        hz = _hk_index_hz_code(code)
+        prefix = f"27#{hz}" if hz != code else f"31#{code}"
+        return os.path.join(_tdx_config["vipdoc_dir"], "ds", "fzline", f"{prefix}.lc5")
+    if market == 'ds':
+        return os.path.join(_tdx_config["vipdoc_dir"], "ds", "fzline", f"62#{code}.lc5")
+    return os.path.join(_tdx_config["vipdoc_dir"], market, "fzline", f"{market}{code}.lc5")
+
+
+def _read_tail_bytes(path, nbytes, rec_size):
+    """从文件尾部读 nbytes（按记录长度对齐），用于只取末若干根 K 线。"""
+    size = os.path.getsize(path)
+    n = min(nbytes, size)
+    n -= n % rec_size
+    if n <= 0:
+        return b""
+    with open(path, "rb") as f:
+        f.seek(size - n)
+        return f.read(n)
+
+
+def _calibrate_day_divisor(market, code, look_days=5, tol=0.02):
+    """用 .lc5（浮点实际价）标定 .day 的整数价格除数。返回 10/100/1000/10000。
+
+    只在两侧都有**同一交易日**记录时才有结论；找不到就返回 100（原行为）。
+    """
+    min_path = _min_file_path(market, code)
+    day_path = find_day_file(market, code)
+    if not (os.path.exists(min_path) and os.path.exists(day_path)):
+        return 100
+
+    # .lc5 尾部 400 根 → {YYYYMMDD: 当日最后收盘(实际价)}
+    lc5_dtype = np.dtype([
+        ("date_raw", "<u2"), ("time_raw", "<u2"),
+        ("open", "<f4"), ("high", "<f4"), ("low", "<f4"), ("close", "<f4"),
+        ("amount", "<f4"), ("vol", "<u4"), ("reserved", "<u4"),
+    ])
+    arr = np.frombuffer(_read_tail_bytes(min_path, 32 * 400, 32), dtype=lc5_dtype)
+    if len(arr) == 0:
+        return 100
+    years = arr["date_raw"].astype(np.int64) // 2048 + 2004
+    months = (arr["date_raw"].astype(np.int64) % 2048) // 100
+    days = arr["date_raw"].astype(np.int64) % 2048 % 100
+    real_close = {}
+    for y, mo, d, c in zip(years, months, days, arr["close"]):
+        if 1990 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31 and c > 0:
+            real_close[y * 10000 + mo * 100 + int(d)] = float(c)
+    if not real_close:
+        return 100
+
+    # .day 尾部 200 根 → {YYYYMMDD: 收盘整数(未除)}
+    raw_close = {}
+    day_tail = _read_tail_bytes(day_path, 32 * 200, 32)
+    for i in range(0, len(day_tail), 32):
+        row = day_tail[i:i + 32]
+        if len(row) < 32:
+            break
+        date_int, _o, _h, _l, c = struct.unpack("<IIIII", row[:20])
+        raw_close[int(date_int)] = int(c)
+
+    common = sorted(set(real_close) & set(raw_close), reverse=True)[:look_days]
+    for date_int in common:
+        real = real_close[date_int]
+        raw = raw_close[date_int]
+        if real <= 0 or raw <= 0:
+            continue
+        best = min(_DAY_DIVISOR_CANDIDATES, key=lambda div: abs(raw / div - real))
+        if abs(raw / best - real) / abs(real) <= tol:
+            return best
+    return 100
+
+
+def _day_price_divisor(market, code):
+    """日线价格除数（带进程内缓存；只读两个文件尾部，成本可忽略）。"""
+    if market in ('hk', 'ds'):
+        return 100  # 扩展市场是 float 实际价，不走整数折算
+    key = (market, code)
+    divisor = _DAY_PRICE_DIVISOR_CACHE.get(key)
+    if divisor is None:
+        try:
+            divisor = _calibrate_day_divisor(market, code)
+        except Exception as e:  # 标定失败一律回退原行为，绝不让读数失败
+            log.warning(f"[警告] 日线价格精度标定失败({market}{code}): {type(e).__name__}: {e}")
+            divisor = 100
+        _DAY_PRICE_DIVISOR_CACHE[key] = divisor
+    return divisor
+
+
+def read_tdx_day_file(filepath, max_records=None, market=None, price_divisor=None):
     """
     读取通达信日线 .day 文件
     格式：每条记录32字节
 
     A股格式（sh/sz）：
       日期(I4) 开盘(I4) 最高(I4) 最低(I4) 收盘(I4) 成交额(f4) 成交量(I4) 保留(I4)
-      价格需除以100得到实际价格（单位：元）
+      整数价格按 price_divisor 折算为实际价格（单位：元）：
+      price_divisor=100 → 股票（0.01 元/单位）；1000 → ETF/LOF/基金/可转债
+      （0.001 元/单位）。缺省 100 保持本参数引入前的行为；调用方传
+      `_day_price_divisor(market, code)` 由数据标定得出，不按代码段硬猜。
 
     扩展市场格式（港股/通达信扩展指数等，ds目录）：
       日期(I4) 开盘(f4) 最高(f4) 最低(f4) 收盘(f4) 成交额(f4) 成交量(I4) 结算价(I4)
       价格是float类型，直接就是实际价格，不需要除以100
     """
     is_ext_market = (market in ('hk', 'ds'))
+    divisor = 100.0 if price_divisor is None else float(price_divisor)
     records = []
     with open(filepath, "rb") as f:
         data = f.read()
@@ -392,8 +499,9 @@ def read_tdx_day_file(filepath, max_records=None, market=None):
                 # float精度修正，保留3位小数
                 o, h, l, c = round(o, 3), round(h, 3), round(l, 3), round(c, 3)
             else:
-                # A股价格除以100，得到实际价格（单位：元）
-                o, h, l, c = o / 100.0, h / 100.0, l / 100.0, c / 100.0
+                # A股：整数价格 ÷ divisor 得到实际价（元）
+                # divisor=100 股票 / 1000 ETF·LOF·基金·可转债，由数据标定（见 _day_price_divisor）
+                o, h, l, c = o / divisor, h / divisor, l / divisor, c / divisor
             # 通达信原始数据中偶尔存在OHLC不一致（如收盘价<最低价），
             # chan.py严格校验 high>=max(o,c) 且 low<=min(o,c)，需修正
             h = max(h, o, c)
@@ -957,14 +1065,7 @@ def read_main_level_records(market, code, freq, return_raw=False, end_date=None)
               为最新锚点递推，A 之后的除权事件不参与复权。
     """
     if freq in ('30m', '15m', '5m'):
-        if market == 'hk':
-            hz = _hk_index_hz_code(code)
-            prefix = f"27#{hz}" if hz != code else f"31#{code}"
-            data_file = os.path.join(_tdx_config["vipdoc_dir"], "ds", "fzline", f"{prefix}.lc5")
-        elif market == 'ds':
-            data_file = os.path.join(_tdx_config["vipdoc_dir"], "ds", "fzline", f"62#{code}.lc5")
-        else:
-            data_file = os.path.join(_tdx_config["vipdoc_dir"], market, "fzline", f"{market}{code}.lc5")
+        data_file = _min_file_path(market, code)
         if not os.path.exists(data_file):
             return ([], [], False) if return_raw else ([], False)
     else:
@@ -997,7 +1098,9 @@ def read_main_level_records(market, code, freq, return_raw=False, end_date=None)
             records, did_adjust = _forward_adjust(records, market=market, code=code, end_date=end_date)
         return records, did_adjust
     elif freq == 'w':
-        records = read_tdx_day_file(data_file, market=market)
+        # 日线及以上：整数价格除数由同标的 5 分钟文件标定（股票 100 / ETF·LOF 1000）
+        records = read_tdx_day_file(data_file, market=market,
+                                    price_divisor=_day_price_divisor(market, code))
         did_adjust = False
         if _tdx_config["forward_adjust_enabled"]:
             records, did_adjust = _forward_adjust(records, market=market, code=code, end_date=end_date)
@@ -1006,7 +1109,8 @@ def read_main_level_records(market, code, freq, return_raw=False, end_date=None)
             return records_w, records, did_adjust
         return records_w, did_adjust
     else:
-        records = read_tdx_day_file(data_file, market=market)
+        records = read_tdx_day_file(data_file, market=market,
+                                    price_divisor=_day_price_divisor(market, code))
         did_adjust = False
         if _tdx_config["forward_adjust_enabled"]:
             records, did_adjust = _forward_adjust(records, market=market, code=code, end_date=end_date)
@@ -1023,14 +1127,7 @@ def read_sub_level_records(market, code, freq, sub_freq, records, end_date=None)
               为最新锚点递推。
     """
     if sub_freq in ('30m', '15m', '5m'):
-        if market == 'hk':
-            hz = _hk_index_hz_code(code)
-            prefix = f"27#{hz}" if hz != code else f"31#{code}"
-            min_file = os.path.join(_tdx_config["vipdoc_dir"], "ds", "fzline", f"{prefix}.lc5")
-        elif market == 'ds':
-            min_file = os.path.join(_tdx_config["vipdoc_dir"], "ds", "fzline", f"62#{code}.lc5")
-        else:
-            min_file = os.path.join(_tdx_config["vipdoc_dir"], market, "fzline", f"{market}{code}.lc5")
+        min_file = _min_file_path(market, code)
         if not os.path.exists(min_file):
             log.warning(f"[警告] 子级别数据文件不存在: {min_file}")
             return None
@@ -1046,7 +1143,8 @@ def read_sub_level_records(market, code, freq, sub_freq, records, end_date=None)
         if not os.path.exists(day_file):
             log.warning(f"[警告] 子级别数据文件不存在: {day_file}")
             return None
-        sub_records = read_tdx_day_file(day_file, market=market)
+        sub_records = read_tdx_day_file(day_file, market=market,
+                                        price_divisor=_day_price_divisor(market, code))
         if _tdx_config["forward_adjust_enabled"]:
             sub_records, _ = _forward_adjust(sub_records, market=market, code=code, end_date=end_date)
     else:
