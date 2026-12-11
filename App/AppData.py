@@ -1746,6 +1746,42 @@ class AppData:
                 return True
             return False
 
+    def update_annotation(self, code, freq, date_str, old_text, new_date, new_text, y_offset=0):
+        """改写一条标注的身份 / 位置：(date, old_text) → (new_date, new_text, y_offset)。
+
+        用例两个：改文字（new_date == date_str）与拖动换锚定 K 线（date 变）。
+        两者都必须在**一次锁 + 一次落盘**内完成：拆成 delete + add 两步时，中间
+        那一帧标注在文件里是缺的（另一个进程 / 崩溃点读到就是丢了一条）。
+
+        新身份已存在（同 date 同 text）时按去重合并：更新那一条的 y_offset、丢掉
+        旧的自己 —— 与 add_annotation「同日期同文字不重复添加」同一口径。
+        返回 False 只在旧身份不存在时（选中的那条已在本周期之外被删 / 换过）。
+        """
+        with self._user_store_lock:
+            self.load_annotations()
+            key = get_annotation_key(code, freq)
+            anns = self._annotations.get(key)
+            if not anns:
+                return False
+            src = -1
+            for i, ann in enumerate(anns):
+                if ann.get("date") == date_str and ann.get("text") == old_text:
+                    src = i
+                    break
+            if src < 0:
+                return False
+            for j, ann in enumerate(anns):
+                if j != src and ann.get("date") == new_date and ann.get("text") == new_text:
+                    ann["y_offset"] = y_offset
+                    del anns[src]
+                    self.save_annotations()
+                    return True
+            anns[src]["date"] = new_date
+            anns[src]["text"] = new_text
+            anns[src]["y_offset"] = y_offset
+            self.save_annotations()
+            return True
+
     def delete_annotation_by_date(self, code, freq, date_str):
         """删除某日期下所有标注"""
         with self._user_store_lock:

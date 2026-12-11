@@ -110,7 +110,7 @@ def get_annotations(code, freq):
 def handle_annotation_action(body):
     """标注增删改统一入口（/api/annotations POST）
 
-    body: {action, code, freq, date, text, y_offset, old_text}
+    body: {action, code, freq, date, text, y_offset, old_text, new_date}
     返回 (result_dict, status_code)。
     """
     from App.AppData import app_data
@@ -144,12 +144,17 @@ def handle_annotation_action(body):
         success = app_data.delete_all_annotations(code, freq)
         return {"ok": success}, 200
     elif action == "update":
+        # 改文字 / 改位置共用这一条：new_date 缺省 = 不换锚定 K 线（改字的旧调用方
+        # 一行都不用动）。拖动确实会换 date（标注只挂 K 线，不落在半根上）⇒ 交给
+        # AppData.update_annotation 在同一把锁里一次改写，不再「先删后加」两次落盘
+        # —— 那样中间那一帧标注在文件里是缺的，add 失败就彻底丢了。
         old_text = body.get("old_text", "")
         new_text = body.get("text", "")
+        new_date = body.get("new_date") or date_str
         if not date_str or not old_text or not new_text:
             return {"error": "缺少date/old_text/text参数"}, 400
-        app_data.delete_annotation(code, freq, date_str, old_text)
-        success = app_data.add_annotation(code, freq, date_str, new_text, y_offset)
+        success = app_data.update_annotation(code, freq, date_str, old_text,
+                                             new_date, new_text, y_offset)
         return {"ok": success}, 200
     else:
         return {"error": f"未知action: {action}"}, 400

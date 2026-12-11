@@ -178,6 +178,40 @@ def test_concurrent_delete():
         f"剩 {len(remain)}（期望 {len(expect)}）")
 
 
+# ── ⑤ update_annotation：旧身份 → 新身份一次改写（标注拖动换锚定 K 线走这条）──
+def test_update_annotation_atomic():
+    code = _mk_code(990900)
+    app_data.delete_all_annotations(code, "d")
+    app_data._annotations.pop(f"{code}_d", None)
+    app_data.add_annotation(code, "d", "2024-01-01", "A", 100)
+    app_data.add_annotation(code, "d", "2024-01-02", "B", 200)
+    errs = []
+
+    def lst():
+        return app_data._annotations.get(f"{code}_d", [])
+
+    if not app_data.update_annotation(code, "d", "2024-01-01", "A", "2024-02-01", "A", 333):
+        errs.append("换 date 返回 False")
+    moved = [a for a in lst() if a.get("date") == "2024-02-01" and a.get("text") == "A"]
+    if len(lst()) != 2:
+        errs.append(f"换 date 后条数 {len(lst())}（期望 2，说明不是原子改写）")
+    if len(moved) != 1 or moved[0].get("y_offset") != 333:
+        errs.append(f"新身份不对: {moved}")
+    # 旧身份已不存在 ⇒ False，且不得凭空造一条
+    if app_data.update_annotation(code, "d", "2024-01-01", "A", "2024-03-01", "A", 1):
+        errs.append("旧身份已不存在却返回 True")
+    if any(a.get("date") == "2024-03-01" for a in lst()):
+        errs.append("凭空多了一条")
+    # 目标身份已存在 ⇒ 去重合并（不出现两条同 date 同 text）
+    if not app_data.update_annotation(code, "d", "2024-01-02", "B", "2024-02-01", "A", 444):
+        errs.append("合并返回 False")
+    same = [a for a in lst() if a.get("date") == "2024-02-01" and a.get("text") == "A"]
+    if len(same) != 1 or same[0].get("y_offset") != 444:
+        errs.append(f"合并口径不对: {lst()}")
+    rec("⑤", "update_annotation 旧身份→新身份一次改写（换 date / 去重合并 / 旧身份缺失）",
+        not errs, "；".join(errs) or f"终态 {lst()}")
+
+
 def main():
     print("=" * 60)
     print("user_store 并发 RMW 守护（审计 v1.3 §四 选点/删点/标注行）")
@@ -196,6 +230,7 @@ def main():
             test_add_same_key_distinct_text()
             test_add_same_key_dedup()
             test_concurrent_delete()
+            test_update_annotation_atomic()
         finally:
             _cleanup()
     finally:

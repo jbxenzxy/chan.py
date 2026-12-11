@@ -34,6 +34,12 @@
      有内容才弹确认；两条 title 按用户原文钉住。**标注的落盘结构与后端 action 集合一个都没动** ——
      「股票扫描 → 标注扫描」读的还是同一份标注库（S32 把这层钉住）。
 
+     ⑧ 标注可移动（2026-12-11 用户口径）：选中的标注按下即起手拖动（换锚定 K 线 +
+     平移画布 y，竖向夹在绘图区内），整组同增量；落定走 action=update 一次原子改写
+     （旧身份 date+text → 新身份，不再「先删后加」）；单击（无位移）不写后端；
+     取消（移出画布 / 切模式 / 关工具条）位置与选中键一起回滚。标注走自己的
+     _annDrag 通道，与画线的 _drawDrag 互不干扰。
+
 抽取手法与 test_measure_gesture.py 同型：注释感知花括号配平抽真实函数，
 零网络、零浏览器、秒级。
 跑法：python Test/test_draw_tool.py
@@ -52,6 +58,9 @@ REPO_ROOT = os.path.dirname(TEST_DIR)
 APP_JS = os.path.join(REPO_ROOT, "Frontend", "app.js")
 APP_HTML = os.path.join(REPO_ROOT, "Frontend", "app.html")
 APP_CSS = os.path.join(REPO_ROOT, "Frontend", "app.css")
+# 需求⑧「位置落盘走一次原子改写」的后端证据（缺 App/ 时该两条自动跳过）
+APP_CHART = os.path.join(REPO_ROOT, "App", "AppChart.py")
+APP_DATA = os.path.join(REPO_ROOT, "App", "AppData.py")
 # 需求⑶「标注扫描仍可用」的骨架层证据：标注增删改与扫描两个路由都在后端原样存在
 FRONTAPI = os.path.join(REPO_ROOT, "FrontAPI.py")
 
@@ -383,12 +392,13 @@ def static_checks():
         'id="draw-tool-clear" onclick="clearAllDrawsConfirm()" '
         'title="清空当前页面所有画线/标注"' in _bar2 and
         'title="标注：点K线添加文字标注"' in _bar2)
-    rec("S29", "标注选中范式与画线同款：键身份 + Shift toggle + 主选中退位 + 不启动拖动",
+    rec("S29", "标注选中范式与画线同款：键身份 + Shift toggle + 主选中退位 + 走自己的拖动通道",
         "let _annSelKey = null;" in js and "let _annSelMulti = [];" in js and
         "_annSelKey = _annSelMulti.pop() || null" in _down_fn and
         "else if (_annSelKey) _annSelMulti.push(annKey);" in _down_fn and
         "else _annSelKey = annKey;" in _down_fn and
         "_drawDrag = {" not in _ann_sel_seg and
+        "_annDrag = _annDragBegin(pos, g);" in _ann_sel_seg and
         "function _annPruneSelection" in js and "_annIsSelected(_annKeyOf(ann))" in js)
     _ann_mode_pos = _down_fn.find("if (_drawMode === 'annotation')")
     rec("S30", "A 模式落点：排在命中判定之前；按 K 线日期落点；落定回选择并开弹窗",
@@ -411,6 +421,38 @@ def static_checks():
         "_annSelKey" not in _shift_seg and
         # Shift 分支必须仍在 hit 分支之前（顺序反了就会把组合删除能力吃掉）
         _down_fn.index("if (hit && e.shiftKey) {") < _down_fn.index("if (hit) {"))
+
+    _ann_shift_seg = seg(_ann_sel_seg, "if (e.shiftKey) {", "} else {")
+    rec("S36", "标注可拖动（⑧）：按下即起手 + 独立通道 + 落定走 update 一次原子改写",
+        "let _annDrag = null;" in js and
+        all(("function " + fn) in js for fn in ("_annVisualY", "_annDateIdx", "_annRebindSel",
+                                                "_annDragBegin", "_annDragMove", "_annCommitMoves")) and
+        # 按下：焦点转到标注组（画线选中集让位），随后起手拖动
+        "_drawSelected = null; _drawSelMulti = [];" in _ann_sel_seg and
+        # Shift 分支只 toggle，绝不起拖动（与画线同一语义）
+        _ann_shift_seg != "" and "_annDrag" not in _ann_shift_seg and
+        # 移动通道优先于画线通道；落定按「位移是否真的改了身份/位置」决定是否发请求
+        "if (_annDrag) return _annDragMove(pos);" in _move_fn and
+        "if (_annDrag) {" in _up_fn and "_annCommitMoves(moved)" in _up_fn and
+        "it.ann.y_offset !== it.yRaw0" in _up_fn and
+        # 取消回滚：位置 + 选中键（键由 date 拼成，不跟着回滚就是悬空键）
+        "const a = _annDrag;" in _cancel_fn and
+        "a.items[k].ann.date = a.items[k].date0;" in _cancel_fn and
+        "_annRebindSel(a.items, a.primaryKey0);" in _cancel_fn and
+        # 落盘：一条 update 带新身份，不新增 delete/add 两步
+        'action: "update"' in js and "new_date: it.ann.date" in js)
+    _bc_ok, _bc_note = True, ""
+    if os.path.exists(APP_CHART) and os.path.exists(APP_DATA):
+        _chart_src, _data_src = read(APP_CHART), read(APP_DATA)
+        _bc_ok = ('new_date = body.get("new_date") or date_str' in _chart_src and
+                  "app_data.update_annotation(" in _chart_src and
+                  "def update_annotation(" in _data_src and
+                  "anns[src][\"date\"] = new_date" in _data_src and
+                  "with self._user_store_lock:" in _data_src)
+    else:
+        _bc_note = "（无 App/：后端两项跳过）"
+    rec("S37", "落盘单点：update 带 new_date → AppData.update_annotation 单锁一次改写"
+        + _bc_note, _bc_ok)
 
     # 后端三项只在仓库树内必验（交付包只带改动的 Frontend/ + Test/，不含 FrontAPI.py）
     _api_ok, _api_note = True, ""
@@ -440,11 +482,13 @@ FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxT
        "_drawToolbarPos", "_drawToolbarDock",
        "_drawBindToolbarDrag", "_drawToolbarDragArmed",
        "getAnnotationLayout", "_annKeyOf", "_annByKey", "_annIsSelected",
-       "_annPruneSelection", "_annHitTest", "_klineDateAt",
+       "_annPruneSelection", "_annHitTest", "_annVisualY", "_annDateIdx",
+       "_annRebindSel", "_annDragBegin", "_annDragMove", "_klineDateAt",
        "_drawSerialize", "_drawDeserialize", "_drawNextIdFrom", "priceToY", "yToPrice"]
 
 PREAMBLE = r"""
 let _drawLines=[], _drawMode=null, _drawSelected=null, _drawSelMulti=[], _drawDraft=null, _drawDrag=null;
+let _annDrag=null;   // 标注拖动通道（与画线的 _drawDrag 互不干扰）
 // 标注侧状态（真实声明在 app.js 的 [STATE] 区，这里只补桩让抽出的函数跑得起来）
 let annotations=[], _annSelKey=null, _annSelMulti=[], _annotationClickTarget=null;
 let _annotationTargetDate='', _annotationTargetY=0, _annotationTargetX=0;
@@ -475,11 +519,11 @@ function mkChart(sym,klines){ return {meta:{symbol:sym||'IF2606',freq:'5m'},klin
 function mkDates(from,n){ const a=[];
   for(let i=0;i<n;i++){ a.push({date:'d'+String(from+i).padStart(3,'0')}); } return a; }
 function reset(){ _drawLines=[]; _drawMode='segment'; _drawSelected=null; _drawSelMulti=[]; _drawDraft=null;
-  _drawDrag=null; _drawGeom=G(0); _drawClickGuardArmed=false; _drawNextId=1;
+  _drawDrag=null; _annDrag=null; _drawGeom=G(0); _drawClickGuardArmed=false; _drawNextId=1;
   _drawDateMapCache=null; persistCalls.length=0;
   annotations=[]; _annSelKey=null; _annSelMulti=[]; _annotationClickTarget=null;
   _annotationTargetDate=''; _annotationTargetY=0; viewOffset=0;
-  annAddCalls.length=0; annEditCalls.length=0; annDeleted.length=0;
+  annAddCalls.length=0; annEditCalls.length=0; annDeleted.length=0; annMoves.length=0;
   _clearAnnCalls=0; confirmCalls.length=0; _confirmAnswer=true;
   chartData=mkChart(); currentFreq='5m'; renderCalls.length=0; _stroke.length=0; _syncCalls.length=0; }
 const ev=(x,y,btn)=>({clientX:x,clientY:y,button:btn===undefined?0:btn,preventDefault(){}});
@@ -528,6 +572,12 @@ window.annotationEditAnnotation = function(){
   annEditCalls.push(_annotationClickTarget ? (_annotationClickTarget.date + '|' + _annotationClickTarget.text) : null);
 };
 function _deleteAnnotations(keys){ annDeleted.push(keys.slice()); }
+// 标注位置落盘：真实现走 fetch + 回读后端真值，行为段只记「谁被提交了」
+//（请求体与 action/new_date 由静态 S36/S37 覆盖）
+const annMoves=[];
+function _annCommitMoves(items){
+  annMoves.push(items.map(function(it){ return [_annKeyOf(it.ann), it.ann.date, it.ann.y_offset]; }));
+}
 // 清空标注（服务端 delete_all）：真实现走 fetch，这里只记调用 —— 请求体与
 // 「annotations 空集不发请求」由静态 S32/S33 覆盖，行为段只验「清空确实连标注一起收」
 let _clearAnnCalls=0;
@@ -1147,6 +1197,75 @@ _annSelKey=_kB59;
 _pressS(400,200);                            // Shift+点击画线 = 加入画线多选
 check('B59f',_annSelKey,_kB59);
 check('B59g',_drawSelected.id,1);
+
+
+// ── B60 标注拖动起手：单击（无位移）不写后端、画线选中集让位 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));   // 可见 7 根，barStep 80 ⇒ x=40+80i
+annotations=[mkAnn('d002','支撑',200)];               // 盒 x∈[107,133] y∈[178,200]
+_drawMode='select';
+check('B60a',_drawHandleDown(ev(120,190)),true);
+check('B60b',!!_annDrag,true);
+check('B60c',_annSelKey,'d002\u0001支撑');
+_drawHandleUp(ev(120,190));
+check('B60d',_annDrag,null);
+check('B60e',annMoves.length,0);                     // 没位移 ⇒ 一个字都不写后端
+check('B60f',[_drawSelected,_drawSelMulti.length],[null,0]);
+check('B60g',[annotations[0].date,annotations[0].y_offset],['d002',200]);
+
+// ── B61 横向 = 换锚定 K 线（按整根吸附），y 同时平移；选中键跟着新身份走 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d002','支撑',200)];
+_drawMode='select';
+_drawHandleDown(ev(120,190));
+_drawHandleMove(ev(280,220));                        // x+160 = 2 格、y+30
+check('B61a',annotations[0].date,'d004');
+check('B61b',annotations[0].y_offset,230);
+check('B61c',_annSelKey,'d004\u0001支撑');           // 红框不能因为键变了就熄
+_drawHandleUp(ev(280,220));
+check('B61d',annMoves.length,1);
+check('B61e',annMoves[0][0][0],'d004\u0001支撑');
+check('B61f',annMoves[0][0][2],230);
+
+// ── B62 半格吸附到最近一根；y 竖向夹在绘图区内（拖出去就再也点不中） ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d002','支撑',200)];
+_drawMode='select';
+_drawHandleDown(ev(120,190));
+_drawHandleMove(ev(160,190));                        // 半格 ⇒ round(.5)=1 格
+check('B62a',annotations[0].date,'d003');
+_drawHandleMove(ev(120,900));                        // 拖到画布外
+check('B62b',annotations[0].y_offset,AREA.y+AREA.h-14);
+_drawHandleMove(ev(120,-500));
+check('B62c',annotations[0].y_offset,AREA.y);
+_drawCancelGesture();
+
+// ── B63 取消（移出画布 / 切模式 / 关工具条）：位置与选中键整组回滚，不落盘 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d002','支撑',200)];
+_drawMode='select';
+_drawHandleDown(ev(120,190));
+_drawHandleMove(ev(280,220));
+_drawCancelGesture();
+check('B63a',annotations[0].date,'d002');
+check('B63b',annotations[0].y_offset,200);
+check('B63c',_annSelKey,'d002\u0001支撑');
+check('B63d',annMoves.length,0);
+
+// ── B64 Shift 多选整组同增量；主选中仍是按下前那条；落定一批提交 ──
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d001','A1',200), mkAnn('d003','A3',280)];
+_drawMode='select';
+_press(40,190);                                      // 选 A1（x=40）
+_pressS(200,270);                                    // Shift 选 A3
+check('B64a',[_annSelKey,_annSelMulti.length],[K1,1]);
+_drawHandleDown(ev(200,270));                        // 按组内 A3 起拖 ⇒ 整组快照
+check('B64b',_annDrag.items.length,2);
+_drawHandleMove(ev(280,300));                        // x+80=1 格、y+30
+_drawHandleUp(ev(280,300));
+check('B64c',annotations.map(a=>a.date),['d002','d004']);
+check('B64d',annotations.map(a=>a.y_offset),[230,310]);
+check('B64e',_annSelKey,'d002\u0001A1');             // 主选中不因「按的是组内另一条」而换人
+check('B64f',[annMoves.length,annMoves[0].length],[1,2]);
 
 console.log(JSON.stringify(res));
 """

@@ -252,6 +252,7 @@
         let _drawSelMulti = [];       // Shift 多选的其余线（与 _drawSelected 合起来 = 全部选中）
         let _drawDraft = null;        // 绘制中的草稿线（只有倾斜线会建草稿）
         let _drawDrag = null;         // 拖动中的 {ln, g, startGx, startPy, orig}
+        let _annDrag = null;          // 拖动中的标注 {items, primaryKey0, klines, g, startX, startY}
         let _drawGeom = null;         // 渲染登记的换算真值（含 globalStart）
         let _drawClickGuardArmed = false;  // 吞掉画线手势尾巴那次 click（不切底部 chip）
         let _drawNextId = 1;
@@ -5272,6 +5273,13 @@
             return _annSelKey ? [_annSelKey].concat(_annSelMulti) : [];
         }
 
+        // 标注的视觉 y（画布坐标）：有 y_offset 就用它，否则贴该 K 线 high 上方 8px。
+        // 绘制 / 命中 / 拖动起手三处必须同源 —— 任一处另写一份，就会出现
+        // 「看得见却点不中」或者「一按下去就跳一行」。
+        function _annVisualY(ann, k, area, priceRange) {
+            return ann.y_offset || (priceToY(k.high, area, priceRange) - 8);
+        }
+
         // 标注方框命中测试：几何与绘制同源（getAnnotationLayout），倒序遍历
         //（后加的在上，与 drawHitTest 同口径）。
         function _annHitTest(px, py, g) {
@@ -5285,12 +5293,116 @@
                 const idx = dateToIdx[ann.date];
                 if (idx === undefined) continue;
                 const annX = area.x + g.barStep * idx + g.barStep / 2 - g.subPixelOffset;
-                const annY = ann.y_offset || (priceToY(klines[idx].high, area, g.priceRange) - 8);
+                const annY = _annVisualY(ann, klines[idx], area, g.priceRange);
                 const layout = getAnnotationLayout(ann, annX, annY, area);
                 if (px >= layout.boxX && px <= layout.boxX + layout.boxW &&
                     py >= layout.boxY && py <= layout.boxY + layout.boxH) return ann;
             }
             return null;
+        }
+
+        // ── 标注拖动（2026-12-11 用户口径：选中的标注要能像水平线/倾斜线那样移动）──
+        // 标注的坐标只有两个：(date, y_offset)。x 不落在半根 K 线上（创建时就是
+        // 「挂到某根 K 线」），所以拖动 = 换锚定 K 线 + 平移画布 y，落点仍交给
+        // getAnnotationLayout 那一份几何解释。落盘走 action=update 的一次原子改写
+        // （旧身份 date+text → 新身份）；不许「先 delete 再 add」——中间那一帧标注
+        // 在文件里是缺的，add 失败就彻底丢了一条。
+        function _annDateIdx(klines, date) {
+            for (let i = 0; i < klines.length; i++) {
+                if (klines[i].date === date) return i;
+            }
+            return -1;
+        }
+
+        // 拖动会改 (date,text) 这个**身份** ⇒ 选中键必须在同一处重写：键由 date 拼成，
+        // 不改就是「第一帧红框就熄」（_annPruneSelection 认定旧键悬空）。
+        // 主选中仍是按下前那一条，其余按键进多选 —— 与画线整组拖动同一语义。
+        function _annRebindSel(items, primaryKey0) {
+            if (!items.length) { _annSelKey = null; _annSelMulti = []; return; }
+            let pi = 0;
+            for (let i = 0; i < items.length; i++) {
+                if (items[i].key0 === primaryKey0) { pi = i; break; }
+            }
+            const keys = items.map(function(it) { return _annKeyOf(it.ann); });
+            _annSelKey = keys[pi];
+            _annSelMulti = keys.filter(function(k, i) { return i !== pi; });
+        }
+
+        // 起手快照：只记视觉位置（y0），**不**把 y_offset 就地兑现 —— 单击（无位移）
+        // 不该改标注的存储语义（有 y_offset 与「跟 K 线 high 走」是两种语义）。
+        function _annDragBegin(pos, g) {
+            const klines = getVisibleKlines();
+            if (!klines.length || !_annSelKey) return null;
+            const keys = [_annSelKey].concat(_annSelMulti);
+            const items = [];
+            for (let i = 0; i < keys.length; i++) {
+                const ann = _annByKey(keys[i]);
+                if (!ann) continue;
+                const idx = _annDateIdx(klines, ann.date);
+                if (idx < 0) continue;   // 锚定 K 线不在当前窗口 ⇒ 画不出来，也不可拖
+                items.push({ ann: ann, key0: keys[i], date0: ann.date,
+                             yRaw0: ann.y_offset,
+                             y0: _annVisualY(ann, klines[idx], g.area, g.priceRange),
+                             idx0: idx });
+            }
+            if (!items.length) return null;
+            return { items: items, primaryKey0: _annSelKey, klines: klines,
+                     g: { area: g.area, priceRange: g.priceRange, barStep: g.barStep,
+                          subPixelOffset: g.subPixelOffset, globalStart: g.globalStart },
+                     startX: pos.x, startY: pos.y };
+        }
+
+        function _annDragMove(pos) {
+            const d = _annDrag;
+            if (!d) return false;
+            const dIdx = Math.round((pos.x - d.startX) / d.g.barStep);
+            const dY = pos.y - d.startY;
+            const area = d.g.area;
+            // 竖向夹在绘图区内（留一行字高）：拖出去就画不出来，也就再也点不中
+            const minY = area.y, maxY = area.y + area.h - 14;
+            const n = d.klines.length;
+            for (let i = 0; i < d.items.length; i++) {
+                const it = d.items[i];
+                const ni = Math.max(0, Math.min(n - 1, it.idx0 + dIdx));
+                it.ann.date = d.klines[ni].date;
+                it.ann.y_offset = Math.max(minY, Math.min(maxY, it.y0 + dY));
+            }
+            _annRebindSel(d.items, d.primaryKey0);
+            return true;
+        }
+
+        // 落盘：逐条 action=update（换锚定 K 线 + 平移 y 都在这条请求里），并发等齐
+        // 后回读后端真值；失败只汇总报一次，不刷屏。
+        function _annCommitMoves(items) {
+            if (!chartData || !chartData.meta || !items || !items.length) return;
+            const code = chartData.meta.symbol;
+            const freq = currentFreq;
+            const posts = items.map(function(it) {
+                return fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        action: "update",
+                        code: code,
+                        freq: freq,
+                        date: it.date0,
+                        old_text: it.ann.text,
+                        text: it.ann.text,
+                        new_date: it.ann.date,
+                        y_offset: it.ann.y_offset || 0
+                    })
+                })
+                .then(function(resp) { return resp.json(); })
+                .catch(function() { return { ok: false }; });
+            });
+            Promise.all(posts).then(function(res) {
+                let bad = 0;
+                for (let i = 0; i < res.length; i++) {
+                    if (!res[i] || !res[i].ok) bad++;
+                }
+                loadAnnotations();   // 回读后端真值（与改字 / 删除同一口径）
+                if (bad) showAlert("有 " + bad + " 条标注位置未保存成功。\n当前周期: " + freq);
+            });
         }
 
         // 屏幕 X → 该处 K 线日期：右键菜单与工具条「A」共用这一份口径
@@ -5463,14 +5575,17 @@
                             else if (_annSelKey) _annSelMulti.push(annKey);
                             else _annSelKey = annKey;
                         }
-                    } else if (!_annIsSelected(annKey)) {
-                        // 点未选中的标注 = 单选语义：画线与标注两个选中集都让位
-                        _annSelKey = annKey;
-                        _annSelMulti = [];
-                        _drawSelected = null;
-                        _drawSelMulti = [];
+                    } else {
+                        // 点标注 = 交互焦点转到标注这一组：画线选中集一律让位（与
+                        // 「点画线清标注集」对称）。已在组里（含 Shift 组内的一员）
+                        // 就整组保留 —— 按下即整组拖动，手感同画线。
+                        _drawSelected = null; _drawSelMulti = [];
+                        if (!_annIsSelected(annKey)) {
+                            _annSelKey = annKey; _annSelMulti = [];
+                        }
+                        _annDrag = _annDragBegin(pos, g);   // 位移到落点才写盘
                     }
-                    // 双击改文字用（原右键「修改标注」）；标注本身不参与拖动
+                    // 双击改文字用（原右键「修改标注」）；拖动只改位置，不动文字
                     _annotationClickTarget = annHit;
                     _drawClickGuardArmed = true;
                     render();
@@ -5515,8 +5630,9 @@
         }
 
         function _drawHandleMove(e) {
-            if (!_drawDrag && !_drawDraft) return false;
+            if (!_annDrag && !_drawDrag && !_drawDraft) return false;
             const pos = _drawMousePos(e);
+            if (_annDrag) return _annDragMove(pos);
             if (_drawDrag) {
                 const d = _drawDrag, g = d.g;
                 const dGx = drawXToGlobalIdx(pos.x, g) - d.startGx;
@@ -5541,8 +5657,22 @@
         }
 
         function _drawHandleUp(e) {
-            if (!_drawDrag && !_drawDraft) return false;
+            if (!_annDrag && !_drawDrag && !_drawDraft) return false;
             _drawClickGuardArmed = true;
+            if (_annDrag) {
+                // 标注落定：位置没变（纯点击 / 拖回原处）就不发请求 —— 单击选中标注
+                // 不该在后端写一笔。变了则整组改写（旧身份 date+text → 新身份）。
+                const d = _annDrag;
+                _annDrag = null;
+                const moved = [];
+                for (let k = 0; k < d.items.length; k++) {
+                    const it = d.items[k];
+                    if (it.ann.date !== it.date0 || it.ann.y_offset !== it.yRaw0) moved.push(it);
+                }
+                render();
+                if (moved.length) _annCommitMoves(moved);
+                return true;
+            }
             if (_drawDrag) {
                 // 拖动就地改了 gx ⇒ 按落定位置重写日期锚点，再落盘（否则下次换窗口
                 // 会按旧日期跳回按下前的位置）。持久化与锚点一起更新，不留半截状态。
@@ -5580,6 +5710,22 @@
         // 的快照 —— _drawHandleMove 是**就地**改写线对象，不回滚就会出现「会话内
         // 看着移了、重启回到原位」这种半截状态；回滚即本次拖动作废，故不落盘。
         function _drawCancelGesture() {
+            // 标注拖动先回滚：就地改写了 (date, y_offset)，不回滚就是「会话内看着
+            // 移了、重启回原位」；选中键由 date 拼成，必须跟着身份一起回滚。
+            const a = _annDrag;
+            if (a) {
+                let selBefore = false;
+                for (let k = 0; k < a.items.length; k++) {
+                    if (_annIsSelected(_annKeyOf(a.items[k].ann))) { selBefore = true; break; }
+                }
+                for (let k = 0; k < a.items.length; k++) {
+                    a.items[k].ann.date = a.items[k].date0;
+                    a.items[k].ann.y_offset = a.items[k].yRaw0;
+                }
+                _annDrag = null;
+                // 退出工具条会先清选中集再取消手势 ⇒ 这时别把红框点回来
+                if (selBefore) _annRebindSel(a.items, a.primaryKey0);
+            }
             const d = _drawDrag;
             if (d && d.items) {
                 // Shift 多选 ⇒ 逐条回滚到按下时的快照（移动是整组的，回滚也是）
@@ -12633,7 +12779,7 @@
                 if (idx === undefined) return;
                 const k = klines[idx];
                 const kx = area.x + barStep * idx + barStep / 2 - subPixelOffset;
-                const ky = ann.y_offset || (priceToY(k.high, area, priceRange) - 8);
+                const ky = _annVisualY(ann, k, area, priceRange);
 
                 const layout = getAnnotationLayout(ann, kx, ky, area);
                 // 选中态：与画线同色（红 #ff5252）+ 一圈红框。双窗下窗（副图）不画：
