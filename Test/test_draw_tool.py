@@ -174,10 +174,12 @@ def static_checks():
     rec("S1", "画线按钮在「股票扫描」之后、「统计」之前（2026-11-23 用户口径）",
         all(x in html for x in (btn, scan, stats))
         and html.index(scan) < html.index(btn) < html.index(stats))
-    rec("S2", "工具条 DOM 含三种模式 + 删除/清空/退出",
+    rec("S2", "工具条 DOM 含三种模式 + 删除/清空，且不再有「退出」",
         all(x in html for x in ("draw-toolbar", "draw-tool-select", "draw-tool-segment",
                                 "draw-tool-horizontal", "draw-tool-delete",
-                                "draw-tool-clear", "draw-tool-close")))
+                                "draw-tool-clear"))
+        # 2026-12-10 用户口径：顶部「画线」是开/关同一颗，工具条上不再留「退出」
+        and "draw-tool-close" not in html and ">退出</button>" not in html)
     rec("S3", "工具条样式存在（含选中态）",
         all(x in css for x in (".draw-toolbar", ".draw-tool.active", "#btn-draw.active")))
     rec("S4", "render 流调用 drawDrawings 且只画主图",
@@ -255,6 +257,14 @@ def static_checks():
         '.draw-tool-ico svg line' in css and 'stroke-width: 1.6' in css and
         '.draw-tool-ico.active svg line' in css and
         '>线段</button>' not in _bar_html)
+    # 2026-12-10 用户口径：一排按钮的方框长宽要一致。判据落在 CSS 收口规则上 ——
+    # 静态测试不渲染，所以钉「定死宽高 + 清内边距 + flex 居中」这三件事同时存在，
+    # 少任何一条，各变体自己的 padding 就会重新把盒子撑成不同大小。
+    rec("S35", "工具条按钮统一 30×30 方格（长宽一致、内边距清零、图标同 18px）",
+        ".draw-toolbar .draw-tool {" in css and
+        "width: 30px; height: 30px; padding: 0;" in css and
+        "display: inline-flex; align-items: center; justify-content: center;" in css and
+        ".draw-toolbar .draw-tool svg { width: 18px; height: 18px; }" in css)
     rec("S13", "持久化健壮性：反序列化脏数据校验 + id 续号",
         all(x in js for x in ("function _drawDeserialize", "catch(e) { return []; }",
                               "if (!Array.isArray(arr)) return [];",

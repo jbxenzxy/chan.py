@@ -127,27 +127,26 @@
             cursor: move; user-select: none; -webkit-user-select: none;
         }
         .draw-toolbar-label:active { cursor: grabbing; }
-        /* 图标按钮（如「选择」鼠标指针）与文字按钮同高、图标随 active 变白 */
+        /* 图标按钮（如「选择」鼠标指针）：只管内容居中与取色，盒子尺寸归下面那条
+           「工具条 6 颗按钮统一 30×30」——这里不再写 padding / width，免得两处打架。 */
         .draw-tool-icon { display: inline-flex; align-items: center; justify-content: center;
-            line-height: 0; padding: 3px 7px; }
-        .draw-tool-icon svg { width: 14px; height: 14px; fill: currentColor; }
+            line-height: 0; }
+        .draw-tool-icon svg { fill: currentColor; }
         /* 线型图标（2026-12-10 用户口径：文字按钮改成通达信画图同形的「细线 + 两端方块」）。
            方块吃上面那条 fill: currentColor ⇒ 随 hover/active 一起变色：参考图里的纯黑方块
            在 #1a1a2e 上等于不可见，而 currentColor 在选中态（红底白字）下不会出现蓝线压红底的
            脏配色。线单独给色：通达信原蓝 #285A96 在深色底对比度不足 2:1，提亮到 #4a90d9。
-           16px / padding 2px 6px 让图标占满按钮、且按钮高与文字按钮齐平（21~22px）。 */
-        /* 两类连写是必要的：.draw-tool 在下面几十行、与单类 .draw-tool-ico 同权重且靠后，
-           单类会被它的 padding: 3px 9px 吃掉 —— 实测按钮 25px 高、比文字按钮高 4px。 */
-        .draw-tool.draw-tool-ico { padding: 2px 6px; }
-        .draw-tool-ico svg { width: 16px; height: 16px; }
+           这里只写线色与线宽，盒子尺寸同样归下面的统一规则（早先这里写过
+           padding: 2px 6px / 16px，与 .draw-tool 的 3px 9px 互相覆盖，已删）。 */
         .draw-tool-ico svg line { stroke: #4a90d9; stroke-width: 1.6; }
         .draw-tool-ico:hover svg line { stroke: #7ab6ea; }
         .draw-tool-ico.active svg line { stroke: currentColor; }
         /* 文字标注工具「A」（同花顺文字工具同形）：衬线粗体字母。
            刻意不套 .draw-tool-icon —— 那条 line-height:0 是给 SVG 用的，
-           压在文字上会把字高吃掉，看着像空按钮。 */
+           压在文字上会把字高吃掉，看着像空按钮。字号 13px 见下面统一规则里
+           的 .draw-toolbar .draw-tool-a（单类这里会被 .draw-tool 的 11px 压掉）。 */
         .draw-tool-a { font-family: Georgia, "Times New Roman", serif;
-            font-size: 13px; font-weight: bold; line-height: 1; padding: 2px 8px; }
+            font-weight: bold; line-height: 1; }
         .draw-toolbar-sep {
             width: 1px; height: 16px; background: #0f3460; margin: 0 2px;
         }
@@ -159,6 +158,27 @@
         .draw-tool:hover { background: #0f3460; color: #e0e0e0; }
         .draw-tool.active { background: #e94560; border-color: #e94560; color: #fff; }
         .draw-tool-danger:hover { background: #b71c3a; border-color: #e94560; color: #fff; }
+        /* 工具条 6 颗按钮统一成 30×30 方格（2026-12-10 用户口径：方框长宽要一致）。
+           之前各变体各写一套内边距 —— .draw-tool-icon 3px 7px、.draw-tool-ico 2px 6px、
+           .draw-tool-a 2px 8px、文字按钮 3px 9px —— 且 .draw-tool 定义在本文件更靠后、
+           同权重把前几条 padding / font-size 全吃掉，实测渲染成 34/30/30/28.34/42/42/42 宽、
+           22/22/22/19/23/23/23 高，一排看着散。这里用 (0,2,0) 权重一次性收口：
+           盒子定死、内边距清零、内容用 flex 居中，宽高就与内容长短彻底解耦。
+           30px 是「两字中文 11px × 2 = 22px」留 3px 余量的最小舒适宽。 */
+        .draw-toolbar .draw-tool {
+            box-sizing: border-box;
+            width: 30px; height: 30px; padding: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+            line-height: 1;
+        }
+        /* 图标按 18px 渲染（30px 盒子里四周各留 6px）：选择 14px、线型 16px 两种尺寸并存
+           是上一版的遗留，一并收口。线型的方块同时从 4.5 改 4.0 —— viewBox 24 缩到 18px
+           是 0.75 倍，4.0 × 0.75 = 3px，与参考图量到的方块边长一致。 */
+        .draw-toolbar .draw-tool svg { width: 18px; height: 18px; }
+        /* 文字标注「A」：11px 会被 .draw-tool 的 font-size 压掉，这里显式抬到 13px。 */
+        .draw-toolbar .draw-tool-a { font-size: 13px; }
+        /* 分隔线跟着按钮高：16px 配 30px 高的按钮显得短一截。 */
+        .draw-toolbar .draw-toolbar-sep { height: 18px; }
         #btn-draw.active { background: #e94560; border-color: #e94560; color: #fff; }
         .freq-btn {
             padding: 2px 8px; border-radius: 3px; border: 1px solid #0f3460;

@@ -140,7 +140,7 @@
                  位置：排在「股票扫描」**之前**（2026-12-05 用户口径）。 -->
             <button class="btn" id="btn-pepb" onclick="togglePepbPanel()" title="PE/PB Band（10年日频估值带）">PE/PB BAND</button>
             <button class="btn" id="btn-scan" onclick="startScanZxg()" title="扫描股票买卖点">股票扫描</button>
-            <button class="btn" id="btn-draw" onclick="toggleDrawToolbar()" title="画线工具（同花顺式：倾斜线 / 水平线）">画线</button>
+            <button class="btn" id="btn-draw" onclick="toggleDrawToolbar()" title="画线工具（倾斜线 / 水平线 / 标注）；再点一次关闭">画线</button>
             <button class="btn" id="btn-stats" onclick="toggleStats()">统计</button>
             <button class="btn-icon" id="btn-settings" title="设置" onclick="openBspSettings()">
                 <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 00.12-.61l-1.92-3.32a.49.49 0 00-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 00-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 00-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 00-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1115.6 12 3.611 3.611 0 0112 15.6z"></path></svg>
@@ -163,7 +163,9 @@
              A = 添加标注（点 A 再点 K 线）、「删除」= 删选中集（画线与标注同一套）、
              双击标注 = 改文字。
              2026-12-10 起不再单独设「清空标注」：原右键「删除全部」并入「清空」——
-             那是本页（code+freq）所有水平线 / 倾斜线 / 文字标注的统一清空口。 -->
+             那是本页（code+freq）所有水平线 / 倾斜线 / 文字标注的统一清空口。
+             2026-12-10 起「退出」按钮撤掉：顶部「画线」按钮是开/关同一颗
+             （toggleDrawToolbar），再点一次就关，工具条上不再留重复入口。 -->
         <div class="draw-toolbar" id="draw-toolbar" style="display:none">
             <span class="draw-toolbar-label" id="draw-toolbar-handle" title="按住这里拖动工具条">画线</span>
             <button class="draw-tool draw-tool-icon" id="draw-tool-select" onclick="setDrawMode('select')" title="选择：点选拖动移动；Shift+点击多选，删除/Del 可批量删" aria-label="选择">
@@ -173,10 +175,10 @@
             <!-- 线型按钮 = 通达信画图同形的图标（细线 + 两端方块），2026-12-10 用户口径：
                  原文字「水平线 / 倾斜线」撤掉，名称移进 title / aria-label（别丢可访问性）。 -->
             <button class="draw-tool draw-tool-icon draw-tool-ico" id="draw-tool-horizontal" onclick="setDrawMode('horizontal')" title="水平线：单击画一条，画完自动回到选择" aria-label="水平线">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="3.25" y1="12" x2="20.75" y2="12"></line><rect x="1" y="9.75" width="4.5" height="4.5"></rect><rect x="18.5" y="9.75" width="4.5" height="4.5"></rect></svg>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="3.25" y1="12" x2="20.75" y2="12"></line><rect x="1.25" y="10" width="4" height="4"></rect><rect x="18.75" y="10" width="4" height="4"></rect></svg>
             </button>
             <button class="draw-tool draw-tool-icon draw-tool-ico" id="draw-tool-segment" onclick="setDrawMode('segment')" title="倾斜线：按住拖动画斜线，画完自动回到选择" aria-label="倾斜线">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="4"></line><rect x="1.75" y="17.75" width="4.5" height="4.5"></rect><rect x="17.75" y="1.75" width="4.5" height="4.5"></rect></svg>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="20" x2="20" y2="4"></line><rect x="2" y="18" width="4" height="4"></rect><rect x="18" y="2" width="4" height="4"></rect></svg>
             </button>
             <!-- 文字标注（同花顺「文字」工具同形的 A）：点 A 后点 K 线即弹标注输入框，
                  等价于原先右键菜单的「添加标注」。 -->
@@ -184,7 +186,6 @@
             <span class="draw-toolbar-sep"></span>
             <button class="draw-tool draw-tool-danger" id="draw-tool-delete" onclick="deleteSelectedDraw()" title="删除选中的画线/标注（也可按 Del 键）">删除</button>
             <button class="draw-tool draw-tool-danger" id="draw-tool-clear" onclick="clearAllDrawsConfirm()" title="清空当前页面所有画线/标注">清空</button>
-            <button class="draw-tool" id="draw-tool-close" onclick="toggleDrawToolbar()" title="退出画线模式">退出</button>
         </div>
     </div>
     <div class="range-slider" id="range-slider">
