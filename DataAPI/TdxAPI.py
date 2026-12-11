@@ -396,20 +396,74 @@ def _divisor_from_pair(raw, real, tol):
 
 
 # no_overlap 二次标定的日期守卫：两侧末根相差超过这么多自然日就仍然放弃
+# （只在 `.lc5` 尾部**有成交**时生效；停牌冻结的尾部由 _frozen_tail_close 另判，见下）
 _DAY_TAIL_MAX_GAP_DAYS = 5
 
 
-def _calibrate_by_tail(raw_close, real_close, tol):
+# .lc5 记录：日期(u2) 时间(u2) 开/高/低/收/额(f4×5) 量(u4) 保留(u4)
+_LC5_DTYPE = np.dtype([
+    ("date_raw", "<u2"), ("time_raw", "<u2"),
+    ("open", "<f4"), ("high", "<f4"), ("low", "<f4"), ("close", "<f4"),
+    ("amount", "<f4"), ("vol", "<u4"), ("reserved", "<u4"),
+])
+
+
+def _lc5_close_map(min_path, read_bytes):
+    """读 `.lc5` 末尾 read_bytes 字节 → ({YYYYMMDD: 当日最后收盘(实际价)}, 原始数组)。
+
+    数组原样返回给 `_frozen_tail_close` 判冻结，省一次读盘。
+    """
+    arr = np.frombuffer(_read_tail_bytes(min_path, read_bytes, 32), dtype=_LC5_DTYPE)
+    if len(arr) == 0:
+        return {}, arr
+    years = arr["date_raw"].astype(np.int64) // 2048 + 2004
+    months = (arr["date_raw"].astype(np.int64) % 2048) // 100
+    days = arr["date_raw"].astype(np.int64) % 2048 % 100
+    out = {}
+    for y, mo, d, c in zip(years, months, days, arr["close"]):
+        if 1990 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31 and c > 0:
+            out[y * 10000 + mo * 100 + int(d)] = float(c)
+    return out, arr
+
+
+def _frozen_tail_close(arr):
+    """`.lc5` 尾部窗口若「成交量全 0 且收盘价恒定」⇒ 该价就是最后一次成交价。
+
+    停牌 / 退市后通达信仍持续写填充行：价格冻在最后一笔成交价、成交量写 0。
+    这种价格不是新报价，与 `.day` 末根收盘比出来的比值仍然等于整数除数 ——
+    真机 15 只 `no_overlap` 实测比值偏差 **0.000%**（7 只本该 1000/10000 的被
+    日期守卫误拒，价格错 10~100 倍；另 8 只本该 100，回退恰好正确）。这 15 只里
+    13 只的 `.lc5` 文件本身有同日数据（由调用方加宽窗口标出），只剩 sh501023 /
+    sz128044 这种「整个文件都是填充行」的靠这条兜底。
+
+    窗口里只要出现过一笔成交（`vol != 0`），价格就可能已经变动，此时返回 None，
+    交回日期守卫。`max != min` 同理：价格不恒定就不是冻结。
+    """
+    if arr is None or len(arr) == 0:
+        return None
+    if bool(np.any(arr["vol"] != 0)):
+        return None
+    closes = arr["close"].astype(np.float64)
+    if closes.min() <= 0 or closes.max() != closes.min():
+        return None
+    return float(closes[-1])
+
+
+def _calibrate_by_tail(raw_close, real_close, tol, frozen_close=None):
     """交集为空时，用**两侧末根**再试一次；拿不到就返回 None（调用方回退 100）。
 
-    典型场景：`.day` 只落后 `.lc5` 一两天（当天 `.day` 还没落盘、`.lc5` 已有收盘）
-    ⇒ 两侧交集为空，但两份文件的末根只差几天，价格同一量级，标定仍然成立。
-    守卫「末根相差 ≤5 自然日」挡住真正错位的情形：`.day` 停在 2021、`.lc5` 是今年
-    的，日期差上千天，仍然回退并告警。
+    两条路，互相独立（调用方已先把读窗口加宽到整个文件；到这里说明整个文件都没有
+    与 `.day` 同一天的记录）：
 
-    真机实测：2026-12-11 全量 9279 只里的 15 只 `no_overlap` **不在**上面这个场景
-    —— 它们两侧末根相差 13~1887 天（`.day` 真停更），本函数正确地拒绝了，救回 0
-    只。它们只能靠外部数据源或人工覆盖，不要为凑数放宽守卫。
+    1. **日期相近**（相差 ≤5 自然日）：`.day` 只落后 `.lc5` 一两天（当天 `.day` 还没
+       落盘、`.lc5` 已有收盘）⇒ 末根就是同一量级的价格，标定成立。相差上千天的
+       情形若 `.lc5` 尾部有成交，价格可能已变动，回退并告警。
+    2. **价格冻结**（`frozen_close` 非 None，由 `_frozen_tail_close` 判定）：停牌 /
+       退市后 `.lc5` 全是「量为 0、价格恒定」的填充行，该价即最后一笔成交价，
+       **与日期差多少天无关** ⇒ 直接与 `.day` 末根收盘比。
+
+    真机实测（2026-12-11，9279 只）：15 只曾判 `no_overlap`，13 只由加宽窗口标出，
+    剩 sh501023（.day 停 2021）、sz128044（停 2024）由路径 2 标出，比值偏差 0.000%。
     """
     if not raw_close or not real_close:
         return None
@@ -427,6 +481,9 @@ def _calibrate_by_tail(raw_close, real_close, tol):
         return None
     if abs((d_last - m_last).days) <= _DAY_TAIL_MAX_GAP_DAYS:
         pairs.append((raw_close[day_last], real_close[min_last]))
+    if frozen_close is not None:
+        # 冻结价 = 最后一笔成交价 ⇒ 日期守卫在这条路上没有意义（停牌可以停几年）
+        pairs.append((raw_close[day_last], frozen_close))
     seen = set()
     for raw, real in pairs:
         if (raw, real) in seen:      # 同一天的两条路径只需算一次
@@ -444,7 +501,9 @@ def _calibrate_day_divisor_why(market, code, look_days=5, tol=0.02):
     reason：ok / no_min_file / no_day_file / no_min_data / no_overlap / out_of_tol
     'no_min_file'（没下载 5 分钟数据）与 'no_overlap'（下载了但两侧没有同一交易日）
     是两条完全不同的路：真机实测 sh501023 属于后者 —— .day 停在 2021-10-11（退市后
-    不再更新）、.lc5 只有近期数据，交集为空，只能回退。
+    不再更新）、.lc5 只有近期数据，交集为空。它的尾部价格却冻结在 1.1850（退市前
+    最后成交价），与 .day 末根 1185 比值精确 1000 ⇒ 由 `_calibrate_by_tail` 的冻结
+    价路径标出，不再回退（见 `_frozen_tail_close`）。
     """
     min_path = _min_file_path(market, code)
     day_path = find_day_file(market, code)
@@ -453,22 +512,8 @@ def _calibrate_day_divisor_why(market, code, look_days=5, tol=0.02):
     if not os.path.exists(day_path):
         return 100, "no_day_file"
 
-    # .lc5 尾部 400 根 → {YYYYMMDD: 当日最后收盘(实际价)}
-    lc5_dtype = np.dtype([
-        ("date_raw", "<u2"), ("time_raw", "<u2"),
-        ("open", "<f4"), ("high", "<f4"), ("low", "<f4"), ("close", "<f4"),
-        ("amount", "<f4"), ("vol", "<u4"), ("reserved", "<u4"),
-    ])
-    arr = np.frombuffer(_read_tail_bytes(min_path, 32 * 400, 32), dtype=lc5_dtype)
-    if len(arr) == 0:
-        return 100, "no_min_data"
-    years = arr["date_raw"].astype(np.int64) // 2048 + 2004
-    months = (arr["date_raw"].astype(np.int64) % 2048) // 100
-    days = arr["date_raw"].astype(np.int64) % 2048 % 100
-    real_close = {}
-    for y, mo, d, c in zip(years, months, days, arr["close"]):
-        if 1990 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31 and c > 0:
-            real_close[y * 10000 + mo * 100 + int(d)] = float(c)
+    # .lc5 尾部 400 根（≈8 个交易日）→ {YYYYMMDD: 当日最后收盘(实际价)}
+    real_close, arr = _lc5_close_map(min_path, 32 * 400)
     if not real_close:
         return 100, "no_min_data"
 
@@ -489,8 +534,29 @@ def _calibrate_day_divisor_why(market, code, look_days=5, tol=0.02):
             return div, "ok"
     if common:
         return 100, "out_of_tol"
-    # 交集为空 ⇒ 再用两侧末根试一次（日期守卫 ≤5 自然日），救不回才回退
-    div = _calibrate_by_tail(raw_close, real_close, tol)
+
+    # 交集为空 ⇒ 先把窗口**加宽到整个 .lc5 文件**再试。尾部 400 根只覆盖约 8 个交易日，
+    # `.day` 停更更久的标的在窗口里永远见不到同一个交易日，但文件本身里就有 ——
+    # 真机 15 只 `no_overlap` 里 13 只属这一类（sz127033 的 .lc5 从 2024-12 起、
+    # .day 停在 2025-09，交点数 185）。只在确认窗口交集为空时才读全文件，
+    # 正常标定不进这条分支（.lc5 最大约 750KB，按标的/进程缓存后只付一次）。
+    size = os.path.getsize(min_path)
+    if size > 32 * 400:
+        wide_close, wide_arr = _lc5_close_map(min_path, size)
+        wide_common = sorted(set(wide_close) & set(raw_close), reverse=True)[:look_days]
+        for date_int in wide_common:
+            div = _divisor_from_pair(raw_close[date_int], wide_close[date_int], tol)
+            if div is not None:
+                return div, "ok"
+        if wide_common:
+            return 100, "out_of_tol"
+        if wide_close:
+            real_close, arr = wide_close, wide_arr
+
+    # 整个文件仍无同日数据（.lc5 里只有停牌填充行）⇒ 两侧末根：日期守卫 ≤5 自然日，
+    # 或尾部价格冻结（填充行的价格就是最后一笔成交价），救不回才回退
+    div = _calibrate_by_tail(raw_close, real_close, tol,
+                             frozen_close=_frozen_tail_close(arr))
     if div is not None:
         return div, "ok"
     return 100, "no_overlap"
