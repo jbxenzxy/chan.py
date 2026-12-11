@@ -153,9 +153,12 @@ def handle_annotation_action(body):
         new_date = body.get("new_date") or date_str
         if not date_str or not old_text or not new_text:
             return {"error": "缺少date/old_text/text参数"}, 400
-        success = app_data.update_annotation(code, freq, date_str, old_text,
-                                             new_date, new_text, y_offset)
-        return {"ok": success}, 200
+        detail = app_data.update_annotation(code, freq, date_str, old_text,
+                                            new_date, new_text, y_offset,
+                                            return_detail=True)
+        # merged=True ⇒ 落点上已有同日期同文字那一条，本次是**有损合并**（两条变一条）。
+        # 必须带回前端，否则用户视角是「拖过去的标注自己没了」。
+        return {"ok": detail["ok"], "merged": detail["merged"]}, 200
     else:
         return {"error": f"未知action: {action}"}, 400
 

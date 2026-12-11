@@ -240,16 +240,59 @@ def test_group_move_same_text_order():
     good = lst()
     if good != [("2024-01-07", 100), ("2024-01-09", 300)]:
         errs.append(f"按方向排序后应两条都在，实际 {good}")
-    # 顺序颠倒（A 先落 B 的原点）⇒ 去重合并剩 1 条：这正是前端必须排序的理由
+    # 顺序颠倒（A 先落 B 的原点）⇒ 去重合并发生：这正是前端必须排序的理由。
+    # 断言口径（双向）：**正序两条全活必须绿**；逆序只断言「合并发生了」——
+    # 即同文字不允许出现同日期重复，而**不**断言「必然少一条」。理由：合并是
+    # 当前口径下的有损兜底，将来若改成「拒绝合并 / 返回 merged 让前端提示」，
+    # 把「少一条」钉成规格会让改动者假红。
     reset()
     ok1 = app_data.update_annotation(code, "d", "2024-01-05", "支撑", "2024-01-07", "支撑", 100)
     ok2 = app_data.update_annotation(code, "d", "2024-01-07", "支撑", "2024-01-09", "支撑", 300)
     bad = lst()
-    if not (ok1 and ok2) or len(bad) != 1:
-        errs.append(f"逆序的去重合并语义变了（ok={ok1}/{ok2}，实际 {bad}）"
-                    f"—— 前端排序前提需重审")
-    rec("⑥", "同文字整组平移：按位移方向排序两条全活；逆序按去重口径合并为 1 条",
+    bad_dates = [d for d, _ in bad]
+    if not (ok1 and ok2):
+        errs.append(f"逆序两次 update 都应返回 True（合并也算成功），实际 ok={ok1}/{ok2}")
+    if len(bad_dates) != len(set(bad_dates)):
+        errs.append(f"逆序出现同日期同文字重复 ⇒ 去重合并没生效: {bad}")
+    rec("⑥", "同文字整组平移：按位移方向排序两条全活；逆序合并发生（同日期不重复）",
         not errs, "；".join(errs) or f"正序 {good} / 逆序 {bad}")
+
+
+# ── ⑦ merged 标记：合并是**有损**的，后端必须能告诉前端「这次合并掉了」──
+def test_update_annotation_merged_flag():
+    """return_detail=True 时 update_annotation 带出 merged，默认仍返回 bool。
+
+    /save/annotation 的 update 分支靠这个标记给用户提示；漏掉它就退化成
+    「拖动后标注自己没了、两次请求都返回 ok」的静默丢条。
+    """
+    code = _mk_code(990902)
+    app_data.delete_all_annotations(code, "d")
+    app_data._annotations.pop(f"{code}_d", None)
+    app_data.add_annotation(code, "d", "2024-03-01", "支撑", 100)
+    app_data.add_annotation(code, "d", "2024-03-02", "支撑", 200)
+
+    errs = []
+    # 普通改写：不合并
+    plain = app_data.update_annotation(code, "d", "2024-03-01", "支撑",
+                                       "2024-03-03", "支撑", 111, return_detail=True)
+    if plain != {"ok": True, "merged": False}:
+        errs.append(f"普通改写应 ok/merged=False，实际 {plain}")
+    # 落点已有同日期同文字：合并
+    m = app_data.update_annotation(code, "d", "2024-03-02", "支撑",
+                                   "2024-03-03", "支撑", 222, return_detail=True)
+    if m != {"ok": True, "merged": True}:
+        errs.append(f"命中去重合并应 merged=True，实际 {m}")
+    # 旧身份不存在：ok=False 且不算合并
+    miss = app_data.update_annotation(code, "d", "2024-09-09", "支撑",
+                                      "2024-09-10", "支撑", 0, return_detail=True)
+    if miss != {"ok": False, "merged": False}:
+        errs.append(f"旧身份不存在应 ok=False/merged=False，实际 {miss}")
+    # 默认口径不变：老调用方拿到的还是 bool（不是 dict —— dict 恒真值会吞掉失败）
+    if app_data.update_annotation(code, "d", "2024-09-09", "支撑",
+                                  "2024-09-10", "支撑", 0) is not False:
+        errs.append("默认返回值必须是 bool False，不能是 dict/namedtuple")
+    rec("⑦", "update_annotation 合并标记 merged + 默认返回 bool 向后兼容",
+        not errs, "；".join(errs) or f"{plain} / {m} / {miss}")
 
 
 def main():
@@ -272,6 +315,7 @@ def main():
             test_concurrent_delete()
             test_update_annotation_atomic()
             test_group_move_same_text_order()
+            test_update_annotation_merged_flag()
         finally:
             _cleanup()
     finally:

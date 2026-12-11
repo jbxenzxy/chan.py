@@ -1249,7 +1249,7 @@ check('B62a',annotations[0].date,'d003');
 _drawHandleMove(ev(120,900));                        // 拖到画布外
 check('B62b',annotations[0].y_offset,AREA.y+AREA.h-14);
 _drawHandleMove(ev(120,-500));
-check('B62c',annotations[0].y_offset,AREA.y);
+check('B62c',annotations[0].y_offset,AREA.y+22);     // 上边界留**框高**：'支撑'=1 行 ⇒ 16+3*2=22，框顶恰贴 AREA.y
 _drawCancelGesture();
 
 // ── B63 取消（移出画布 / 切模式 / 关工具条）：位置与选中键整组回滚，不落盘 ──
@@ -1297,6 +1297,35 @@ check('B65f',_annMoveOrder(_moOne).length,1);
 const _moIn=[{ann:{date:'d003'},date0:'d001'},{ann:{date:'d005'},date0:'d003'}];
 _annMoveOrder(_moIn);
 check('B65g',_moIn.map(function(it){ return it.date0; }),['d001','d003']);  // 不得就地改调用方数组
+
+// ── B66 多选整组**越界**拖动：夹的是整组位移，组内相对间距不被吃掉 ──
+//     逐条夹（`min(n-1, idx0+dIdx)`）时两条会一起压到最后一根 ⇒ 同 date 同 text，
+//     后端按 add 口径去重合并 ⇒ 整组静默剩一条。B62 只覆盖单条越界，这条补多选。
+reset(); chartData=mkChart('IF2606', mkDates(1,8));   // 可见 d001..d007
+annotations=[mkAnn('d005','支撑',200), mkAnn('d006','支撑',240)];
+_drawMode='select';
+_press(360,190);                                     // 选 d005（x = 40+80*4）
+_pressS(440,230);                                    // Shift 选 d006（x = 40+80*5，同为「支撑」）
+_drawHandleDown(ev(440,230));
+_drawHandleMove(ev(1440,230));                       // 右拖 1000px = 12.5 格，远超右边界
+check('B66a',annotations.map(a=>a.date),['d006','d007']);   // 整组右移 1 格后顶到边界
+check('B66b',[annotations[0].y_offset,annotations[1].y_offset],[200,240]);  // 纯横向：y 不动
+_drawHandleUp(ev(1440,230));
+check('B66c',annMoves.length,1);
+check('B66d',annMoves[0].map(m=>m[1]).slice().sort(),['d006','d007']);  // 落点与起点一一对应（提交顺序由 B65 单测覆盖：桩不吃 _annMoveOrder）
+check('B66e',new Set(annMoves[0].map(m=>m[1])).size,2);     // 两个落点不同 ⇒ 不触发去重合并
+// 左边界镜像：组内最左那条到 0 即整组停住，左移不得把组压成一堆
+reset(); chartData=mkChart('IF2606', mkDates(1,8));
+annotations=[mkAnn('d002','压力',200), mkAnn('d003','压力',240)];
+_drawMode='select';
+_press(120,190);                                     // d002 框 x=107..133 / y=178..200
+_pressS(200,230);                                    // d003 框 x=187..213 / y=218..240
+_drawHandleDown(ev(120,190));
+_drawHandleMove(ev(-880,190));                       // 左拖 1000px = 12.5 格，远超左边界
+check('B66f',annotations.map(a=>a.date),['d001','d002']);
+check('B66g',annotations.map(a=>a.y_offset),[200,240]);
+_drawHandleUp(ev(-880,190));
+check('B66h',annMoves[annMoves.length-1].map(m=>m[1]),['d001','d002']);  // 左移升序提交
 
 console.log(JSON.stringify(res));
 """

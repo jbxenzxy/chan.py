@@ -5355,16 +5355,28 @@
         function _annDragMove(pos) {
             const d = _annDrag;
             if (!d) return false;
-            const dIdx = Math.round((pos.x - d.startX) / d.g.barStep);
+            const n = d.klines.length;
+            // 位移按**整组**夹：先取组内最左/最右那条，算出「任一条都不会出窗口」的
+            // 可用位移区间，再夹实际位移。逐条夹（原实现 `Math.min(n-1, it.idx0+dIdx)`）
+            // 会让多条越过同一边界时一起压到同一根 K 线、组内相对间距被吃掉，而后端
+            // 对「同 date 同 text」按 add 口径去重合并 ⇒ 整组静默剩一条（P2-1）。
+            let lo0 = d.items[0].idx0, hi0 = d.items[0].idx0;
+            for (let i = 1; i < d.items.length; i++) {
+                if (d.items[i].idx0 < lo0) lo0 = d.items[i].idx0;
+                if (d.items[i].idx0 > hi0) hi0 = d.items[i].idx0;
+            }
+            const want = Math.round((pos.x - d.startX) / d.g.barStep);
+            const dIdx = Math.max(-lo0, Math.min(n - 1 - hi0, want));
             const dY = pos.y - d.startY;
             const area = d.g.area;
-            // 竖向夹在绘图区内（留一行字高）：拖出去就画不出来，也就再也点不中
-            const minY = area.y, maxY = area.y + area.h - 14;
-            const n = d.klines.length;
+            const maxY = area.y + area.h - 14;   // 下边界留一行字高（框底对齐锚点）
             for (let i = 0; i < d.items.length; i++) {
                 const it = d.items[i];
-                const ni = Math.max(0, Math.min(n - 1, it.idx0 + dIdx));
-                it.ann.date = d.klines[ni].date;
+                it.ann.date = d.klines[it.idx0 + dIdx].date;
+                // 上边界要留**框高**：框体画在锚点上方（boxY = y - boxH），只留 area.y
+                // 会让框顶溢出到价格轴/表头。框高与绘制同源（getAnnotationLayout），
+                // 随文字行数变化，故按条现算而不是写死数字。
+                const minY = area.y + getAnnotationLayout(it.ann, 0, 0, area).boxH;
                 it.ann.y_offset = Math.max(minY, Math.min(maxY, it.y0 + dY));
             }
             _annRebindSel(d.items, d.primaryKey0);
@@ -5400,7 +5412,7 @@
             if (!chartData || !chartData.meta || !items || !items.length) return;
             const code = chartData.meta.symbol;
             const freq = currentFreq;
-            let bad = 0;
+            let bad = 0, merged = 0;
             const chain = _annMoveOrder(items).reduce(function(prev, it) {
                 return prev.then(function() {
                     return fetch("/api/stocks/" + encodeURIComponent(code) + "/save/annotation", {
@@ -5419,12 +5431,17 @@
                     })
                     .then(function(resp) { return resp.json(); })
                     .catch(function() { return { ok: false }; })
-                    .then(function(r) { if (!r || !r.ok) bad++; });
+                    .then(function(r) {
+                        if (!r || !r.ok) bad++;
+                        else if (r.merged) merged++;   // 落点上已有同文字那条 ⇒ 本次被合并掉
+                    });
                 });
             }, Promise.resolve());
             chain.then(function() {
                 loadAnnotations();   // 回读后端真值（与改字 / 删除同一口径）
                 if (bad) showAlert("有 " + bad + " 条标注位置未保存成功。\n当前周期: " + freq);
+                // 合并是**有损**的（两条变一条）：不提示的话用户只看到「标注自己没了」
+                else if (merged) showAlert("有 " + merged + " 条标注的落点上已存在同文字标注，已合并为一条。\n当前周期: " + freq);
             });
         }
 
@@ -12706,7 +12723,8 @@
             }
         };
 
-        // 更新标注（修改模式：删除旧标注+添加新标注）
+        // 更新标注（修改模式：action=update 一次原子改写；后端单锁内 load→改写→save，
+        // 不是早先的「先删后加」两次落盘 —— 那样中途崩就丢一条）
         function updateAnnotationOnServer(dateStr, oldText, newText, yOffset) {
             if (!chartData || !chartData.meta) return;
             const code = chartData.meta.symbol;

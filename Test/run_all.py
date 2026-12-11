@@ -203,8 +203,10 @@ CTP（慢 2.5~6 倍、带真实登录、偶发网络尖峰）。原因与边界�
     python Test/run_all.py --report out.json   # 额外落盘机器可读报告
 """
 import argparse
+import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1400,6 +1402,66 @@ def run_component(name, cmd, update=False, env=None):
     return rec
 
 
+# ── 环境自检：解释器 / 依赖版本 vs requirements.txt ─────────────────────
+# 动机（2026-12-11 评审）：评审机用 eltdx 3.2.0（< requirements 声明的 3.3.2）
+# 跑门禁，test_scan_pepb_mode 报 AttributeError 缺方法，被读成「项目既有缺口」。
+# 版本差不会被任何组件自身解释清楚（组件只会抛一句 no attribute），所以在门禁
+# 入口一次性点名：**先证明环境合格，再拿红绿当判决**。
+PREFLIGHT_PACKAGES = [
+    ("eltdx", "eltdx"),      # F10Client.stock_pepb_percentile 自 3.3.2 起提供
+    ("fastapi", "fastapi"),
+    ("httpx", "httpx"),      # TestClient 硬依赖
+    ("pandas", "pandas"),
+    ("numpy", "numpy"),
+    ("pydantic", "pydantic"),
+]
+
+
+def _min_version_from_requirements(pkg, req_path=None):
+    """requirements.txt 里 `pkg>=x.y.z`（允许 `pkg[extra]>=x`）声明的下界；无声明返回 None。"""
+    path = req_path or os.path.join(REPO_ROOT, "requirements.txt")
+    if not os.path.exists(path):
+        return None
+    pat = re.compile(r"^\s*%s(?:\[[^\]]*\])?\s*>=\s*([0-9][0-9.]*)" % re.escape(pkg))
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            m = pat.match(line.split("#", 1)[0])
+            if m:
+                return m.group(1)
+    return None
+
+
+def _version_tuple(v):
+    """'3.3.8' → (3,3,8)；遇到非数字段（rc1 / dev）即截断，只比数值前缀。"""
+    out = []
+    for part in re.split(r"[.\-+]", str(v)):
+        m = re.match(r"^(\d+)", part)
+        if not m:
+            break
+        out.append(int(m.group(1)))
+    return tuple(out)
+
+
+def preflight_env():
+    """返回不满足项清单（空 = 环境合格）。缺包/版本低都算，只报不拦。"""
+    issues = []
+    for pkg, mod_name in PREFLIGHT_PACKAGES:
+        want = _min_version_from_requirements(pkg)
+        if not want:
+            continue
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            issues.append(f"{pkg} import 失败（requirements 要求 >= {want}）")
+            continue
+        got = getattr(mod, "__version__", None) or getattr(mod, "VERSION", None)
+        if got is None:
+            continue
+        if _version_tuple(got) < _version_tuple(want):
+            issues.append(f"{pkg} 已装 {got} < requirements 要求 >= {want}")
+    return issues
+
+
 def main():
     ap = argparse.ArgumentParser(description="阶段 2.5 回归测试基线统一入口")
     ap.add_argument("--update", action="store_true",
@@ -1416,6 +1478,14 @@ def main():
     print("阶段 2.5 回归测试基线" + ("（重新冻结模式）" if args.update else ""))
     print(f"仓库: {REPO_ROOT}")
     print(f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"解释器: {sys.executable} (Python {sys.version.split()[0]})")
+    env_issues = preflight_env()
+    if env_issues:
+        print("依赖自检: 与 requirements.txt 不符 —— 本机红项可能是环境造成的假红")
+        for it in env_issues:
+            print(f"   ! {it}")
+    else:
+        print("依赖自检: requirements.txt 声明的关键依赖版本均满足")
     print("=" * 64)
 
     records = []
@@ -1443,6 +1513,7 @@ def main():
         "mode": "update" if args.update else "verify",
         "ran_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "python": sys.version.split()[0],
+        "env": {"executable": sys.executable, "issues": env_issues},
         "total": n_all,
         "passed": n_ok,
         "skipped": n_skipped,

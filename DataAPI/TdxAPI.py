@@ -381,6 +381,63 @@ def _read_tail_bytes(path, nbytes, rec_size):
         return f.read(n)
 
 
+def _divisor_from_pair(raw, real, tol):
+    """同一个交易日的「.day 整数收盘 / .lc5 实际收盘」→ 贴近的除数；都不贴近返回 None。
+
+    四种候选都是 10 的幂次，相邻两级相差 10 倍，而 tol 只有 2% ⇒ 认错级不可能
+    「刚好在容差内」，真正的失败模式只有「价格本身变动过大」，这时返回 None 回退。
+    """
+    if real <= 0 or raw <= 0:
+        return None
+    best = min(_DAY_DIVISOR_CANDIDATES, key=lambda div: abs(raw / div - real))
+    if abs(raw / best - real) / abs(real) <= tol:
+        return best
+    return None
+
+
+# no_overlap 二次标定的日期守卫：两侧末根相差超过这么多自然日就仍然放弃
+_DAY_TAIL_MAX_GAP_DAYS = 5
+
+
+def _calibrate_by_tail(raw_close, real_close, tol):
+    """交集为空时，用**两侧末根**再试一次；拿不到就返回 None（调用方回退 100）。
+
+    典型场景：`.day` 只落后 `.lc5` 一两天（当天 `.day` 还没落盘、`.lc5` 已有收盘）
+    ⇒ 两侧交集为空，但两份文件的末根只差几天，价格同一量级，标定仍然成立。
+    守卫「末根相差 ≤5 自然日」挡住真正错位的情形：`.day` 停在 2021、`.lc5` 是今年
+    的，日期差上千天，仍然回退并告警。
+
+    真机实测：2026-12-11 全量 9279 只里的 15 只 `no_overlap` **不在**上面这个场景
+    —— 它们两侧末根相差 13~1887 天（`.day` 真停更），本函数正确地拒绝了，救回 0
+    只。它们只能靠外部数据源或人工覆盖，不要为凑数放宽守卫。
+    """
+    if not raw_close or not real_close:
+        return None
+    day_last = max(raw_close)
+    min_last = max(real_close)
+    pairs = []
+    if day_last in real_close:
+        pairs.append((raw_close[day_last], real_close[day_last]))
+    if min_last in raw_close:
+        pairs.append((raw_close[min_last], real_close[min_last]))
+    try:
+        d_last = datetime(day_last // 10000, (day_last // 100) % 100, day_last % 100)
+        m_last = datetime(min_last // 10000, (min_last // 100) % 100, min_last % 100)
+    except ValueError:
+        return None
+    if abs((d_last - m_last).days) <= _DAY_TAIL_MAX_GAP_DAYS:
+        pairs.append((raw_close[day_last], real_close[min_last]))
+    seen = set()
+    for raw, real in pairs:
+        if (raw, real) in seen:      # 同一天的两条路径只需算一次
+            continue
+        seen.add((raw, real))
+        div = _divisor_from_pair(raw, real, tol)
+        if div is not None:
+            return div
+    return None
+
+
 def _calibrate_day_divisor_why(market, code, look_days=5, tol=0.02):
     """标定 + 失败原因：返回 (除数, reason)，只有 reason == 'ok' 才算真标出来。
 
@@ -427,14 +484,16 @@ def _calibrate_day_divisor_why(market, code, look_days=5, tol=0.02):
 
     common = sorted(set(real_close) & set(raw_close), reverse=True)[:look_days]
     for date_int in common:
-        real = real_close[date_int]
-        raw = raw_close[date_int]
-        if real <= 0 or raw <= 0:
-            continue
-        best = min(_DAY_DIVISOR_CANDIDATES, key=lambda div: abs(raw / div - real))
-        if abs(raw / best - real) / abs(real) <= tol:
-            return best, "ok"
-    return 100, ("no_overlap" if not common else "out_of_tol")
+        div = _divisor_from_pair(raw_close[date_int], real_close[date_int], tol)
+        if div is not None:
+            return div, "ok"
+    if common:
+        return 100, "out_of_tol"
+    # 交集为空 ⇒ 再用两侧末根试一次（日期守卫 ≤5 自然日），救不回才回退
+    div = _calibrate_by_tail(raw_close, real_close, tol)
+    if div is not None:
+        return div, "ok"
+    return 100, "no_overlap"
 
 
 def _calibrate_day_divisor(market, code, look_days=5, tol=0.02):
@@ -481,9 +540,10 @@ def read_tdx_day_file(filepath, max_records=None, market=None, price_divisor=Non
     A股格式（sh/sz）：
       日期(I4) 开盘(I4) 最高(I4) 最低(I4) 收盘(I4) 成交额(f4) 成交量(I4) 保留(I4)
       整数价格按 price_divisor 折算为实际价格（单位：元）：
-      price_divisor=100 → 股票（0.01 元/单位）；1000 → ETF/LOF/基金/可转债
-      （0.001 元/单位）。缺省 100 保持本参数引入前的行为；调用方传
-      `_day_price_divisor(market, code)` 由数据标定得出，不按代码段硬猜。
+      price_divisor=100 → 股票（0.01 元/单位）；1000 → ETF/LOF/基金（0.001 元/单位）；
+      10000 → 可转债 / 可交换债 / 回购（0.0001 元/单位）。缺省 100 保持本参数引入
+      前的行为；调用方传 `_day_price_divisor(market, code)` 由数据标定得出，
+      不按代码段硬猜。
 
     扩展市场格式（港股/通达信扩展指数等，ds目录）：
       日期(I4) 开盘(f4) 最高(f4) 最低(f4) 收盘(f4) 成交额(f4) 成交量(I4) 结算价(I4)
@@ -527,7 +587,8 @@ def read_tdx_day_file(filepath, max_records=None, market=None, price_divisor=Non
                 o, h, l, c = round(o, 3), round(h, 3), round(l, 3), round(c, 3)
             else:
                 # A股：整数价格 ÷ divisor 得到实际价（元）
-                # divisor=100 股票 / 1000 ETF·LOF·基金·可转债，由数据标定（见 _day_price_divisor）
+                # divisor=100 股票 / 1000 ETF·LOF·基金 / 10000 可转债，由数据标定
+                # （见 _day_price_divisor；11 号段可转债在 .day 里是 0.0001 元/单位）
                 o, h, l, c = o / divisor, h / divisor, l / divisor, c / divisor
             # 通达信原始数据中偶尔存在OHLC不一致（如收盘价<最低价），
             # chan.py严格校验 high>=max(o,c) 且 low<=min(o,c)，需修正
@@ -900,10 +961,12 @@ def _resample_day_to_week(day_records):
         l2 = min(l2, o2, c2)
         result.append({
             "dt": v["last_dt"],
-            "open": round(o2, 2),
-            "high": round(h2, 2),
-            "low": round(l2, 2),
-            "close": round(c2, 2),
+            # 4 位：与结构端点的 _price_out 同精度。2 位会让周线 OHLC 与日线聚合值
+            # 差到 0.005（ETF/可转债：2.416 → 2.42），笔端点便贴不到影线尖端。
+            "open": round(o2, 4),
+            "high": round(h2, 4),
+            "low": round(l2, 4),
+            "close": round(c2, 4),
             "vol": v["vol"],
             "amount": round(v["amount"], 2),
         })
