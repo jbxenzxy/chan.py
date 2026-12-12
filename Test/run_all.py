@@ -207,6 +207,7 @@ import importlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -1442,9 +1443,26 @@ def _version_tuple(v):
     return tuple(out)
 
 
+def _preflight_node():
+    """node 自检：31 个前端组件靠 `node` 抽真实源码执行（canvas/DOM 记账桩），
+    缺 node 时它们报「未找到 node」而 **FAIL**（不是 SKIP）—— 换台机器就变成
+    「项目一片红」的假红，正是本自检要消除的那类误判。只报不拦。"""
+    exe = shutil.which("node")
+    if not exe:
+        return ["node 未找到（30+ 前端组件会 FAIL「未找到 node」，属环境问题非项目缺口）"]
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        return [f"node --version 执行失败（{type(e).__name__}: {e}）"]
+    ver = (out.stdout or "").strip()
+    if not ver.startswith("v"):
+        return [f"node --version 输出异常: {ver[:40]!r}"]
+    return []
+
+
 def preflight_env():
-    """返回不满足项清单（空 = 环境合格）。缺包/版本低都算，只报不拦。"""
-    issues = []
+    """返回不满足项清单（空 = 环境合格）。缺包/版本低/node 缺失都算，只报不拦。"""
+    issues = list(_preflight_node())
     for pkg, mod_name in PREFLIGHT_PACKAGES:
         want = _min_version_from_requirements(pkg)
         if not want:
@@ -1481,11 +1499,11 @@ def main():
     print(f"解释器: {sys.executable} (Python {sys.version.split()[0]})")
     env_issues = preflight_env()
     if env_issues:
-        print("依赖自检: 与 requirements.txt 不符 —— 本机红项可能是环境造成的假红")
+        print("依赖自检: 与 requirements.txt / node 不符 —— 本机红项可能是环境造成的假红")
         for it in env_issues:
             print(f"   ! {it}")
     else:
-        print("依赖自检: requirements.txt 声明的关键依赖版本均满足")
+        print("依赖自检: requirements.txt 声明的关键依赖版本均满足，node 可用")
     print("=" * 64)
 
     records = []

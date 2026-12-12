@@ -12744,15 +12744,20 @@
             })
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
-                if (data.ok) {
-                    annotations = annotations.filter(function(a) {
-                        return !(a.date === dateStr && a.text === oldText);
-                    });
-                    annotations.push({ date: dateStr, text: newText, y_offset: yOffset || 0 });
-                    render();
+                if (!data.ok) return;
+                // merged=True ⇒ 目标日期上已有同文字标注，后端把两条并成一条（**有损**）。
+                // 原先这里只 filter+push：画面上会短暂出现两条同名标注（后端已是 1 条），
+                // 用户完全看不出发生了什么 —— 拖动路径有提示，这条没有，属同一个缺陷的两半。
+                if (data.merged) {
+                    showAlert("该日期下已存在同文字标注，已合并为一条。\n当前周期: " + freq);
                 }
+                // 回读后端真值：合并时 y_offset 落在**目标那条**上，本地猜不准
+                loadAnnotations();
             })
-            .catch(function(err) { console.error("更新标注失败:", err); });
+            .catch(function(err) {
+                console.error("更新标注失败:", err);
+                showAlert("标注修改未保存成功。\n当前周期: " + freq);
+            });
         }
 
         // 标注对话框取消

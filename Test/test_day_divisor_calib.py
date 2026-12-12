@@ -7,7 +7,7 @@
 同标的 `.lc5`（浮点实际价）交叉标定除数，不按代码段硬猜。
 
 **这块逻辑此前零门禁覆盖**：标定错了只表现为「图上的价格差 10~100 倍」，
-退化成「永远 100」也全绿 —— 没有任何断言会红。本组件钉 15 条：
+退化成「永远 100」也全绿 —— 没有任何断言会红。本组件钉 16 条：
 
   ① 合成股票（raw 1209 / lc5 12.09）        → 100，read 出 close=12.09
   ② 合成 ETF（raw 638 / lc5 0.638）         → 1000，close=0.638
@@ -26,13 +26,20 @@
   ⑭ 冻结价与 .day 末根比值超容差（停牌期间换价 / 除权）→ 仍回退 100 + no_overlap
   ⑮ 尾部 400 根无交集、但 `.lc5` 文件更早有与 `.day` 同日的记录 → 加宽窗口标出
      （真机 15 只里 13 只属这类：根因是读窗口只有 ~8 个交易日，不是没数据）
+  ⑯ **接线**：主级别 `d` / 主级别 `w` / 子级别 `d` 三条生产读取路径都真的把标定
+     除数传下去了 —— 前 15 条全部绕开 `read_main_level_records` /
+     `read_sub_level_records` 里的那 3 处 `price_divisor=_day_price_divisor(...)`，
+     删掉任一处它们仍全绿，而线上 ETF 会静默退回 6.46（错 10 倍）。本条件走生产
+     入口读同一份合成数据，是唯一能咬住「标定完好、接线断了」的断言。
 
 隔离：合成 .day/.lc5 全落 tempfile 目录；vipdoc_dir 注入后**还原**；缓存与
-告警集合测试前后清空 —— 不碰真实通达信目录，也不污染进程状态。
+告警集合测试前后清空；目录本身在 finally 里 rmtree 删掉 —— 不碰真实通达信目录，
+也不污染进程状态与系统临时区。
 
 运行：python Test/test_day_divisor_calib.py
 """
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -266,10 +273,35 @@ def main():
         div5, why5 = TdxAPI._calibrate_day_divisor_why("sz", "128097")
         rec("⑮", "尾部 400 根无交集但文件更早有同日记录 → 加宽窗口标出 10000",
             div5 == 10000 and why5 == "ok", f"divisor={div5} why={why5}")
+
+        # ⑯ 接线（P3-1）：前 15 条都在函数级/单文件级验证标定逻辑，绕开了生产入口，
+        #    所以「标定算得对」与「读日线时真用了它」之间没有任何断言。
+        #    这里用同一份合成数据走 read_main_level_records / read_sub_level_records，
+        #    断言三条读取路径读出的价格都是 0.646（旧口径 ÷100 会读回 6.46）。
+        #    反向自检：删掉 TdxAPI.py 任一处 `price_divisor=_day_price_divisor(...)`，
+        #    本条件必须红，而其余 15 条仍全绿 —— 这正是真机上「静默错 10 倍」的形状。
+        _days = [20240102, 20240103, 20240104, 20240105, 20240108, 20240109]
+        _write(vp, "sz", "159914",
+               [(d, 646, 646, 646, 646) for d in _days],
+               [(d // 10000, (d // 100) % 100, d % 100, 0.646, 0.646, 0.646, 0.646)
+                for d in _days])
+        main_d, _ = TdxAPI.read_main_level_records("sz", "159914", "d")
+        main_w, _ = TdxAPI.read_main_level_records("sz", "159914", "w")
+        sub_d = TdxAPI.read_sub_level_records("sz", "159914", "w", "d", main_w)
+        c_d = main_d[-1]["close"] if main_d else None
+        h_w = main_w[-1]["high"] if main_w else None
+        c_s = sub_d[-1]["close"] if sub_d else None
+        cached = TdxAPI._DAY_PRICE_DIVISOR_CACHE.get(("sz", "159914"))
+        rec("⑯", "接线：主级别 d / w 与子级别 d 三条路径都真用上除数（0.646 而非 6.46）",
+            c_d == 0.646 and h_w == 0.646 and c_s == 0.646 and cached == 1000,
+            f"main_d={c_d} week_high={h_w} sub_d={c_s} 缓存={cached}")
     finally:
         TdxAPI._tdx_config["vipdoc_dir"] = old_vp
         TdxAPI._DAY_PRICE_DIVISOR_CACHE.clear()
         TdxAPI._DAY_DIVISOR_WARNED.clear()
+        # 合成目录用完即删：门禁每跑一次少一个 day_div_* 残留（还原配置之后再删，
+        # 保证即使 rmtree 失败也不影响配置回滚）
+        shutil.rmtree(vp, ignore_errors=True)
 
     print()
     bad = [r for r in results if not r[0]]

@@ -467,6 +467,20 @@ def static_checks():
         "if (!dir) return list;" in _order_src and
         "a.date0 < b.date0 ? dir" in _order_src)
 
+    # S39：改文字路径（改名撞车）与拖动路径必须同口径 —— 后端把两条并成一条（有损）
+    # 时，前端要读 merged 给提示、并回读后端真值。原先只 filter+push 自拼状态：
+    # 画面出现两条同名标注（后端 1 条），且没有任何提示。
+    try:
+        _upd_src = fn_src(js, "updateAnnotationOnServer")
+    except AssertionError:
+        _upd_src = ""
+    rec("S39", "改文字路径接 merged 提示 + 回读后端（不再 filter+push 自拼状态）",
+        _upd_src != "" and
+        "data.merged" in _upd_src and
+        "loadAnnotations()" in _upd_src and
+        "annotations.push(" not in _upd_src and
+        "annotations = annotations.filter(" not in _upd_src)
+
     # 后端三项只在仓库树内必验（交付包只带改动的 Frontend/ + Test/，不含 FrontAPI.py）
     _api_ok, _api_note = True, ""
     if os.path.exists(FRONTAPI):
