@@ -1444,7 +1444,7 @@ def _version_tuple(v):
 
 
 def _preflight_node():
-    """node 自检：31 个前端组件靠 `node` 抽真实源码执行（canvas/DOM 记账桩），
+    """node 自检：30 个前端组件靠 `node` 抽真实源码执行（canvas/DOM 记账桩），
     缺 node 时它们报「未找到 node」而 **FAIL**（不是 SKIP）—— 换台机器就变成
     「项目一片红」的假红，正是本自检要消除的那类误判。只报不拦。"""
     exe = shutil.which("node")

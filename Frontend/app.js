@@ -334,6 +334,9 @@
 
         // 文字标注状态
         let annotations = [];          // 当前标注列表: [{date, text, y_offset}]
+        // 最近一次**成功**回读标注的 "symbol|freq"：回读失败时靠它决定「保留本地」
+        // 还是「清空重绘」（同 key 保留、换 key 清空）。见 loadAnnotations 的 catch。
+        let _annLoadedKey = null;
 
         let _annotationTargetDate = ""; // 右键点击的K线日期
 
@@ -12395,13 +12398,25 @@
             if (!chartData || !chartData.meta) return;
             const code = chartData.meta.symbol;
             const freq = currentFreq;
+            const key = code + "|" + freq;
             fetch("/api/stocks/" + encodeURIComponent(code) + "/read/annotation?freq=" + freq)
                 .then(function(resp) { return resp.json(); })
                 .then(function(data) {
                     annotations = data.annotations || [];
+                    _annLoadedKey = key;
                     render();
                 })
-                .catch(function() { annotations = []; });
+                .catch(function(err) {
+                    // 回读失败不许把本地无条件清空：拖动 / 改字刚成功时清空，画面上
+                    // 的标注会整片消失（后端其实还在，下次成功回读才自愈）。
+                    // 但换了标的 / 周期后，旧图的标注又不能挂到新图上冒充 ——
+                    // 所以按「失败的 key 是否就是上次成功的那个」分两种处置。
+                    if (_annLoadedKey !== key) {
+                        annotations = [];
+                        render();   // 清空必须重绘，否则旧标注的像素还留在画布上
+                    }
+                    console.warn("标注回读失败:", err);
+                });
         }
 
         // 保存标注到后端
@@ -12431,6 +12446,16 @@
                     _annSelKey = _annKeyOf({ date: dateStr, text: text });
                     _annSelMulti = [];
                     render();
+                } else if (data.duplicate) {
+                    // 后端按「同 date 同 text」去重（add_annotation 返回 False）：本次没
+                    // 落盘，画面上仍是原来那条、y_offset 也不会更新 —— 不提示的话用户
+                    // 只看到「弹框关了但什么都没多出来」。
+                    showAlert("该日期下已有相同文字的标注，未重复添加。\n当前周期: " + freq);
+                } else {
+                    showAlert("标注未保存成功。" +
+                              (data.error ? "\n原因: " + data.error : "") +
+                              "\n当前周期: " + freq);
+                    loadAnnotations();   // 本地列表可能与后端不一致，回读对齐
                 }
             })
             .catch(function(err) { console.error("保存标注失败:", err); });
@@ -12694,6 +12719,13 @@
                     _annSelMulti = [];
                     _annotationClickTarget = null;
                     render();
+                } else {
+                    // 后端没删成（该周期下已无标注 / 参数异常）：本地却还留着那些标注，
+                    // 用户点过「确定」却看着标注没动。提示 + 回读对齐，别让它静默分叉。
+                    showAlert("清空标注未生效。" +
+                              (data && data.error ? "\n原因: " + data.error : "") +
+                              "\n当前周期: " + freq);
+                    loadAnnotations();
                 }
             })
             .catch(function(err) { console.error("清空标注失败:", err); });
@@ -12744,7 +12776,15 @@
             })
             .then(function(resp) { return resp.json(); })
             .then(function(data) {
-                if (!data.ok) return;
+                if (!data.ok) {
+                    // 后端明确拒绝（旧身份已被别处删/换、参数缺失）：不能静默返回 ——
+                    // 用户点了确定、界面毫无变化，是最难自查的一类失败。
+                    showAlert("标注修改未保存成功。" +
+                              (data.error ? "\n原因: " + data.error : "") +
+                              "\n当前周期: " + freq);
+                    loadAnnotations();   // 本地列表可能与后端已不一致，回读对齐
+                    return;
+                }
                 // merged=True ⇒ 目标日期上已有同文字标注，后端把两条并成一条（**有损**）。
                 // 原先这里只 filter+push：画面上会短暂出现两条同名标注（后端已是 1 条），
                 // 用户完全看不出发生了什么 —— 拖动路径有提示，这条没有，属同一个缺陷的两半。

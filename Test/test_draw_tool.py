@@ -38,7 +38,15 @@
      平移画布 y，竖向夹在绘图区内），整组同增量；落定走 action=update 一次原子改写
      （旧身份 date+text → 新身份，不再「先删后加」）；单击（无位移）不写后端；
      取消（移出画布 / 切模式 / 关工具条）位置与选中键一起回滚。标注走自己的
-     _annDrag 通道，与画线的 _drawDrag 互不干扰。
+      _annDrag 通道，与画线的 _drawDrag 互不干扰。
+
+      ⑨ 标注两条异步链的失败面（2026-12-12 复审收口）：
+      · 回读失败不许无条件清空 —— 拖动 / 改字刚落定就断网时，清空会让画面上的标注
+        整片消失（后端其实还在）；但换了标的 / 周期后旧图的标注又不能留着冒充，
+        所以按「失败的 key 是否等于上次成功回读的 key」二分：同 key 保留、换 key
+        清空并重绘。（B67）
+      · 改文字被后端拒绝（ok=false，如旧身份已被别处删 / 参数缺失）必须提示原因
+        并回读对齐，不许静默 return —— 用户点了确定、界面毫无变化是最难自查的失败。（B68/B69）
 
 抽取手法与 test_measure_gesture.py 同型：注释感知花括号配平抽真实函数，
 零网络、零浏览器、秒级。
@@ -481,6 +489,17 @@ def static_checks():
         "annotations.push(" not in _upd_src and
         "annotations = annotations.filter(" not in _upd_src)
 
+    # S40：清空标注（delete_all）失败面。成功分支之外必须先提示再回读 —— 否则本地点过
+    # 「确定」却看着标注没动，本地与后端静默分叉（回读失败会保留本地后，这条更可达）。
+    try:
+        _delall_src = fn_src(js, "_deleteAllAnnotations")
+    except AssertionError:
+        _delall_src = ""
+    rec("S40", "清空标注 ok=false：提示 + 回读对齐（不再只在成功分支做事）",
+        _delall_src != "" and
+        "showAlert(" in _delall_src and
+        "loadAnnotations()" in _delall_src)
+
     # 后端三项只在仓库树内必验（交付包只带改动的 Frontend/ + Test/，不含 FrontAPI.py）
     _api_ok, _api_note = True, ""
     if os.path.exists(FRONTAPI):
@@ -511,13 +530,16 @@ FNS = ["_drawCurrentKey", "_drawVisibleLines", "buildGlobalDateMap", "globalIdxT
        "getAnnotationLayout", "_annKeyOf", "_annByKey", "_annIsSelected",
        "_annPruneSelection", "_annHitTest", "_annVisualY", "_annDateIdx",
        "_annRebindSel", "_annDragBegin", "_annDragMove", "_annMoveOrder", "_klineDateAt",
-       "_drawSerialize", "_drawDeserialize", "_drawNextIdFrom", "priceToY", "yToPrice"]
+       "_drawSerialize", "_drawDeserialize", "_drawNextIdFrom", "priceToY", "yToPrice",
+       # 标注落盘/回读两条异步链（fetch 用同步 thenable 桩，见 PREAMBLE）
+       "loadAnnotations", "updateAnnotationOnServer", "saveAnnotationToServer"]
 
 PREAMBLE = r"""
 let _drawLines=[], _drawMode=null, _drawSelected=null, _drawSelMulti=[], _drawDraft=null, _drawDrag=null;
 let _annDrag=null;   // 标注拖动通道（与画线的 _drawDrag 互不干扰）
 // 标注侧状态（真实声明在 app.js 的 [STATE] 区，这里只补桩让抽出的函数跑得起来）
 let annotations=[], _annSelKey=null, _annSelMulti=[], _annotationClickTarget=null;
+let _annLoadedKey=null;   // 上次成功回读的 "symbol|freq"（loadAnnotations 失败分支的依据）
 let _annotationTargetDate='', _annotationTargetY=0, _annotationTargetX=0;
 let viewOffset=0, viewCount=5;
 let _drawGeom=null, _drawClickGuardArmed=false, _drawNextId=1, _drawDateMapCache=null;
@@ -552,6 +574,7 @@ function reset(){ _drawLines=[]; _drawMode='segment'; _drawSelected=null; _drawS
   _annotationTargetDate=''; _annotationTargetY=0; viewOffset=0;
   annAddCalls.length=0; annEditCalls.length=0; annDeleted.length=0; annMoves.length=0;
   _clearAnnCalls=0; confirmCalls.length=0; _confirmAnswer=true;
+  _annLoadedKey=null; alerts.length=0; fetchCalls.length=0; _fetchPlan.length=0;
   chartData=mkChart(); currentFreq='5m'; renderCalls.length=0; _stroke.length=0; _syncCalls.length=0; }
 const ev=(x,y,btn)=>({clientX:x,clientY:y,button:btn===undefined?0:btn,preventDefault(){}});
 const res=[];
@@ -613,6 +636,33 @@ function _deleteAllAnnotations(){ _clearAnnCalls++; }
 // clearAllDrawsConfirm 的回调因此同步执行，行为断言不必等微任务。
 const confirmCalls=[]; let _confirmAnswer=true;
 function showConfirm(msg){ confirmCalls.push(msg); return { then(cb){ cb(_confirmAnswer); } }; }
+// 提示框桩：标注保存 / 回读的失败与合并提示都落这里，行为段按条数+文案断言
+const alerts=[]; function showAlert(msg){ alerts.push(String(msg)); }
+// fetch 桩：同步 thenable（与 showConfirm 同法）—— 场景是同步脚本，不引入 async。
+// _mkThenable 复刻 Promise 的两条语义：onFulfilled 的返回值若仍是 thenable 就继续
+// 交给下一个 then（`fetch().then(r=>r.json()).then(cb)` 靠这条才能到 cb）；
+// 失败沿链向后传递，只在 catch 处消费。
+// _fetchPlan 为按序消费的计划表，每项 {kind:'ok'|'reject', body}：
+//   ok     ⇒ resp.json() 的 then 同步拿到 body
+//   reject ⇒ 整条链跳过 then，错误直接落到 .catch（模拟断网 / 非 JSON）
+const fetchCalls=[]; let _fetchPlan=[];
+function _mkThenable(value, fail){
+  return {
+    then(onFul){
+      if (fail) return _mkThenable(null, fail);
+      let r;
+      try { r = onFul ? onFul(value) : value; } catch (e) { return _mkThenable(null, e); }
+      return (r && typeof r.then === 'function') ? r : _mkThenable(r, null);
+    },
+    catch(onErr){ if (fail && onErr) onErr(fail); return _mkThenable(null, null); }
+  };
+}
+function fetch(url, opts){
+  fetchCalls.push({url:String(url), opts:opts||null});
+  const plan = _fetchPlan.length ? _fetchPlan.shift() : {kind:'ok', body:{annotations:[]}};
+  if (plan.kind === 'reject') return _mkThenable(null, new Error('fetch 桩：网络失败'));
+  return _mkThenable({ json: function(){ return _mkThenable(plan.body, null); } }, null);
+}
 // 可视 K 线（真机口径见 getVisibleKlines：slice(start, start+viewCount+2)）
 function getVisibleKlines(){
   if (!chartData || !chartData.klines) return [];
@@ -1340,6 +1390,65 @@ check('B66f',annotations.map(a=>a.date),['d001','d002']);
 check('B66g',annotations.map(a=>a.y_offset),[200,240]);
 _drawHandleUp(ev(-880,190));
 check('B66h',annMoves[annMoves.length-1].map(m=>m[1]),['d001','d002']);  // 左移升序提交
+
+// ── B67 标注回读失败：同 key 保留本地、换 key 清空并重绘（都不许无声清空） ──
+//     原实现 `.catch(function(){ annotations = []; })`：拖动 / 改字刚落定就断网时，
+//     画面上标注整片消失（后端其实还在），且不重绘 ⇒ 旧像素还留在画布上。
+reset(); chartData=mkChart('IF2606'); currentFreq='5m';
+_fetchPlan=[{kind:'ok', body:{annotations:[{date:'d001',text:'A',y_offset:0}]}}];
+loadAnnotations();
+check('B67a',annotations.length,1);
+check('B67b',_annLoadedKey,'IF2606|5m');
+_fetchPlan=[{kind:'reject'}];
+loadAnnotations();
+check('B67c',annotations.length,1);          // 同 key 失败 ⇒ 保留（后端真值，别抹掉）
+currentFreq='d'; renderCalls.length=0;
+_fetchPlan=[{kind:'reject'}];
+loadAnnotations();
+check('B67d',annotations.length,0);          // 换周期失败 ⇒ 清空（旧图标注不能冒充新图）
+check('B67e',renderCalls.length,1);          // 且必须重绘
+
+// ── B68 改文字被后端拒绝（ok=false）：提示 + 回读对齐，不许静默 return ──
+reset(); chartData=mkChart('IF2606'); currentFreq='5m';
+annotations=[{date:'d001',text:'A',y_offset:200}];
+_fetchPlan=[{kind:'ok', body:{ok:false, error:'缺少date/old_text/text参数'}},
+            {kind:'ok', body:{annotations:[]}}];
+updateAnnotationOnServer('d001','A','',0);
+check('B68a',alerts.length,1);
+check('B68b',/未保存成功/.test(alerts[0]||''),true);
+check('B68c',/缺少date\/old_text\/text参数/.test(alerts[0]||''),true);  // 后端原因要带出来
+check('B68d',fetchCalls.length,2);                                     // 第二次是回读
+check('B68e',fetchCalls.length > 1 && fetchCalls[1].url.indexOf('read/annotation')>=0,true);
+check('B68f',annotations.length,0);                                    // 本地对齐到后端真值
+
+// ── B69 改文字成功（merged）：合并提示 + 回读，本地不再自拼状态 ──
+reset(); chartData=mkChart('IF2606'); currentFreq='5m';
+annotations=[{date:'d001',text:'A',y_offset:200}];
+_fetchPlan=[{kind:'ok', body:{ok:true, merged:true}},
+            {kind:'ok', body:{annotations:[{date:'d001',text:'B',y_offset:260}]}}];
+updateAnnotationOnServer('d001','A','B',0);
+check('B69a',alerts.length,1);
+check('B69b',/合并/.test(alerts[0]||''),true);
+check('B69c',annotations.length===1 && annotations[0].text==='B'
+             && annotations[0].y_offset===260,true);
+
+// ── B70 新增标注被后端拒（duplicate / 参数缺失）：两种都要提示，不许静默 ──
+//     后端 add 分支恒返 {ok, duplicate}：duplicate=true 表示同 date 同 text 已存在、
+//     本次没落盘（y_offset 也不会更新）。原实现 `if (data.ok) {…}` 无 else ⇒
+//     弹框关掉后「什么都没多出来」，且没有任何解释。
+reset(); chartData=mkChart('IF2606'); currentFreq='5m'; annotations=[];
+_fetchPlan=[{kind:'ok', body:{ok:false, duplicate:true}}];
+saveAnnotationToServer('d001','支撑',200);
+check('B70a',alerts.length,1);
+check('B70b',/已有相同文字的标注/.test(alerts[0]||''),true);
+check('B70c',annotations.length,0);                     // 不许落「本地已添加」的假象
+alerts.length=0;
+_fetchPlan=[{kind:'ok', body:{error:'缺少date或text参数'}}];
+saveAnnotationToServer('d001','',200);
+check('B70d',alerts.length,1);
+check('B70e',/未保存成功/.test(alerts[0]||''),true);
+check('B70f',/缺少date或text参数/.test(alerts[0]||''),true);
+check('B70g',fetchCalls.length,3);                      // 1 次 duplicate 落盘 + 1 次 400 落盘 + 1 次回读
 
 console.log(JSON.stringify(res));
 """

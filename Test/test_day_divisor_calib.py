@@ -300,8 +300,12 @@ def main():
         TdxAPI._DAY_PRICE_DIVISOR_CACHE.clear()
         TdxAPI._DAY_DIVISOR_WARNED.clear()
         # 合成目录用完即删：门禁每跑一次少一个 day_div_* 残留（还原配置之后再删，
-        # 保证即使 rmtree 失败也不影响配置回滚）
-        shutil.rmtree(vp, ignore_errors=True)
+        # 保证即使 rmtree 失败也不影响配置回滚）。失败不判红（清理不是被测对象），
+        # 但要留痕 —— ignore_errors=True 会把「被占用删不掉」彻底吞掉。
+        try:
+            shutil.rmtree(vp)
+        except OSError as e:
+            print(f"  ! 合成目录清理失败（可手动删）: {vp} —— {e}")
 
     print()
     bad = [r for r in results if not r[0]]
