@@ -1116,6 +1116,16 @@ if __name__ == "__main__":
     else:
         log.info(f"[信息] 使用默认股票: {m.SYMBOL_CODE}")
 
+    # 内存诊断埋点（只读观测）：每 60s 一行进程/系统内存线 + SSE 连接生命周期，
+    # 落到 Logs/memdiag_<pid>_<日期>.log。加它的原因：2026-12-14 的 MemoryError
+    # 只留下「类型名 + 空消息」，事后无法判断是自身缓慢上涨还是进程外内存压力。
+    try:
+        from App import AppMemDiag as _memdiag
+        _memdiag.start()
+        log.info(f"[信息] 内存诊断日志: {_memdiag.path()}")
+    except Exception as _e:
+        log.warning(f"[警告] 内存诊断启动失败: {type(_e).__name__}: {_e}")
+
     log.info(f"[信息] FastAPI 服务器启动: http://{HOST}:{PORT}")
     log.info(f"[信息] API 文档:   http://{HOST}:{PORT}/docs")
     log.info(f"[信息] K线图表页:  http://{HOST}:{PORT}/")

@@ -1653,7 +1653,7 @@ class AppData:
             if code:
                 return code, freq
         except Exception as e:
-            log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+            log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
         return None, None
 
     # ════════════════════════════════════════════════════════════════

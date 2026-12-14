@@ -54,6 +54,11 @@ from DataAPI.TqSdkCSSESource import (  # noqa: F401
     active_session_count,
 )
 from App.AppLog import get_logger
+# 内存诊断埋点（只读观测，不参与任何业务判断）：周期内存线 + init 分段
+# 打点 + 异常现场 dump。产出于 <仓库根>/Logs/memdiag_<pid>_<日期>.log。
+# 加它的原因：2026-12-14 的 MemoryError 只留了「类型名 + 空消息」，
+# 没有栈也没有内存数值，事后无法判断是自身上涨还是进程外压力。
+from App import AppMemDiag as _memdiag
 log = get_logger(__name__)
 
 
@@ -1050,6 +1055,10 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
     # 设 WARNING，永不恢复，导致整个进程 log.info 消失）。tqsdk 抑制已在
     # DataAPI/TqSdkAPI.py 顶层完成（只抑制自身 logger，绝不设 root）。
     log.info("SSE 单窗口连接: symbol=%s freq=%s", symbol, freq)
+    # 连接生命周期埋点（入口/出口成对）：判断「连接是否越积越多」——
+    # 黑屏若伴随 conn 只增不减，就是生成器没退出的残留连接。
+    _memdiag.conn_open()
+    _memdiag.mark("sse:enter", symbol=symbol, freq=freq)
 
     src = source if source is not None else CTqSdkSession()
     # 入口这次绑定保留：覆盖第一帧，以及「本生成器被直接调用、未经
@@ -1174,9 +1183,15 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
         finally:
             set_replay_mode(_replay_prev_s)
         if result is None:
+            _memdiag.mark("sse:init_empty", symbol=symbol)
             yield _sse_frame("init", {"error": "初始化失败（无数据或网络异常）", "symbol": symbol})
             return
         chan, klines, kl_type, records = result
+        # init 分段打点 ①：建链完成 —— step_load 10000 根是全程最大的一次分配
+        # （实测 +48.8MB）。与 ②（首屏快照）、③（首帧发出）连起来看，就能定位
+        # 「黑屏」那次到底是建链、快照还是发送阶段失败的。
+        _memdiag.mark("sse:init_built", symbol=symbol,
+                      klines=(len(klines) if klines is not None else 0))
         # 复盘边界落在**数据源**末根之后且非停更（休市日/长假）⇒ 按「回最新」服务：
         # is_replay 与更新循环的冻结判据都由它派生，避免出现「徽标 ● 实时但永不更新」。
         # ⚠️ 必须传未截断末根（klines 末根，_series_last_dt）：init 返回的 records
@@ -1213,8 +1228,14 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
             # 计算白色横虚线（初始快照，K线已确认状态）
             _kl_list = chan[kl_type]
             init_data['white_hline'] = _calc_futures_white_hline(_kl_list, freq, _get_date_fmt(freq))
+            # init 分段打点 ②③：快照构造完成 → 首帧真正写出。
+            # 分开记是因为 `yield` 会阻塞在 send（背压/客户端不读时会停住），
+            # 只有两步都记下来，才能区分「算不出来」和「发不出去」。
+            _memdiag.mark("sse:init_snapshot", symbol=symbol,
+                          klines=init_data.get('meta', {}).get('kline_count'))
             yield _sse_frame("init", init_data)
             cached_snapshot = init_data  # ★ 缓存完整快照，tick推送时更新最后一根K线OHLC
+            _memdiag.mark("sse:init_sent", symbol=symbol)
             if _SSE_DEBUG:
                 log.info(f"[{display_key}] ⑶ 推送init: "
                       f"K线{init_data['meta']['kline_count']}, "
@@ -1222,6 +1243,9 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
                       f"中枢{init_data['meta']['zs_count']}, "
                       f"耗时 {time.time()-t0:.1f}s")
         except Exception as _e:
+            # 黑屏的直接证据点：首屏快照失败 ⇒ init 帧只能带 error，前端无图可画。
+            # 先 dump 现场（内存数值 + 栈），再照常发诊断帧，行为不变。
+            _memdiag.dump("sse:init_snapshot_failed", _e, symbol=symbol)
             yield _sse_frame("init", {"error": f"快照提取失败: {_e}", "symbol": symbol})
             return
 
@@ -1364,7 +1388,7 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
                                 t_tick_total += time.time() - t_tick_start
                                 tick_count += 1
                     except Exception as _e:
-                        log.warning(f"[警告] 异常: {type(_e).__name__}: {_e}")
+                        log.warning(f"[警告] 异常: {type(_e).__name__}: {_e}", exc_info=True)
                     continue
                 # 壁钟到期，当前K线（klines[-1]）已冻结
                 completed_row = last_row
@@ -1454,8 +1478,13 @@ def _sse_single_gen(symbol, freq="15s", start_time=None, end_time=None, source=N
 
     except Exception as e:
         # 打印连接异常后静默结束（错误已在 init 事件载荷中表达）
-        log.info(f"[{display_key}] 连接异常: {e}")
+        # 这里原本只有 log.info 且不带栈：MemoryError 走到这里时既没有栈也没有
+        # 内存数值，事后无从下手。先 dump 一次现场，再带 exc_info 打日志。
+        _memdiag.dump("sse:gen_exception", e, symbol=symbol, freq=freq)
+        log.info(f"[{display_key}] 连接异常: {e}", exc_info=True)
     finally:
+        # 连接生命周期配对埋点：无论如何退出都要落一次，否则 conn 计数只增不减
+        _memdiag.conn_close()
         # 生成器线程收尾：close() 设置关闭旗（幂等），close_api() 由生成器
         # 线程调用 api.close()——wait_update 已返回、_loop 已停止，串行安全。
         # 顺序：先 close()（通知外部回收已生效）再 close_api()（真正关连接）。
@@ -1495,6 +1524,9 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
     """
     log.info("SSE 双窗口连接: symbol=%s main=%s sub=%s",
              symbol, main_freq, sub_freq)
+    # 连接生命周期埋点（与单窗同一口径，conn 计数是全局的）
+    _memdiag.conn_open()
+    _memdiag.mark("sse:dual_enter", symbol=symbol, freq=main_freq)
 
     src = source if source is not None else CTqSdkSession()
     # 入口这次绑定保留：覆盖第一帧与「直接调用本体」场景；跨帧保障由
@@ -1595,7 +1627,7 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
                             _inv_ctx = (sub_freq_sec, _sb_dt,
                                         _same_minute(_sb_dt, sub_saved_selection_date), _e_dt2, "下窗")
         except Exception as _e:
-            log.warning(f"[警告] 异常: {type(_e).__name__}: {_e}")
+            log.warning(f"[警告] 异常: {type(_e).__name__}: {_e}", exc_info=True)
         if _inv_msg:
             _blk = None
             _msg = _inv_msg
@@ -1820,7 +1852,7 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
                         if last_klc.lst:
                             chan_last_klu = last_klc.lst[-1]
                 except Exception as e:
-                    log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+                    log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
                 tqsdk_last_dt = datetime.fromtimestamp(dt_ns / 1e9).strftime('%H:%M:%S') if dt_ns else "None"
                 chan_last_dt = chan_last_klu.time.to_str()[:16] if chan_last_klu and hasattr(chan_last_klu, 'time') else "None"
                 if _SSE_DEBUG:
@@ -1890,7 +1922,7 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
                                 _tick_update_metrics(ex, macd_tail_state, rsi_tail_state, freq_label)
                                 cached_snapshot['meta']['generated_at'] = now.strftime('%Y-%m-%d %H:%M:%S')
                         except Exception as e:
-                            log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+                            log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
                     return False, cached_snapshot, last_bar_dt_ns, last_processed_dt_ns, True
                 # 壁钟到期
                 completed_row = last_row
@@ -2031,9 +2063,12 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
 
     except Exception as e:
         # 打印连接异常后静默结束（错误已在 init 事件载荷中表达）
+        # memdiag 现场：双窗峰值≈单窗×2，MemoryError 更容易落在这里
+        _memdiag.dump("sse:dual_gen_exception", e, symbol=symbol, freq=main_freq)
         log.info(f"[{display_key}] 连接异常: {e}")
         traceback.print_exc()
     finally:
+        _memdiag.conn_close()
         # 生成器线程收尾：close() 设置关闭旗（幂等），close_api() 由生成器
         # 线程调用 api.close()——wait_update 已返回、_loop 已停止，串行安全。
         src.close()
@@ -2046,7 +2081,7 @@ def _sse_dual_gen(symbol, main_freq="1m", sub_freq=None, start_time=None, sub_st
         try:
             app_data.pop_futures_sub_chan(symbol, sub_freq)  # 语义化漏斗失效（key 规则内聚数据层）
         except Exception as e:
-            log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+            log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
         # 修复：清除线程局部会话（线程池复用前必须清，防串连其它连接缓存）
         session_clear()
 
@@ -2162,7 +2197,7 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
                 # if right_shoulder_klc and right_shoulder_klc.lst:
                 #     fx_b_raw_dt = right_shoulder_klc.lst[-1].time.toFmtStr(date_fmt)
             except Exception as _e:
-                log.warning(f"[警告] 异常: {type(_e).__name__}: {_e}")
+                log.warning(f"[警告] 异常: {type(_e).__name__}: {_e}", exc_info=True)
             bis.append({
                 "idx": getattr(bi, "idx", None),
                 "sdt": begin_klu.time.toFmtStr(date_fmt) if begin_klu else "",
@@ -2184,7 +2219,7 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
                 "fx_b_sub_dt": "",
             })
         except Exception as e:
-            log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+            log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
 
     fxs = []
     for klc in kl_list.lst:
@@ -2224,7 +2259,7 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
                 "amp": round(seg.amp(), 2),
             })
         except Exception as e:
-            log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+            log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
 
     zs_list = []
     for zs in kl_list.zs_list:
@@ -2238,7 +2273,7 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
                 "dir": "up" if (zs.bi_in and zs.bi_in.is_up()) else "down",
             })
         except Exception as e:
-            log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+            log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
 
     zs_stars = []
     for zs in kl_list.zs_list:
@@ -2283,7 +2318,7 @@ def _extract_chan_structure(kl_list, chan, date_fmt):
                 "fractal_high": round(f_klu.high, 3),
             })
     except Exception as e:
-        log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+        log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
 
     return bis, fxs, segs, zs_list, zs_stars, bsps
 
@@ -2311,7 +2346,7 @@ def _extract_realtime_snapshot(chan, kl_type, symbol, name, freq_label, saved_se
                 try:
                     kline_dt = datetime.fromtimestamp(dt_ns / 1e9).strftime(_date_fmt)
                 except Exception as e:
-                    log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+                    log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
             o = float(last_row.get("open", 0) or 0)
             h = float(last_row.get("high", 0) or 0)
             l = float(last_row.get("low", 0) or 0)
@@ -2837,7 +2872,7 @@ def futures_manual_select_point(symbol, freq="15s", bi_idx="0", end_date=None, s
                 src.close()
                 src.close_api()
             except Exception as e:
-                log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+                log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
             src = None
 
         t_conn2 = time.time()
@@ -2892,13 +2927,13 @@ def futures_manual_select_point(symbol, freq="15s", bi_idx="0", end_date=None, s
                 src.close()
                 src.close_api()
             except Exception as e:
-                log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+                log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
         if src2 is not None:
             try:
                 src2.close()
                 src2.close_api()
             except Exception as e:
-                log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+                log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════

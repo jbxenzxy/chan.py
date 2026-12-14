@@ -1733,7 +1733,7 @@ class Scanner:
         try:
             _m._load_stock_names_from_cache_file()
         except Exception as e:
-            log.warning(f"[警告] 异常: {type(e).__name__}: {e}")
+            log.warning(f"[警告] 异常: {type(e).__name__}: {e}", exc_info=True)
         return {"ok": True, "scan_token": token}
 
     def end(self, scan_token=None):

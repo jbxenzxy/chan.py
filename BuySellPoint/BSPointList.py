@@ -1,4 +1,5 @@
 import threading
+import traceback
 from datetime import datetime, timedelta
 from typing import Dict, Generic, Iterable, List, Optional, Tuple, TypeVar
 
@@ -1944,7 +1945,10 @@ def _main_bi_range(bi, date_fmt, allow_partial=False):
         #     b_klu = right_shoulder_klc.lst[-1]
         #     fx_b_raw_dt = b_klu.time.toFmtStr(date_fmt)
     except Exception as e:
+        # 引擎层无 logger 只能 print；补栈的原因：这行曾吞掉 MemoryError 却只留
+        # 「类型名 + 空消息」（str(MemoryError())==""），事后完全无法定位。
         print(f"[警告] 异常: {type(e).__name__}: {e}")
+        traceback.print_exc()
 
     if allow_partial:
         # 保留单侧结果（期货分析路径依赖：任一侧为空不整体丢弃）
