@@ -31,7 +31,9 @@
        `KQ.m@CFFEX.IF2612` → 去掉前缀还原为 `CFFEX.IF2612`（修用户实测
        「输入 IF2612 报 non-existent instrument: KQ.m@IF2612」）。
        `KQ.m@CFFEX.IF`（真主连，无月份）不得被去前缀。
-       **负向**：未知品种根 + 月份、纯数字股票、`IF26`（月份位不足）仍返回 None。
+       **负向**：未知品种根 + 月份、纯数字股票、`IF26`（月份位不足）仍返回 None；
+       三位月份仅郑商所合法（评审 P3-1：`IF123`/`rb123`/`KQ.m@IF123` → None，
+       不得拼成不存在的 `CFFEX.IF123` / `SHFE.rb123`）。
 
 跑法：python Test/test_futures_symbol_case.py
 """
@@ -50,6 +52,7 @@ if _RROOT not in sys.path:
 
 from DataAPI.TqSdkAPI import (  # noqa: E402
     _FUTURES_ROOT_CANON,
+    FUTURES_ALIASES,
     _get_futures_code,
     normalize_futures_symbol,
 )
@@ -153,9 +156,16 @@ def test_contract_short_codes():
           normalize_futures_symbol("KQ.m@CFFEX.IF"), "KQ.m@CFFEX.IF")
     check("kq.m@shfe.rb 保持主连",
           normalize_futures_symbol("kq.m@shfe.rb"), "KQ.m@SHFE.rb")
-    # 负向：未知品种根 / 月份位不足 / 纯数字仍不是期货（不得猜交易所）
-    for bad in ("ZZ2612", "IF26", "IF26123", "2612", "600519"):
+    # 负向：未知品种根 / 月份位数不合交易所事实 / 纯数字仍不是期货（不得猜交易所）
+    #   评审 P3-1：三位月份仅郑商所合法（MA605）；CFFEX/上期所等三位是非法合约
+    #   （IF123 不得拼成 CFFEX.IF123 / rb123 不得拼成 SHFE.rb123 送天勤报错）
+    for bad in ("ZZ2612", "IF26", "IF123", "rb123", "m123",
+                "KQ.m@IF123", "KQ.m@rb123", "IF26123", "2612", "600519"):
         check("%r 不是期货" % (bad,), normalize_futures_symbol(bad), None)
+    # 郑商所三位/四位与其它所四位仍合法（含误加主连前缀）
+    check("MA2605（郑商所四位也收）", normalize_futures_symbol("MA2605"), "CZCE.MA2605")
+    check("KQ.m@MA605（郑商所三位）", normalize_futures_symbol("KQ.m@MA605"), "CZCE.MA605")
+    check("KQ.m@rb2410（上期所四位）", normalize_futures_symbol("KQ.m@rb2410"), "SHFE.rb2410")
     # 幂等
     for code in ("IF2612", "KQ.m@IF2612", "KQ.m@CFFEX.IF2612", "PTA2409"):
         check("%r 幂等" % code,
@@ -249,6 +259,8 @@ def test_frontend_is_futures_code():
                "const isFuturesCode" not in js)
     check_true("别名表只有一处定义",
                js.count("const FUTURES_ALIAS_KEYS = new Set(") == 1)
+    check_true("郑商所品种根表只有一处定义",
+               js.count("const FUTURES_CZCE_KEYS = new Set(") == 1)
     check_true("旧的大小写敏感 includes('KQ.m@') 已移除",
                "code.includes('KQ.m@')" not in js)
 
@@ -259,6 +271,15 @@ def test_frontend_is_futures_code():
     start = js.find("const FUTURES_ALIAS_KEYS = new Set(")
     end = js.find(";", start)
     alias_line = js[start:end + 1]
+    cz_start = js.find("const FUTURES_CZCE_KEYS = new Set(")
+    cz_end = js.find(";", cz_start)
+    cz_line = js[cz_start:cz_end + 1] if cz_start >= 0 else ""
+    # 前端郑商所集合 ⇔ 后端 FUTURES_ALIASES 中值为 @CZCE.* 的键集（单一事实源）
+    _m_cz = re.search(r"new Set\(\[(.*?)\]\)", cz_line)
+    cz_fe = {k.strip().strip('"').strip("'")
+              for k in _m_cz.group(1).split(",") if k.strip()} if _m_cz else set()
+    cz_be = {k for k, v in FUTURES_ALIASES.items() if "@CZCE." in v}
+    check("前端郑商所键集 == 后端 @CZCE 别名键集", sorted(cz_fe), sorted(cz_be))
     fn_start = js.find("function isFuturesCode(code)")
     depth, j = 0, js.find("{", fn_start)
     while j < len(js):
@@ -276,12 +297,15 @@ def test_frontend_is_futures_code():
         "IF": True, "if": True, "pta": True, "rb": True,
         # 2026-12-17 月份合约短码（含误加主连前缀的写法：前缀正则已放行）
         "IF2612": True, "if2612": True, "IF2703": True, "rb2410": True,
-        "MA605": True, "PTA2409": True, "KQ.m@IF2612": True,
+        "MA605": True, "MA2605": True, "PTA2409": True, "KQ.m@IF2612": True,
         "600519": False, "sh600519": False, "SZZS": False, "hk00700": False,
         "ZZ2612": False, "IF26": False,
+        # 评审 P3-1：三位月份仅郑商所合法，其它所三位不是合约（与后端同口径）
+        "IF123": False, "rb123": False, "m123": False,
     }
     harness = "\n".join([
         alias_line,
+        cz_line,
         fn_src,
         "var cases = " + json.dumps(cases) + ";",
         "var out = {};",

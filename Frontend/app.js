@@ -6999,6 +6999,10 @@
         //   注意：这不是"可交易清单"—— 可自动下单的只有 8 个品种，
         //   由后端 /api/trader/product-check 判定，前端不复制白名单。
         const FUTURES_ALIAS_KEYS = new Set(["IF","IH","IC","IM","AU","AG","CU","RB","M","P","JM","LH","TA","PTA","MA","SC","LC"]);
+        // 郑商所品种根（三位月份短码的唯一合法交易所）：MA/TA/PTA。与后端
+        // FUTURES_ALIASES 中值为 @CZCE.* 的键集同源（Test/test_futures_symbol_case.py [9]
+        // 逐键比对，改漏即打红）。除 CZCE 外各所合约月份均为四位 YYMM（IF2612/rb2410）。
+        const FUTURES_CZCE_KEYS = new Set(["MA","TA","PTA"]);
 
         // 判断是否为期货/期指代码 —— **全站唯一判据**（2026-10-20 收敛）。
         // 原先 loadStock 内另有一份内联判据，两套并存 ⇒ 「页面头判定期货、
@@ -7011,6 +7015,8 @@
         //   品种根 ∈ FUTURES_ALIAS_KEYS（16 品种口径，与后端短码表同源）+ 3~4 位月份，
         //   后端 normalize_futures_symbol 还原成 CFFEX.IF2612 等交易所月份合约；
         //   否则 Enter 会按股票路径走 /api/stocks/IF2612/analyze 查无此码。
+        //   三位月份仅郑商所（MA605）合法：IF123 / rb123 不是合约，判 false 交股票
+        //   路径报「代码不存在」（与后端 _short_months_valid 同口径；评审 P3-1）。
         function isFuturesCode(code) {
             if (!code) return false;
             if (/^kqd?\.(m|i)@/i.test(code)) return true;          // KQ.m@ / KQ.i@ / KQD.m@
@@ -7018,7 +7024,10 @@
             const up = code.toUpperCase();
             if (FUTURES_ALIAS_KEYS.has(up)) return true;           // IF / pta / rb
             const m = /^([A-Za-z]+)(\d{3,4})$/.exec(code);         // IF2612 / rb2410 / MA605
-            return !!(m && FUTURES_ALIAS_KEYS.has(m[1].toUpperCase()));
+            if (!m) return false;
+            const root = m[1].toUpperCase();
+            if (!FUTURES_ALIAS_KEYS.has(root)) return false;
+            return m[2].length === 4 || FUTURES_CZCE_KEYS.has(root);
         }
 
         // 归一化股票代码：标准写法唯一 = market(小写)+code(数字)，market 在前、无连接符。

@@ -634,6 +634,18 @@ def _build_futures_short_roots():
 _FUTURES_SHORT_ROOTS = _build_futures_short_roots()
 
 
+def _short_months_valid(ex, digits):
+    """「品种根+月份」短码的月份位数是否符合该交易所事实（评审 P3-1，2026-12-17）。
+
+    除郑商所外合约月份均为四位 YYMM（CFFEX.IF2612 / SHFE.rb2410）；CZCE 三位
+    （MA605）与四位（PTA2409）都收（既有断言要求 PTA2409 → CZCE.TA2409）。
+    因此三位裸码仅 CZCE 品种合法：`IF123`/`rb123` 不得拼成不存在的
+    `CFFEX.IF123`/`SHFE.rb123` 送天勤报 non-existent instrument，应返回 None
+    走原「代码不存在」路径。四位仍按原样放行（不校验月份数值）。
+    """
+    return len(digits) == 4 or (ex == "CZCE" and len(digits) == 3)
+
+
 def normalize_futures_symbol(code):
     """识别期货代码并规范化大小写；非期货形态返回 None。
 
@@ -666,11 +678,12 @@ def normalize_futures_symbol(code):
 
     # ①b 「品种根+3~4 位月份」裸码（IF2612）：品种根须在别名派生表内（16 品种
     #     口径，含 PTA 别名写法）→ 还原为 `<交易所>.<规范品种根><月份>`。
-    #     只认 3~4 位月份 + 已知品种根：6 位纯数字 A 股 / sh600519 不会命中。
+    #     只认 3~4 位月份 + 已知品种根：6 位纯数字 A 股 / sh600519 不会命中；
+    #     月份位数按交易所事实校验（`_short_months_valid`：三位仅 CZCE）。
     m_short = re.match(r"^([A-Za-z]+)(\d{3,4})$", raw)
     if m_short:
         hit = _FUTURES_SHORT_ROOTS.get(m_short.group(1).upper())
-        if hit is not None:
+        if hit is not None and _short_months_valid(hit[0], m_short.group(2)):
             return f"{hit[0]}.{hit[1]}{m_short.group(2)}"
 
     # ② 拆「主连前缀 + 交易所.品种根[月份]」
@@ -689,7 +702,7 @@ def normalize_futures_symbol(code):
         bm = re.match(r"^([A-Za-z]+)(\d{3,4})$", body)
         if bm:
             hit = _FUTURES_SHORT_ROOTS.get(bm.group(1).upper())
-            if hit is not None:
+            if hit is not None and _short_months_valid(hit[0], bm.group(2)):
                 return f"{hit[0]}.{hit[1]}{bm.group(2)}"
     if "." not in body:
         return None
