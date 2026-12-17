@@ -642,15 +642,22 @@ def _contract_covers(src, cand, freq_sec, end_dt):
     判据只取**当前周期**的 10000 根（1 次取数），不再先探 30m 存续期：
       · D 早于窗口首根 → 不覆盖（与旧判据同结果：30m 窗口更宽，卡住的总是本周期）；
       · D 晚于序列末根（合约已交割，末根即最后交易日）→ 不覆盖（旧判据用 30m
-        末根判定，日期级等价；对未交割合约末根即最新 K 线，也落在区间内）。
+        末根判定，日期级等价；对未交割合约末根即最新 K 线，也落在区间内）；
+      · **D = 今天且当日 K 线尚未生成**（盘前 / 周末「回最新」→ `_live_target_blocked`
+        传 now）不在市合约的末根 = 上一交易日，属正常「取到最新」而非不覆盖——
+        只有序列对该日已**停更**（`_futures_series_stale`）才判不覆盖；否则盘前切
+        当前主力会拿到空建议（2026-12-17 回归）。
     省下的那 5 次 30m 取数**占原开销一半**，且这份记录本来就是 vol 仲裁要用的。
     """
     recs = _futures_series(src, cand, freq_sec)
     if not recs:
         return False
     first, last = recs[0]["dt"], recs[-1]["dt"]
-    if end_dt.date() < first.date() or end_dt.date() > last.date():
+    if end_dt.date() < first.date():
         return False
+    if end_dt.date() > last.date():
+        if end_dt.date() != datetime.now().date() or _futures_series_stale(cand, last, end_dt):
+            return False
     return end_dt >= first
 
 

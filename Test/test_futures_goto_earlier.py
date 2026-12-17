@@ -452,6 +452,27 @@ def test_contract_suggest():
     assert Counter(cnt.fetch_calls) == Counter(
         {("CFFEX.T2406", 60), ("CFFEX.T2409", 60), ("CFFEX.T2412", 60)}), cnt.fetch_calls
 
+    # 2026-12-17 回归钉：`_contract_covers` 的「末根 ≥ D」在 D=今天 且当日 K 线未生成
+    # （盘前 / 周末「回最新」传 now）不得误判不覆盖——否则切当前主力拿到空建议；
+    # 已停更 / 历史日早于末根的行为不变。
+    from App.AppSSE import _contract_covers
+    _today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    _yday = _today - timedelta(days=1)
+    _cv_src = _FakeSrc({
+        ("CFFEX.IF9912", 60): [{"dt": _today - timedelta(days=2), "vol": 100},
+                               {"dt": _yday, "vol": 100}],
+        ("CFFEX.IF2308", 60): [{"dt": datetime(2023, 8, 1, 9, 0), "vol": 100},
+                               {"dt": datetime(2023, 8, 18, 15, 0), "vol": 100}],
+        ("CFFEX.IF2703", 60): [{"dt": _today - timedelta(days=22), "vol": 100},
+                               {"dt": _today - timedelta(days=20), "vol": 100}],
+    })
+    assert _contract_covers(_cv_src, "CFFEX.IF9912", 60, _today), \
+        "今天尚未生成当日 K 线（盘前/周末）≠ 不覆盖：在市合约应可切过去看最新"
+    assert not _contract_covers(_cv_src, "CFFEX.IF2308", 60, _today), \
+        "已交割（停更）合约即使在 D=今天 也不得判覆盖"
+    assert not _contract_covers(_cv_src, "CFFEX.IF2703", 60, _today - timedelta(days=10)), \
+        "历史日 D 晚于序列末根仍判不覆盖（原语义不变）"
+
     print("[PASS] [1] 合约候选/建议：CFFEX 股指四个真实月份（当月/下月/两季月）+ 国债三个季月"
           "+ 生成处随附交割日（股指第三周五 / 国债第二周五）+ 主连映射表真值优先（含跳月季月）"
           " / 表不可用回退全候选 vol 仲裁 / 国债切换不自指 + 数据验证当前周期可取"
