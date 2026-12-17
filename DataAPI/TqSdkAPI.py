@@ -612,6 +612,28 @@ def _build_futures_root_canon():
 _FUTURES_ROOT_CANON = _build_futures_root_canon()
 
 
+def _build_futures_short_roots():
+    """短名品种根（大写）→ (交易所, 规范品种根)：由 FUTURES_ALIASES 派生（16 品种）。
+
+    服务「品种根+月份」的裸码输入（`IF2612` / `rb2410` / `MA605` / `PTA2409`）：
+    别名表本身就是「能看行情」的品种范围，且有交易对（`KQ.m@CFFEX.IF`）可推出
+    交易所 → 不另维护一张「短码→合约」表。别名键（如 PTA）与规范根（TA）都收，
+    输入大小写不敏感（键统一大写）。
+    """
+    out = {}
+    for alias, full in FUTURES_ALIASES.items():
+        body = full.split("@")[-1]
+        if "." not in body:
+            continue
+        ex, root = body.split(".", 1)
+        out[alias.upper()] = (ex, root)
+        out[root.upper()] = (ex, root)
+    return out
+
+
+_FUTURES_SHORT_ROOTS = _build_futures_short_roots()
+
+
 def normalize_futures_symbol(code):
     """识别期货代码并规范化大小写；非期货形态返回 None。
 
@@ -626,6 +648,10 @@ def normalize_futures_symbol(code):
         KQ.M@CFFEX.IM              → KQ.m@CFFEX.IM       （前缀 m 归小写）
         CFFEX.im                   → CFFEX.IM            （无 KQ 前缀形态）
         cffex.if2409               → CFFEX.IF2409
+        if2612 / IF2612            → CFFEX.IF2612        （2026-12-17：品种根+月份裸码）
+        rb2410 / MA605             → SHFE.rb2410 / CZCE.MA605
+        KQ.m@IF2612                → CFFEX.IF2612        （主连前缀误加月份 → 月份合约）
+        KQ.m@CFFEX.IF2612          → CFFEX.IF2612
     """
     if not code:
         return None
@@ -638,6 +664,15 @@ def normalize_futures_symbol(code):
     if alias:
         return alias
 
+    # ①b 「品种根+3~4 位月份」裸码（IF2612）：品种根须在别名派生表内（16 品种
+    #     口径，含 PTA 别名写法）→ 还原为 `<交易所>.<规范品种根><月份>`。
+    #     只认 3~4 位月份 + 已知品种根：6 位纯数字 A 股 / sh600519 不会命中。
+    m_short = re.match(r"^([A-Za-z]+)(\d{3,4})$", raw)
+    if m_short:
+        hit = _FUTURES_SHORT_ROOTS.get(m_short.group(1).upper())
+        if hit is not None:
+            return f"{hit[0]}.{hit[1]}{m_short.group(2)}"
+
     # ② 拆「主连前缀 + 交易所.品种根[月份]」
     prefix = ""
     body = raw
@@ -647,6 +682,15 @@ def normalize_futures_symbol(code):
             prefix = lead_canon
             body = raw[len(lead_upper):]     # 前缀长度与大小写无关
             break
+    # ②b 主连前缀 + 月份裸码（KQ.m@IF2612）：KQ.m@ 只指主连（无月份），带月份
+    #     的写法语义上是月份合约 —— 还原成交易所月份合约，别再原样送给天勤报
+    #     「non-existent instrument: KQ.m@IF2612」（2026-12-17 用户实测）。
+    if prefix in ("KQ.m@", "KQD.m@"):
+        bm = re.match(r"^([A-Za-z]+)(\d{3,4})$", body)
+        if bm:
+            hit = _FUTURES_SHORT_ROOTS.get(bm.group(1).upper())
+            if hit is not None:
+                return f"{hit[0]}.{hit[1]}{bm.group(2)}"
     if "." not in body:
         return None
     ex_raw, rest = body.split(".", 1)
@@ -661,6 +705,9 @@ def normalize_futures_symbol(code):
         return f"{prefix}{ex}.{rest}"
     root_raw, digits = m.group(1), m.group(2)
     root = _FUTURES_ROOT_CANON.get((ex, root_raw.upper()), root_raw)
+    if digits and prefix in ("KQ.m@", "KQD.m@"):
+        # 主连前缀仅对无月份的品种根成立（KQ.m@CFFEX.IF）；带月份 = 月份合约
+        return f"{ex}.{root}{digits}"
     return f"{prefix}{ex}.{root}{digits}"
 
 

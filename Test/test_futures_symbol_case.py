@@ -26,6 +26,12 @@
        （2026-10-20 实测后果：所有代码都走期货 SSE，`sh000001` 被送进天勤报
         non-existent instrument）；
   [11] 期货 SSE 入口对股票/指数代码回可读错误，**不连天勤**（省 1.2s + websocket）。
+  [12] 月份合约短码（2026-12-17）：`IF2612` / `if2612` / `rb2410` / `MA605` /
+       `PTA2409` → 交易所月份合约；误加主连前缀的 `KQ.m@IF2612`、
+       `KQ.m@CFFEX.IF2612` → 去掉前缀还原为 `CFFEX.IF2612`（修用户实测
+       「输入 IF2612 报 non-existent instrument: KQ.m@IF2612」）。
+       `KQ.m@CFFEX.IF`（真主连，无月份）不得被去前缀。
+       **负向**：未知品种根 + 月份、纯数字股票、`IF26`（月份位不足）仍返回 None。
 
 跑法：python Test/test_futures_symbol_case.py
 """
@@ -104,9 +110,11 @@ def test_negative_no_blanket_case():
     """[3] 负向：不得统一大小写 —— 各所事实写法必须被精确保留。"""
     print("\n[3] 负向：不能统一 upper()/lower()")
     # 小写所：任何输入都要落回小写
+    # （2026-12-17：`KQ.m@` 只指主连，带月份的写法 = 月份合约 → 还原时去主连前缀；
+    #   品种根仍必须归一小写事实写法，这是本条要锁的「不能统一 upper()」）
     for src_ in ("KQ.m@SHFE.RB2410", "KQ.m@SHFE.rb2410", "KQ.M@SHFE.Rb2410"):
         check("%s 归一小写品种根" % src_,
-              normalize_futures_symbol(src_), "KQ.m@SHFE.rb2410")
+              normalize_futures_symbol(src_), "SHFE.rb2410")
     check("DCE.M → m", normalize_futures_symbol("KQ.m@DCE.M"), "KQ.m@DCE.m")
     check("INE.SC → sc", normalize_futures_symbol("KQ.m@INE.SC"), "KQ.m@INE.sc")
     check("GFEX.LC → lc", normalize_futures_symbol("KQ.m@GFEX.LC"), "KQ.m@GFEX.lc")
@@ -119,6 +127,40 @@ def test_negative_no_blanket_case():
     check_true("全大写化会写坏小写品种（前提校验）",
                normalize_futures_symbol("KQ.m@SHFE.RB") != "KQ.m@SHFE.RB",
                "规范化把 RB 还原成 rb，说明 upper 方案不可行")
+
+
+def test_contract_short_codes():
+    """[12] 月份合约短码 / 误加 KQ.m@ 前缀（2026-12-17 用户实测）。"""
+    print("\n[12] 月份合约短码与主连前缀还原")
+    # 裸码：品种根 ∈ 别名表（16 品种口径）+ 3~4 位月份 → 交易所月份合约
+    check("IF2612", normalize_futures_symbol("IF2612"), "CFFEX.IF2612")
+    check("if2612", normalize_futures_symbol("if2612"), "CFFEX.IF2612")
+    check("IF2703", normalize_futures_symbol("IF2703"), "CFFEX.IF2703")
+    check("rb2410", normalize_futures_symbol("rb2410"), "SHFE.rb2410")
+    check("RB2410（大写品种根也还原小写事实写法）",
+          normalize_futures_symbol("RB2410"), "SHFE.rb2410")
+    check("MA605（郑商所三位月份）", normalize_futures_symbol("MA605"), "CZCE.MA605")
+    check("PTA2409（别名写法）", normalize_futures_symbol("PTA2409"), "CZCE.TA2409")
+    # 用户日志里的报错形态：KQ.m@ 前缀只能指主连（无月份），带月份应还原成月份合约
+    check("KQ.m@IF2612", normalize_futures_symbol("KQ.m@IF2612"), "CFFEX.IF2612")
+    check("kq.m@if2612", normalize_futures_symbol("kq.m@if2612"), "CFFEX.IF2612")
+    check("KQ.m@CFFEX.IF2612",
+          normalize_futures_symbol("KQ.m@CFFEX.IF2612"), "CFFEX.IF2612")
+    check("kq.m@cffex.if2612",
+          normalize_futures_symbol("kq.m@cffex.if2612"), "CFFEX.IF2612")
+    # 真主连（无月份）不得被去前缀
+    check("KQ.m@CFFEX.IF 保持主连",
+          normalize_futures_symbol("KQ.m@CFFEX.IF"), "KQ.m@CFFEX.IF")
+    check("kq.m@shfe.rb 保持主连",
+          normalize_futures_symbol("kq.m@shfe.rb"), "KQ.m@SHFE.rb")
+    # 负向：未知品种根 / 月份位不足 / 纯数字仍不是期货（不得猜交易所）
+    for bad in ("ZZ2612", "IF26", "IF26123", "2612", "600519"):
+        check("%r 不是期货" % (bad,), normalize_futures_symbol(bad), None)
+    # 幂等
+    for code in ("IF2612", "KQ.m@IF2612", "KQ.m@CFFEX.IF2612", "PTA2409"):
+        check("%r 幂等" % code,
+              normalize_futures_symbol(normalize_futures_symbol(code)),
+              normalize_futures_symbol(code))
 
 
 def test_non_futures():
@@ -232,7 +274,11 @@ def test_frontend_is_futures_code():
         "kq.m@cffex.im": True, "KQ.M@CFFEX.IM": True, "KQD.M@SGX.CN": True,
         "cffex.if2409": True, "shfe.rb2410": True,
         "IF": True, "if": True, "pta": True, "rb": True,
+        # 2026-12-17 月份合约短码（含误加主连前缀的写法：前缀正则已放行）
+        "IF2612": True, "if2612": True, "IF2703": True, "rb2410": True,
+        "MA605": True, "PTA2409": True, "KQ.m@IF2612": True,
         "600519": False, "sh600519": False, "SZZS": False, "hk00700": False,
+        "ZZ2612": False, "IF26": False,
     }
     harness = "\n".join([
         alias_line,
@@ -414,6 +460,7 @@ def main():
     test_canon_table()
     test_user_reported_input()
     test_negative_no_blanket_case()
+    test_contract_short_codes()
     test_non_futures()
     test_idempotent()
     test_get_futures_code_delegates()

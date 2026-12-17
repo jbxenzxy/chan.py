@@ -7007,11 +7007,18 @@
         // 被大小写刁难 —— kq.m@cffex.im / KQ.M@CFFEX.IM 都应认作期货并交后端
         // normalize_futures_symbol 归一。旧写法把全小写输入判成股票代码，
         // 报「代码不存在」，与真实原因（期货大小写）完全错位。
+        // 2026-12-17：月份合约短码（IF2612 / if2612 / rb2410 / MA605）也认作期货 ——
+        //   品种根 ∈ FUTURES_ALIAS_KEYS（16 品种口径，与后端短码表同源）+ 3~4 位月份，
+        //   后端 normalize_futures_symbol 还原成 CFFEX.IF2612 等交易所月份合约；
+        //   否则 Enter 会按股票路径走 /api/stocks/IF2612/analyze 查无此码。
         function isFuturesCode(code) {
             if (!code) return false;
             if (/^kqd?\.(m|i)@/i.test(code)) return true;          // KQ.m@ / KQ.i@ / KQD.m@
             if (/^[A-Za-z]+\.[A-Za-z]/.test(code)) return true;    // CFFEX.IF2409 / shfe.rb2410
-            return FUTURES_ALIAS_KEYS.has(code.toUpperCase());    // IF / pta / rb
+            const up = code.toUpperCase();
+            if (FUTURES_ALIAS_KEYS.has(up)) return true;           // IF / pta / rb
+            const m = /^([A-Za-z]+)(\d{3,4})$/.exec(code);         // IF2612 / rb2410 / MA605
+            return !!(m && FUTURES_ALIAS_KEYS.has(m[1].toUpperCase()));
         }
 
         // 归一化股票代码：标准写法唯一 = market(小写)+code(数字)，market 在前、无连接符。

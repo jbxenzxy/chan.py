@@ -17,9 +17,12 @@ CChan 构建免锁。但 SSE 线程与 REST 线程共享 app_data —— 期货�
 经 app_data.set_futures_sub_chan 写入，由 AppData._futures_cache_lock 保护。
 """
 import json
+import os
 import re
+import threading
 import time
 import traceback
+import urllib.request
 from datetime import datetime, date, timedelta
 
 # 引擎侧依赖（仅引擎私有实现：天勤数据源 / 期货名称 / 回看根数折算；
@@ -260,7 +263,15 @@ def _futures_window_fetch_bars(freq_sec, start_time=None, end_time=None, base_ba
 #   · 选点 = CSV 选点（与 L 同一事实源）。
 _FUTURES_LIFE_FREQ = 1800   # 30m：探合约存续期（10000 根跨度 ≫ 合约存续期）
 _FREQ_CN_BY_SEC = {15: "15秒", 60: "1分钟", 300: "5分钟", 1800: "30分钟"}
-_CFFEX_ROLL_WINDOW_DAYS = 15   # 交割前 15 个日历天内视为换月窗口（保守值；窗口内才与次月比 vol）
+# 主力合约真值来源（2026-12-17 修）：原 `_CFFEX_ROLL_WINDOW_DAYS = 15` 的
+# 「交割前 15 天内才与次月比成交量、窗口外当月为量头」假设已删除 —— 它建立在
+# 「股指主力只在当月↔次月间切换、季月从不做主力」之上，已被实测推翻：
+#   · 2026-12-17：IF 主连由 IF2612 直接切到季月 IF2703（跳过下月 IF2701）；
+#   · 天勤 IF 主连全表（188 条）2010~2024 基本逐月沿当月链滚动，2024-12 还出现过
+#     IF2412→IF2503→IF2501→IF2503 的按量回切，2025-03 起才是季月链 —— 换到哪个月
+#     是主力（成交量、持仓量）决定的，不是固定月份规律。
+# 新口径：主连映射表（`_futures_main_on`）给「该日主力」逐日真值；表不可用时回退
+# 「全候选按目标日成交量仲裁」。不再维护任何月份方向/换月窗口假设。
 # 非 CFFEX 无法按合约规则推算交割日，「序列是否已停更」只能用时限兜底：
 # 末根距今超过该天数 ⇒ 判定为停更（已交割 / 长期停牌），而非撞上休市。
 # 取值依据：A 股/期货最长连续休市 ≈ 9~10 个日历天（春节、国庆），取 15 留足余量；
@@ -551,7 +562,8 @@ def _futures_earliest_at(src, symbol, freq_sec):
 
 
 def _contract_volume_on(src, cand, freq_sec, end_dt):
-    """候选合约在目标日的成交量（主力判定口径：当日成交量最大者为主力）。
+    """候选合约在目标日的成交量（**回退**主力口径：主连映射表不可用/真值候选
+    取不到时的全候选仲裁，当日成交量最大者胜；不是主力定义本身）。
 
     ⚠️ 时点口径：按**目标日全天**累计（该日所有 K 线的 vol 相加，含 D 时刻之后），
     与「按日复盘」粒度一致——不要误用作「截至 D 时刻」的累计量。"""
@@ -561,6 +573,67 @@ def _contract_volume_on(src, cand, freq_sec, end_dt):
         if r["dt"].date() == day:
             total += int(r.get("vol", 0) or 0)
     return total
+
+
+# ── 该日主力合约真值：天勤主连映射表（2026-12-17 新增） ─────────────────
+# 与 KQ.m@ 主连的 underlying_symbol 同源：`"<交易所>.<品种根>" → [[YYYYMMDD, 合约], ...]`
+# （升序，生效日 ≤ 目标日的最后一条即当日主力）。表地址与 tqsdk 日历同源，可用
+# TQ_CONT_TABLE_URL 覆盖（测试/镜像）。拿不到（断网/超时/新品种）→ None，调用方
+# 回退全候选成交量仲裁；绝不因这张表失败而阻断诊断路径。
+_CONT_TABLE_URL_DEFAULT = "https://files.shinnytech.com/continuous_table.json"
+_CONT_TABLE_TTL = 3600.0        # 成功缓存 1h
+_CONT_TABLE_FAIL_TTL = 60.0     # 失败也缓存 60s（断网时别每次诊断都重打）
+_cont_table_cache = {"data": None, "at": 0.0}   # data: {"EX.ROOT"大写: rows} | None
+_cont_table_lock = threading.Lock()
+
+
+def _load_cont_table():
+    """天勤主连映射表（键大写化）；失败 → None。TTL 缓存，不持锁做网络 IO。"""
+    now = time.time()
+    with _cont_table_lock:
+        cached, at = _cont_table_cache["data"], _cont_table_cache["at"]
+    if at and now - at < (_CONT_TABLE_TTL if cached else _CONT_TABLE_FAIL_TTL):
+        return cached
+    fetched = None
+    try:
+        url = os.getenv("TQ_CONT_TABLE_URL", _CONT_TABLE_URL_DEFAULT)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        if isinstance(raw, dict):
+            fetched = {str(k).upper(): v for k, v in raw.items() if isinstance(v, list)}
+    except Exception as e:   # noqa: BLE001 —— 映射表只是真值优化，失败必须可回退
+        log.info("[诊断] 主连映射表不可用（回退成交量仲裁）: %s: %s", type(e).__name__, e)
+    with _cont_table_lock:
+        _cont_table_cache["data"], _cont_table_cache["at"] = fetched, time.time()
+    return fetched
+
+
+def _futures_main_on(symbol, target_dt):
+    """该品种在 target_dt（含）当日的天勤主力合约；拿不到 → None。
+
+    symbol 可为任意同品种合约/主连（CFFEX.IF2409 / KQ.m@CFFEX.IF → 键 CFFEX.IF）；
+    未收录品种 / 日期早于首条映射 / 表不可用 → None。选「生效日 ≤ 目标日的最晚一条」，
+    不依赖表内排序（映射表本身升序，但不把它当契约）。
+    """
+    ex, root = _split_product(symbol)
+    if not ex or not root:
+        return None
+    table = _load_cont_table()
+    if not table:
+        return None
+    rows = table.get(f"{ex}.{root}".upper())
+    if not rows:
+        return None
+    day = target_dt.strftime("%Y%m%d")
+    best_day, best = "", ""
+    for r in rows:
+        if not (isinstance(r, (list, tuple)) and len(r) >= 2):
+            continue
+        d = str(r[0])
+        if d <= day and d > best_day:
+            best_day, best = d, str(r[1])
+    return best or None
 
 
 def _contract_covers(src, cand, freq_sec, end_dt):
@@ -581,54 +654,32 @@ def _contract_covers(src, cand, freq_sec, end_dt):
     return end_dt >= first
 
 
-def _contract_window_covers(src, cand, freq_sec, end_dt):
-    """只验「当前周期 10000 根窗口覆盖」（1 次取数）。
-
-    供 CFFEX 最近候选使用：其存续期覆盖由候选生成规则结构保证
-    （cands[0] = 交割日 ≥ D 的最近月份，D 当天必在市），不需要实测；
-    数据异常（未挂牌/取数失败）时 first=None → 判不覆盖 → 走回退全扫。
-    """
-    first = _futures_earliest_at(src, cand, freq_sec)
-    return first is not None and end_dt >= first
-
-
 def _suggest_contract_with_expiry(src, symbol, freq_sec, target_dt):
-    """找一个「在当前周期能取到该日期」的同品种合约，返回 (code, expiry_or_None)。
+    """找一个「该日主力 + 当前周期能取到该日期」的同品种合约，返回 (code, expiry_or_None)。
 
-    **最近交割合约优先**（v1.18 §3.6）：
-      ⓪ 未来日期早退——SSE 是公开接口，直接调 end_time=2099 可绕过前端；未来无可
-        建议合约，省掉全部候选探针；
-      ① 最近候选（cands[0]，交割日最近且未交割）的**存续期覆盖由生成规则结构保证**，
-        只验窗口覆盖（1 次取数）；
-      ② 换月窗口内（D 距其交割日 ≤ _CFFEX_ROLL_WINDOW_DAYS 日历天）与次月比
-        目标日 vol，胜者即真主力（股指主力只在当月↔次月间切换，季月从不做主力）；
-        窗口外直接当月（当月为量头是经验规律，窗口 15 天已覆盖绝大多数移仓）；
-      ③ 最近候选窗口不覆盖（数据异常 / 15s 等极短周期）→ **回退原全扫 + vol 仲裁**
-        （逐字保留现状，异常兜底不制造死路）。
-    为什么最近候选几乎总覆盖：其交割日距目标日 ≤ 约 1 个月，而 1m / 5m / 30m 的
-    10000 根分别覆盖约 2 个月 / 20 个月 / 5 年 ⇒ 必落在窗口内。15s（10000 根 ≈
-    7 个交易日）等极短周期可能全部候选都不行 → 返回 ("", None)，由调用方退化为
-    「改用更大周期」。
+    主力判据（2026-12-17 修，删原「当月/次月/换月窗口 15 天 / 季月从不主力」假设）：
+      ⓪ 未来日期早退——SSE 公开接口直接调 end_time=2099 可绕过前端，零探针；
+      ① **主连映射表真值**（`_futures_main_on`，与 KQ.m@ 的 underlying_symbol 同源）：
+         目标日主力合约；实测该候选在当前周期覆盖目标日 → 直接返回（含交割日）。
+         2026-12-17 IF 主连切到季月 IF2703、2024 年 IF 逐月滚动都靠它给对，
+         不再从「候选顺序 / 月份方向」推断主力。
+      ② 表不可用（断网/新品种）或真值候选当前周期取不到（如 15s 窗口太短、
+         数据缺失）→ 回退「全候选按目标日成交量仲裁」（`_contract_volume_on`），
+         仅取当前周期覆盖目标日的候选，最大者胜；并列取先出现（交割日最近）。
+         仍无 → ("", None)，由调用方退化为「改用更大周期」。
     """
     if target_dt > datetime.now():
         return ("", None)
     cands = _contract_candidates_with_expiry(symbol, target_dt)
     if not cands:
         return ("", None)
-    ex, _ = _split_product(symbol)
 
-    if ex == "CFFEX":
-        (c0, exp0), rest = cands[0], cands[1:]
-        if _contract_window_covers(src, c0, freq_sec, target_dt):
-            if (rest and (exp0 - target_dt.date()).days <= _CFFEX_ROLL_WINDOW_DAYS):
-                c1, exp1 = rest[0]
-                if _contract_window_covers(src, c1, freq_sec, target_dt):
-                    # vol 读 _futures_series 缓存（窗口探针已取），零额外取数
-                    if (_contract_volume_on(src, c1, freq_sec, target_dt)
-                            > _contract_volume_on(src, c0, freq_sec, target_dt)):
-                        return (c1, exp1)
-            return (c0, exp0)
+    # ① 主连映射表 = 该日主力（逐日真值；不依赖候选顺序，也不限当月/次月/季月）
+    truth = _futures_main_on(symbol, target_dt)
+    if truth and _contract_covers(src, truth, freq_sec, target_dt):
+        return (truth, dict(cands).get(truth))
 
+    # ② 回退：全候选（含季月）按目标日成交量仲裁
     best, best_vol, best_exp = "", -1, None
     for cand, exp in cands:
         if not _contract_covers(src, cand, freq_sec, target_dt):
@@ -656,8 +707,8 @@ def _classify_futures_replay(src, symbol, freq_sec, end_dt,
       ② 天勤 10000 根           → `tq_10000`（B 具体合约 / E 主连）：提示 + 切换按钮
       ③ 选点钉住 L（方式D）     → `before_selection`（D / G）：**仅提示**
       ④ 配置根数钉住 L（方式C） → `way_c`（C / F）：**仅提示**
-    「切换」= 前端换到建议合约（最近交割优先，换月窗口内按目标日 vol 仲裁）并自动
-    复盘到该日期，不改当前窗口的 L。
+    「切换」= 前端换到建议合约（该日主力真值 = 天勤主连映射表；表不可用回退全候选
+    成交量仲裁）并自动复盘到该日期，不改当前窗口的 L。
     raw_first：调用方已持有「本周期 10000 根首根」时直接传入，省一次取数。
     """
     d_label = f"{end_dt:%Y/%m/%d %H:%M}"
@@ -761,7 +812,8 @@ def _live_target_blocked(src, symbol, freq_sec, last_dt):
 
     判据与出路完全复用 A′ 的事实源（不新增探查口径）：
       · 停更 = `_futures_series_stale`（CFFEX 按交割日规则，其它交易所按时限兜底）；
-      · 出路 = 该日主力合约（`_suggest_contract_with_expiry`，最近交割优先 + 换月窗口 vol 仲裁），
+      · 出路 = 该日主力合约（`_suggest_contract_with_expiry`：天勤主连映射表真值，
+        表不可用回退全候选成交量仲裁），
         前端按 code=`contract_range` 渲染成「提示 + 切换」——切过去不带 end_time，即回到实时。
     """
     now = datetime.now()

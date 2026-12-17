@@ -16,6 +16,10 @@
 2026-10-17 v1.18：建议合约**最近交割优先**——最近候选存续期覆盖由生成规则结构保证
 （免探），只验当前周期窗口；换月窗口内（≤15 日历天）与次月比目标日 vol，窗口外直接
 当月；最近候选不覆盖才回退全扫 + vol 仲裁（异常兜底）。suggest 恒为 str（前端契约）。
+2026-12-17：上面的「15 天换月窗口 / 最近当月优先 / 季月从不主力」假设已删（IF2703
+实证 + IF 主连全表逐月滚动/回切）；主口径改为天勤主连映射表逐日真值 `_futures_main_on`，
+表不可用或真值候选当前周期不覆盖 → 回退全候选成交量仲裁。本测试用 `_calendar_truth` /
+`_no_calendar` 离线钉死两条路径（不联网）。
 2026-10-19 v1.19：**晚向（A′）在前端实时态不可达**的现场缺陷——`wantLive` 把「D ≥ 末根」
 一律钳成回实时，已交割合约的 D 根本到不了后端（IF2409 1m + 日历 2024-09-23：图不变、
 日历跳回末根、无提示）。修法两处：前端 wantLive 加合取项「D ≥ 今天」；后端晚向加
@@ -26,6 +30,7 @@
      / [4] 真浏览器（tq_10000 切换合约、way_c 仅提示）。
 运行：python Test/test_futures_goto_earlier.py
 """
+import contextlib
 import functools
 import http.server
 import json
@@ -120,6 +125,29 @@ class _CountSrc(_FakeSrc):
                                    display_key=display_key, start_time=start_time)
 
 
+@contextlib.contextmanager
+def _calendar_truth(mapping):
+    """离线替身：把 `_futures_main_on` 换成固定「YYYYMMDD → 合约」表（不联网）。
+
+    2026-12-17 起建议合约的主力口径 = 天勤主连映射表真值；测试必须确定性
+    （不能真去拉 files.shinnytech.com，也不能让真实日期映射混进断言）。
+    """
+    from App import AppSSE as _s
+    orig = _s._futures_main_on
+    _s._futures_main_on = lambda symbol, target_dt: mapping.get(target_dt.strftime("%Y%m%d"))
+    try:
+        yield
+    finally:
+        _s._futures_main_on = orig
+
+
+@contextlib.contextmanager
+def _no_calendar():
+    """离线替身：映射表不可用（断网/新品种）→ 逼出「全候选成交量仲裁」回退路径。"""
+    with _calendar_truth({}):
+        yield
+
+
 def _fake_2409():
     """IF2409：存续 2024/03/18 ~ 09/20；1m 最近 10000 根自 07/19；5m 自 2023/11/24。"""
     return _FakeSrc({
@@ -144,14 +172,17 @@ def _fake_2409():
 # ═══════════════════════ [1] 合约推荐纯函数 ═══════════════════════
 
 def test_contract_suggest():
+    from App import AppSSE as _appsse
     from App.AppSSE import (_third_friday, _contract_candidates,
-                            _contract_candidates_with_expiry, _CFFEX_ROLL_WINDOW_DAYS,
+                            _contract_candidates_with_expiry,
                             _suggest_contract_for_date, _suggest_contract_with_expiry,
                             _classify_futures_replay)
 
     assert _third_friday(2024, 4).strftime("%Y-%m-%d") == "2024-04-19"
     assert _third_friday(2024, 5).strftime("%Y-%m-%d") == "2024-05-17"
-    assert _CFFEX_ROLL_WINDOW_DAYS == 15, "换月窗口 15 日历天（评审定稿值）"
+    assert not hasattr(_appsse, "_CFFEX_ROLL_WINDOW_DAYS") \
+        and not hasattr(_appsse, "_contract_window_covers"), \
+        "旧的「15 天换月窗口 / 最近交割优先」假设已删（2026-12-17：主力真值 = 主连映射表）"
 
     # 候选月份：04-22 已过 4 月交割日（04-19）→ 首个候选必须是 2405（不能是 2404）
     cand = _contract_candidates("CFFEX.IF2409", TARGET)
@@ -212,16 +243,37 @@ def test_contract_suggest():
 
     # 数据验证：只有「存续期覆盖 + 当前周期 10000 根覆盖」的候选才会被建议
     src = _fake_2409()
-    assert _suggest_contract_for_date(src, SYMBOL, 60, TARGET) == "CFFEX.IF2405"
-    sug, exp = _suggest_contract_with_expiry(src, SYMBOL, 60, TARGET)
-    assert sug == "CFFEX.IF2405" and isinstance(sug, str), "suggest 恒为 str（前端契约）"
-    assert exp == datetime(2024, 5, 17).date(), "随附交割日供文案「最后交易日约」"
-    assert _suggest_contract_for_date(src, "KQ.m@CFFEX.IF", 60, TARGET) == "CFFEX.IF2405"
-    # 15s：候选的 10000 根只覆盖约 7 个交易日 → 04-22 取不到 → 不给建议（退化为换周期）
-    assert _suggest_contract_for_date(src, SYMBOL, 15, TARGET) == ""
+    # ── 主口径（2026-12-17）：该日主力 = 天勤主连映射表逐日真值 ──
+    with _calendar_truth({"20240422": "CFFEX.IF2405"}):
+        assert _suggest_contract_for_date(src, SYMBOL, 60, TARGET) == "CFFEX.IF2405"
+        sug, exp = _suggest_contract_with_expiry(src, SYMBOL, 60, TARGET)
+        assert sug == "CFFEX.IF2405" and isinstance(sug, str), "suggest 恒为 str（前端契约）"
+        assert exp == datetime(2024, 5, 17).date(), "随附交割日供文案「最后交易日约」"
+        assert _suggest_contract_for_date(src, "KQ.m@CFFEX.IF", 60, TARGET) == "CFFEX.IF2405"
+        # 15s：真值候选在当前周期取不到（源无 15s 数据），其余候选也不覆盖 → 无建议
+        assert _suggest_contract_for_date(src, SYMBOL, 15, TARGET) == ""
 
-    # (a) 非换月窗口（04-22 距 IF2405 交割 25 天 > 15）+ 全覆盖 → **直接取最近候选（当月）**，
-    #     不扫其余三个：即便次月/季月 vol 更大也不仲裁（窗口外当月为量头是经验规律）
+    # 真值优先于「候选顺序 / 成交量」：映射表说当日主力是季月 IF2409（2026-12-17 式跳月），
+    # 即便当月 IF2405 当日 vol 更大且排在候选首位，也必须直接取真值 IF2409
+    _truth_src = _FakeSrc({
+        (f"CFFEX.IF{mm}", 60): _span(
+            datetime(2024, 3, 20, 9, 30), datetime(2024, 9, 20, 14, 59),
+            vol=(900 if mm == "2405" else 100), mid=datetime(2024, 4, 22, 9, 30))
+        for mm in ("2405", "2406", "2409", "2412")
+    })
+    with _calendar_truth({"20240422": "CFFEX.IF2409"}):
+        sug, exp = _suggest_contract_with_expiry(_truth_src, SYMBOL, 60, TARGET)
+    assert (sug, exp) == ("CFFEX.IF2409", datetime(2024, 9, 20).date()), \
+        f"真值 IF2409 应优先于成交量更大的当月 IF2405，实为 {(sug, exp)!r}"
+
+    # 真值候选在当前周期取不到（数据缺失/周期窗口太短）→ 回退全候选成交量仲裁
+    with _calendar_truth({"20240422": "CFFEX.IF2412"}):
+        # _fake_2409 无 IF2412 数据 ⇒ 真值不覆盖；回退中仅 IF2405 的 60m 覆盖且 vol=500
+        assert _suggest_contract_for_date(src, SYMBOL, 60, TARGET) == "CFFEX.IF2405", \
+            "真值候选取不到时必须回退全候选成交量仲裁"
+
+    # ── 回退仲裁（映射表不可用：断网/新品种/表缺键；`_no_calendar`）──
+    # (a) 全候选按目标日成交量取最大，不受「最近当月优先 / 换月窗口 15 天」限制
     for root, hot in (("IF", "2406"), ("IH", "2406"), ("IC", "2406"), ("IM", "2409")):
         feed = {}
         for mm in ("2405", "2406", "2409", "2412"):
@@ -231,12 +283,13 @@ def test_contract_suggest():
             feed[(f"CFFEX.{root}{mm}", 60)] = _span(
                 datetime(2024, 2, 1, 9, 30), datetime(2024, 9, 20, 14, 59),
                 vol=vol, mid=datetime(2024, 4, 22, 9, 30))
-        got = _suggest_contract_for_date(_FakeSrc(feed), f"CFFEX.{root}2409", 60, TARGET)
-        assert got == f"CFFEX.{root}2405", \
-            f"{root} 非换月窗口应直接取最近候选（当月），实为 {got!r}"
+        with _no_calendar():
+            got = _suggest_contract_for_date(_FakeSrc(feed), f"CFFEX.{root}2409", 60, TARGET)
+        assert got == f"CFFEX.{root}{hot}", \
+            f"{root} 映射表不可用时应按当日 vol 取最大候选 {hot}，实为 {got!r}"
 
-    # (b) 换月窗口（05-14 距 IF2405 交割 05-17 仅 3 天 ≤ 15）→ 与次月比目标日 vol：
-    #     次月量更大 → 建议次月（真主力）；次月量更小 → 仍当月
+    # (b) 回退仲裁不受交割日远近影响：D=05-14 距 IF2405 交割 3 天 / 距 IF2406 交割 38 天，
+    #     谁当日 vol 大谁胜（不再存在「15 天窗口内才比 vol、窗口外直接当月」）
     def _roll_feed(v05, v06):
         return _FakeSrc({
             ("CFFEX.IF2405", 1800): _span(datetime(2024, 3, 18, 9, 30), datetime(2024, 5, 17, 14, 30)),
@@ -247,26 +300,28 @@ def test_contract_suggest():
                                         vol=v06, mid=datetime(2024, 5, 14, 9, 30)),
         })
     roll_day = datetime(2024, 5, 14, 9, 30)
-    sug, exp = _suggest_contract_with_expiry(_roll_feed(100, 900), SYMBOL, 60, roll_day)
-    assert (sug, exp) == ("CFFEX.IF2406", datetime(2024, 6, 21).date()), \
-        f"换月窗口内次月量更大应建议次月，实为 {(sug, exp)!r}"
-    assert _suggest_contract_for_date(_roll_feed(900, 100), SYMBOL, 60, roll_day) == "CFFEX.IF2405", \
-        "换月窗口内次月量更小仍建议当月"
+    with _no_calendar():
+        sug, exp = _suggest_contract_with_expiry(_roll_feed(100, 900), SYMBOL, 60, roll_day)
+        assert (sug, exp) == ("CFFEX.IF2406", datetime(2024, 6, 21).date()), \
+            f"回退仲裁下次月 vol 更大应建议次月，实为 {(sug, exp)!r}"
+        assert _suggest_contract_for_date(_roll_feed(900, 100), SYMBOL, 60, roll_day) == "CFFEX.IF2405", \
+            "回退仲裁下当月 vol 更大仍建议当月"
 
-    # (c) 回退形态（**异常兜底**：1m/5m/30m 下当月不覆盖数学上不可达（§4.1 结构保证），
-    #     本用例靠构造「当月 60m 序列缺失」触发）→ 全扫 + vol 仲裁仍生效，不制造死路
+    # (c) 回退形态（映射表不可用 + 当月 60m 序列缺失 → 当月不覆盖）→ 全扫 + vol 仲裁仍生效
     fallback = _FakeSrc({
         ("CFFEX.IF2405", 1800): _span(datetime(2024, 3, 18, 9, 30), datetime(2024, 5, 17, 14, 30)),
         ("CFFEX.IF2406", 1800): _span(datetime(2024, 4, 22, 9, 30), datetime(2024, 6, 21, 14, 30)),
         ("CFFEX.IF2406", 60): _span(datetime(2024, 4, 22, 9, 30), datetime(2024, 6, 21, 14, 59),
                                     vol=900, mid=datetime(2024, 4, 22, 9, 30)),
     })
-    got = _suggest_contract_for_date(fallback, SYMBOL, 60, TARGET)
+    with _no_calendar():
+        got = _suggest_contract_for_date(fallback, SYMBOL, 60, TARGET)
     assert got == "CFFEX.IF2406", f"回退全扫应按 vol 取覆盖最大者，实为 {got!r}"
 
     # (e) 国债切换不自指（2026-10-18 修 P1 的临床验真）：
     #     修前建议 T2403（D 当天已交割的当季合约），切过去又判 contract_range 又建议
     #     T2403 ⇒ 点几次「切换」都是同一个建议、出不去。修后建议 T2406 且切过去可达。
+    #     映射表真值（T2406）与回退 vol 仲裁两条路都得 T2406。
     _d_bond = datetime(2024, 3, 10, 10, 0)
     bond_feed = _FakeSrc({
         ("CFFEX.T2409", 1800): _span(datetime(2023, 9, 11, 9, 30), datetime(2024, 3, 8, 14, 30)),
@@ -275,52 +330,72 @@ def test_contract_suggest():
         ("CFFEX.T2406", 60): _span(datetime(2024, 1, 2, 9, 30), datetime(2024, 6, 14, 14, 59),
                                    vol=500, mid=datetime(2024, 3, 10, 9, 30)),
     })
-    b = _classify_futures_replay(bond_feed, "CFFEX.T2409", 60, _d_bond,
-                                 start_dt=datetime(2024, 2, 1, 9, 30))
-    assert b is not None and b.code == "contract_range", (b and b.code)
-    assert b.suggest == "CFFEX.T2406", f"国债应建议当季合约 T2406，实为 {b.suggest!r}"
-    assert "06/14" in b.message, b.message
-    assert _classify_futures_replay(bond_feed, "CFFEX.T2406", 60, _d_bond,
-                                    start_dt=datetime(2024, 2, 1, 9, 30)) is None, \
-        "切到建议合约后必须可达（修前会建议 T2403 并自指）"
+    with _calendar_truth({"20240310": "CFFEX.T2406"}):
+        b = _classify_futures_replay(bond_feed, "CFFEX.T2409", 60, _d_bond,
+                                     start_dt=datetime(2024, 2, 1, 9, 30))
+        assert b is not None and b.code == "contract_range", (b and b.code)
+        assert b.suggest == "CFFEX.T2406", f"国债应建议当日主力 T2406，实为 {b.suggest!r}"
+        assert "06/14" in b.message, b.message
+        assert _classify_futures_replay(bond_feed, "CFFEX.T2406", 60, _d_bond,
+                                        start_dt=datetime(2024, 2, 1, 9, 30)) is None, \
+            "切到建议合约后必须可达（修前会建议 T2403 并自指）"
+    with _no_calendar():
+        b2 = _classify_futures_replay(bond_feed, "CFFEX.T2409", 60, _d_bond,
+                                      start_dt=datetime(2024, 2, 1, 9, 30))
+        assert b2 is not None and b2.suggest == "CFFEX.T2406", \
+            f"国债映射表不可用回退 vol 仲裁仍应建议 T2406，实为 {b2 and b2.suggest!r}"
 
     # 未连接的数据源（真实 SSE 时序）：探针必须先补一次连接，A/B 不得退化成方式C
     lazy = _LazySrc(_fake_2409().bars)
-    b = _classify_futures_replay(lazy, SYMBOL, 60, TARGET,
-                                 start_dt=datetime(2024, 7, 19, 9, 30))
+    with _calendar_truth({"20240422": "CFFEX.IF2405"}):
+        b = _classify_futures_replay(lazy, SYMBOL, 60, TARGET,
+                                     start_dt=datetime(2024, 7, 19, 9, 30))
     assert lazy.connect_calls == 1, f"探针应补一次连接（connect 幂等），实为 {lazy.connect_calls}"
     assert b is not None and b.code == "tq_10000", \
         f"未连接时 A/B 探针失败会误报方式C，实为 {b and b.code}"
     assert b.suggest == "CFFEX.IF2405" and isinstance(b.suggest, str), b.suggest
 
-    # (d) 取数分档（探针计数桩，方案 v1.18 §5）：改前 9~10 次 → 2~4 次；谁加探针门禁就红
+    # (d) 取数分档（探针计数桩，方案 v1.18 §5）：真值路径 = 存续期/窗口 + 真值候选窗口
     from collections import Counter
-    # A 类：页面 IF2404，D=04-22 → life(IF2404:1800) + 最近候选窗口(IF2405:60) = 2
+    _truth0422 = {"20240422": "CFFEX.IF2405"}
+    # A 类：页面 IF2404，D=04-22 → life(IF2404:1800) + 真值窗口(IF2405:60) = 2
     cnt = _CountSrc(_fake_2409().bars)
-    _classify_futures_replay(cnt, "CFFEX.IF2404", 60, TARGET, start_dt=datetime(2024, 4, 1))
+    with _calendar_truth(_truth0422):
+        _classify_futures_replay(cnt, "CFFEX.IF2404", 60, TARGET, start_dt=datetime(2024, 4, 1))
     assert Counter(cnt.fetch_calls) == Counter(
         {("CFFEX.IF2404", 1800), ("CFFEX.IF2405", 60)}), cnt.fetch_calls
-    # B 类 · init（传 raw_first）→ life(IF2409:1800) + 最近候选窗口(IF2405:60) = 2
+    # B 类 · init（传 raw_first）→ life(IF2409:1800) + 真值窗口(IF2405:60) = 2
     cnt = _CountSrc(_fake_2409().bars)
-    _classify_futures_replay(cnt, SYMBOL, 60, TARGET, raw_first=datetime(2024, 7, 19, 9, 30))
+    with _calendar_truth(_truth0422):
+        _classify_futures_replay(cnt, SYMBOL, 60, TARGET, raw_first=datetime(2024, 7, 19, 9, 30))
     assert Counter(cnt.fetch_calls) == Counter(
         {("CFFEX.IF2409", 1800), ("CFFEX.IF2405", 60)}), cnt.fetch_calls
     # B 类 · 倒挂（gotoDate 主路径，不传 raw_first）→ + 自身窗口(IF2409:60) = 3
     cnt = _CountSrc(_fake_2409().bars)
-    _classify_futures_replay(cnt, SYMBOL, 60, TARGET, start_dt=datetime(2024, 7, 19, 9, 30))
+    with _calendar_truth(_truth0422):
+        _classify_futures_replay(cnt, SYMBOL, 60, TARGET, start_dt=datetime(2024, 7, 19, 9, 30))
     assert Counter(cnt.fetch_calls) == Counter(
         {("CFFEX.IF2409", 1800), ("CFFEX.IF2409", 60), ("CFFEX.IF2405", 60)}), cnt.fetch_calls
-    # 换月窗口（D=05-14，距当月交割 3 天）→ 换 05-14 feed：+ 次月窗口(IF2406:60) = 4
+    # 换月日（D=05-14，距当月交割 3 天）：真值直取 IF2406 → life + 自身窗口 + 真值窗口 = 3
+    # （旧口径要额外探次月窗口 = 4；真值路径少一次候选探针）
     win_feed = dict(_roll_feed(100, 900).bars)
     win_feed[(SYMBOL, 1800)] = _span(datetime(2024, 3, 18, 9, 30), datetime(2024, 9, 20, 14, 30))
     win_feed[(SYMBOL, 60)] = _span(datetime(2024, 7, 19, 9, 30), datetime(2024, 9, 20, 14, 59))
     cnt = _CountSrc(win_feed)
-    b = _classify_futures_replay(cnt, SYMBOL, 60, roll_day, start_dt=datetime(2024, 5, 20, 9, 30))
+    with _calendar_truth({"20240514": "CFFEX.IF2406"}):
+        b = _classify_futures_replay(cnt, SYMBOL, 60, roll_day, start_dt=datetime(2024, 5, 20, 9, 30))
+    assert b is not None and b.suggest == "CFFEX.IF2406", (b and b.code, b and b.suggest)
+    assert Counter(cnt.fetch_calls) == Counter(
+        {("CFFEX.IF2409", 1800), ("CFFEX.IF2409", 60), ("CFFEX.IF2406", 60)}), cnt.fetch_calls
+    # 同场景映射表不可用 → 回退全候选仲裁：+ 候选窗口(IF2405:60 / IF2412:60) = 5
+    cnt = _CountSrc(win_feed)
+    with _no_calendar():
+        b = _classify_futures_replay(cnt, SYMBOL, 60, roll_day, start_dt=datetime(2024, 5, 20, 9, 30))
     assert b is not None and b.suggest == "CFFEX.IF2406", (b and b.code, b and b.suggest)
     assert Counter(cnt.fetch_calls) == Counter(
         {("CFFEX.IF2409", 1800), ("CFFEX.IF2409", 60),
-         ("CFFEX.IF2405", 60), ("CFFEX.IF2406", 60)}), cnt.fetch_calls
-    # 未来日期早退 → 零探针
+         ("CFFEX.IF2405", 60), ("CFFEX.IF2406", 60), ("CFFEX.IF2412", 60)}), cnt.fetch_calls
+    # 未来日期早退 → 零探针（在查映射表之前返回）
     cnt = _CountSrc(_fake_2409().bars)
     sug, exp = _suggest_contract_with_expiry(cnt, SYMBOL, 60, datetime(2099, 1, 1))
     assert (sug, exp) == ("", None) and cnt.fetch_calls == [], (sug, exp, cnt.fetch_calls)
@@ -328,13 +403,15 @@ def test_contract_suggest():
     # (f) 2026-10-18 修 P2-1：非 CFFEX 全扫的取数分档（改前 10 次 → 5 次）
     #     每个候选只取 1 份当前周期序列：区间判定（首/末根）与 vol 仲裁共用同一份，
     #     不再先探 30m 存续期（原：5×30m + 5×1m = 10）。
+    #     非 CFFEX 一律走回退仲裁（映射表路径由 `_no_calendar` 关闭）
     _shfe = {}
     for _mm in ("2404", "2405", "2406", "2407", "2408"):
         _shfe[(f"SHFE.rb{_mm}", 60)] = _span(
             datetime(2024, 4, 1, 9, 30), datetime(2024, 9, 30, 14, 59),
             vol=(900 if _mm == "2405" else 100), mid=datetime(2024, 4, 22, 9, 30))
     cnt = _CountSrc(_shfe)
-    sug, exp = _suggest_contract_with_expiry(cnt, "SHFE.rb2409", 60, TARGET)
+    with _no_calendar():
+        sug, exp = _suggest_contract_with_expiry(cnt, "SHFE.rb2409", 60, TARGET)
     assert (sug, exp) == ("SHFE.rb2405", None), (sug, exp)
     assert len(cnt.fetch_calls) == 5, f"非 CFFEX 全扫应为 5 次，实为 {cnt.fetch_calls}"
     assert Counter(cnt.fetch_calls) == Counter(
@@ -347,29 +424,39 @@ def test_contract_suggest():
         vol=(900 if _mm == "2405" else 100), mid=datetime(2024, 4, 22, 9, 30))
         for _mm in ("2404", "2405", "2406", "2407", "2408")}
     cnt = _CountSrc(_shfe30)
-    assert _suggest_contract_for_date(cnt, "SHFE.rb2409", 1800, TARGET) == "SHFE.rb2405"
+    with _no_calendar():
+        assert _suggest_contract_for_date(cnt, "SHFE.rb2409", 1800, TARGET) == "SHFE.rb2405"
     assert len(cnt.fetch_calls) == 5, f"30m 场景应共用缓存只取 5 次，实为 {cnt.fetch_calls}"
-    # 国债修好后也走 CFFEX 快路径（改前因候选月份全错、必然落全扫 = 7 次）→ 1 次
+    # 国债映射表真值路径：只探真值候选 T2406 1 次（旧「最近优先」快路径同为 1 次）
     cnt = _CountSrc(bond_feed.bars)
-    _suggest_contract_with_expiry(cnt, "CFFEX.T2409", 60, _d_bond)
+    with _calendar_truth({"20240310": "CFFEX.T2406"}):
+        _suggest_contract_with_expiry(cnt, "CFFEX.T2409", 60, _d_bond)
     assert Counter(cnt.fetch_calls) == Counter({("CFFEX.T2406", 60)}), cnt.fetch_calls
-    # 国债换月窗口（D=06-10，距 T2406 交割 06-14 = 第二周五 仅 4 天 ≤ 15）
-    # → 与次候选比目标日 vol：+ 次候选窗口探针 = 2 次（建议链分档，方案 §3.6 ⑤）
-    cnt = _CountSrc({
+    # 国债回退仲裁（D=06-10，映射表不可用）：全候选里 T2406 vol=100 / T2409 vol=900
+    # → 三个候选窗口各探一次 = 3 次；真值路径（表说 T2409）只探 1 次
+    _tbars = {
         ("CFFEX.T2406", 60): _span(datetime(2024, 4, 1, 9, 30), datetime(2024, 6, 14, 14, 59),
                                    vol=100, mid=datetime(2024, 6, 10, 9, 30)),
         ("CFFEX.T2409", 60): _span(datetime(2024, 4, 1, 9, 30), datetime(2024, 9, 13, 14, 59),
                                    vol=900, mid=datetime(2024, 6, 10, 9, 30)),
-    })
-    sug, exp = _suggest_contract_with_expiry(cnt, "CFFEX.T2406", 60, datetime(2024, 6, 10, 10, 0))
+    }
+    cnt = _CountSrc(_tbars)
+    with _calendar_truth({"20240610": "CFFEX.T2409"}):
+        sug, exp = _suggest_contract_with_expiry(cnt, "CFFEX.T2406", 60, datetime(2024, 6, 10, 10, 0))
+    assert (sug, exp) == ("CFFEX.T2409", datetime(2024, 9, 13).date()), (sug, exp)
+    assert Counter(cnt.fetch_calls) == Counter({("CFFEX.T2409", 60)}), cnt.fetch_calls
+    cnt = _CountSrc(_tbars)
+    with _no_calendar():
+        sug, exp = _suggest_contract_with_expiry(cnt, "CFFEX.T2406", 60, datetime(2024, 6, 10, 10, 0))
     assert (sug, exp) == ("CFFEX.T2409", datetime(2024, 9, 13).date()), (sug, exp)
     assert Counter(cnt.fetch_calls) == Counter(
-        {("CFFEX.T2406", 60), ("CFFEX.T2409", 60)}), cnt.fetch_calls
+        {("CFFEX.T2406", 60), ("CFFEX.T2409", 60), ("CFFEX.T2412", 60)}), cnt.fetch_calls
 
     print("[PASS] [1] 合约候选/建议：CFFEX 股指四个真实月份（当月/下月/两季月）+ 国债三个季月"
-          "+ 生成处随附交割日（股指第三周五 / 国债第二周五）+ 非换月窗口直取当月 / 换月窗口 vol 仲裁"
-          " / 回退兜底 + 国债切换不自指 + 数据验证当前周期可取 + 未连接时自动补连"
-          "+ 取数分档计数桩（A=2 / B-init=2 / B-倒挂=3 / 换月=4 / 国债建议链=1、换月=2 / 非CFFEX全扫=5 / 早退=0）")
+          "+ 生成处随附交割日（股指第三周五 / 国债第二周五）+ 主连映射表真值优先（含跳月季月）"
+          " / 表不可用回退全候选 vol 仲裁 / 国债切换不自指 + 数据验证当前周期可取"
+          "+ 未连接时自动补连 + 取数分档计数桩（A=2 / B-init=2 / B-倒挂=3 / 真值换月=3"
+          " / 回退换月=5 / 国债真值=1、回退=3 / 非CFFEX全扫=5 / 早退=0）")
 
 
 # ═══════════════════════ [2] 四类诊断 ═══════════════════════
@@ -380,21 +467,24 @@ def test_classify():
     src = _fake_2409()
 
     # ① contract_range（晚于最后交易日）：页面 IF2404，目标 04-22
-    b = _classify_futures_replay(src, "CFFEX.IF2404", 60, TARGET, start_dt=datetime(2024, 4, 1))
+    with _calendar_truth({"20240422": "CFFEX.IF2405"}):
+        b = _classify_futures_replay(src, "CFFEX.IF2404", 60, TARGET, start_dt=datetime(2024, 4, 1))
     assert b is not None and b.code == "contract_range", b and b.code
     assert b.suggest == "CFFEX.IF2405", b.suggest
     assert "最后交易日" in b.message and "IF2405" in b.message, b.message
 
     # ② contract_range（早于上市日）
-    b = _classify_futures_replay(src, SYMBOL, 60, datetime(2024, 2, 1, 10, 0),
-                                 start_dt=datetime(2024, 8, 22, 9, 30))
+    with _calendar_truth({"20240201": "CFFEX.IF2402"}):
+        b = _classify_futures_replay(src, SYMBOL, 60, datetime(2024, 2, 1, 10, 0),
+                                     start_dt=datetime(2024, 8, 22, 9, 30))
     assert b is not None and b.code == "contract_range", b and b.code
     assert "上市日" in b.message and b.suggest == "CFFEX.IF2402", (b.message, b.suggest)
     assert isinstance(b.suggest, str), "suggest 恒为 str（前端契约）"
 
     # ③ tq_10000：IF2409 存续期内，但 1m 的 10000 根只到 07/19
     #    → 必须**绕过**该限制：给出同品种能取到 04-22 的合约（IF2405），而不是只说「换周期」
-    b = _classify_futures_replay(src, SYMBOL, 60, TARGET, start_dt=datetime(2024, 7, 19, 9, 30))
+    with _calendar_truth({"20240422": "CFFEX.IF2405"}):
+        b = _classify_futures_replay(src, SYMBOL, 60, TARGET, start_dt=datetime(2024, 7, 19, 9, 30))
     assert b is not None and b.code == "tq_10000", b and b.code
     assert "10000 根" in b.message and "2024/07/19 09:30" in b.message, b.message
     assert b.suggest == "CFFEX.IF2405", f"B 类必须给出可切换合约，实为 {b.suggest!r}"
@@ -402,8 +492,7 @@ def test_classify():
     assert "10000 根下限" in b.message, "B 类文案要点明天勤硬上限"
     assert isinstance(b.suggest, str), "suggest 恒为 str（前端契约）"
 
-    # ③b 回退形态（**异常兜底**：当月 60m 序列缺失 → 最近候选窗口不覆盖 → 回退全扫 + vol 仲裁；
-    #     1m/5m/30m 下当月不覆盖数学上不可达，本用例靠构造数据缺失触发）
+    # ③b 回退形态（映射表不可用 + 当月 60m 序列缺失 → 真值/当月不覆盖 → 回退全扫 + vol 仲裁）
     multi = _FakeSrc({
         (SYMBOL, 60): _span(datetime(2024, 7, 19, 9, 30), datetime(2024, 9, 20, 14, 59)),
         ("CFFEX.IF2405", 1800): _span(datetime(2024, 3, 18, 9, 30), datetime(2024, 5, 17, 14, 30)),
@@ -411,7 +500,8 @@ def test_classify():
         ("CFFEX.IF2406", 60): _span(datetime(2024, 4, 22, 9, 30), datetime(2024, 6, 21, 14, 59),
                                     vol=900, mid=datetime(2024, 4, 22, 9, 30)),
     })
-    b = _classify_futures_replay(multi, SYMBOL, 60, TARGET, start_dt=datetime(2024, 7, 19, 9, 30))
+    with _no_calendar():
+        b = _classify_futures_replay(multi, SYMBOL, 60, TARGET, start_dt=datetime(2024, 7, 19, 9, 30))
     assert b is not None and b.suggest == "CFFEX.IF2406", \
         f"回退全扫应取当日成交量最大的覆盖候选，实为 {b.suggest!r}"
 
@@ -439,13 +529,15 @@ def test_classify():
     assert "请加载更多数据" not in b.message and "取数上限" in b.message, b.message
 
     # ⑥ 优先级：D 既早于选点、又超出 10000 根 → 必须报 tq_10000（取消选点也解决不了）
-    b = _classify_futures_replay(src, SYMBOL, 60, datetime(2024, 6, 3, 10, 0),
-                                 start_dt=datetime(2024, 8, 1, 9, 30), start_is_selection=True)
+    with _no_calendar():
+        b = _classify_futures_replay(src, SYMBOL, 60, datetime(2024, 6, 3, 10, 0),
+                                     start_dt=datetime(2024, 8, 1, 9, 30), start_is_selection=True)
     assert b is not None and b.code == "tq_10000", b and b.code
 
     # ⑥b 晚于最后交易日：后续合约未上市 → 不能给「改用更大周期」（换周期也到不了未来）
-    b = _classify_futures_replay(src, SYMBOL, 60, datetime(2024, 10, 8, 10, 0),
-                                 start_dt=datetime(2024, 9, 2, 9, 30))
+    with _no_calendar():
+        b = _classify_futures_replay(src, SYMBOL, 60, datetime(2024, 10, 8, 10, 0),
+                                     start_dt=datetime(2024, 9, 2, 9, 30))
     assert b is not None and b.code == "contract_range", b and b.code
     assert "最后交易日" in b.message, b.message
     assert b.suggest == "" and isinstance(b.suggest, str), f"未来日期不应建议合约，实为 {b.suggest!r}"
@@ -461,8 +553,9 @@ def test_classify():
         ("CFFEX.IF2301", 1800): _span(datetime(2022, 12, 19, 9, 30), datetime(2023, 1, 20, 14, 30)),
         ("CFFEX.IF2301", 60): _span(datetime(2022, 12, 19, 9, 30), datetime(2023, 1, 20, 14, 59)),
     })
-    b = _classify_futures_replay(kq, "KQ.m@CFFEX.IF", 60, datetime(2023, 1, 5),
-                                 start_dt=datetime(2023, 7, 20, 9, 0))
+    with _no_calendar():
+        b = _classify_futures_replay(kq, "KQ.m@CFFEX.IF", 60, datetime(2023, 1, 5),
+                                     start_dt=datetime(2023, 7, 20, 9, 0))
     assert b is not None and b.code == "tq_10000", b and b.code
     assert b.suggest == "CFFEX.IF2301", f"主连也应建议具体合约，实为 {b.suggest!r}"
     print("[PASS] [2] 四类诊断：合约范围/10000根/选点/方式C + 硬约束优先 + 可达不拦")
@@ -497,8 +590,9 @@ def test_non_cffex_suggest_30m_missing():
         ("SHFE.rb2406", 60): _span(datetime(2024, 3, 1, 9, 0), datetime(2024, 4, 22, 15, 0),
                                    vol=500, mid=datetime(2024, 3, 15, 9, 30)),
     }, fail_keys={("SHFE.rb2405", 1800), ("SHFE.rb2406", 1800)})
-    b = _classify_futures_replay(src, "SHFE.rb2405", 60, datetime(2024, 3, 15, 10, 0),
-                                 start_dt=datetime(2024, 3, 10, 10, 0))
+    with _no_calendar():
+        b = _classify_futures_replay(src, "SHFE.rb2405", 60, datetime(2024, 3, 15, 10, 0),
+                                     start_dt=datetime(2024, 3, 10, 10, 0))
     assert b is not None and b.code == "tq_10000", b and (b.code if b else None)
     assert b.suggest == "SHFE.rb2406", f"应建议覆盖目标日的后续合约，实为 {b.suggest!r}"
     assert "存续期未取到" in b.message, f"30m 探针失败必须走 None 兜底文案，实为：{b.message}"
@@ -510,8 +604,9 @@ def test_non_cffex_suggest_30m_missing():
         ("SHFE.rb2406", 60): _span(datetime(2024, 4, 20, 9, 0), datetime(2024, 6, 28, 15, 0),
                                    vol=500, mid=datetime(2024, 5, 20, 9, 30)),
     }, fail_keys={("SHFE.rb2406", 1800)})
-    b = _classify_futures_replay(src2, "SHFE.rb2405", 60, datetime(2024, 5, 20, 10, 0),
-                                 start_dt=datetime(2024, 5, 15, 10, 0))
+    with _no_calendar():
+        b = _classify_futures_replay(src2, "SHFE.rb2405", 60, datetime(2024, 5, 20, 10, 0),
+                                     start_dt=datetime(2024, 5, 15, 10, 0))
     assert b is not None and b.code == "contract_range", b and (b.code if b else None)
     assert b.suggest == "SHFE.rb2406", f"应建议存续期覆盖 D 的后续合约，实为 {b.suggest!r}"
     assert "存续期未取到" in b.message, f"建议合约 30m 失败必须走 None 兜底，实为：{b.message}"
@@ -541,8 +636,9 @@ def test_init_out_late():
                                    vol=900, mid=datetime(2024, 10, 1, 9, 30)),
     })
     try:
-        init_chan_symbol(src, SYMBOL, "IF2409", 60, "1m",
-                         "2024/09/02 09:30", "2024/10/01 10:00")
+        with _calendar_truth({"20241001": "CFFEX.IF2410"}):
+            init_chan_symbol(src, SYMBOL, "IF2409", 60, "1m",
+                             "2024/09/02 09:30", "2024/10/01 10:00")
         raise AssertionError("晚于最后交易日应抛 A′（原实现静默截断到 09/20）")
     except FuturesReplayBlocked as b:
         assert b.code == "contract_range", b.code
@@ -574,8 +670,17 @@ def test_frontend_contracts():
         "候选合约必须验证「当前周期 10000 根也能取到该日期」，不能只看存续期"
     assert "_split_product" in sse and '"CZCE"' in sse, "候选代码需按交易所格式生成（郑商所三位）"
     assert "_FUTURES_LIFE_FREQ = 1800" in sse, "合约存续期探针应走 30m（10000 根跨度≫存续期）"
-    # v1.18 最近优先 + 换月窗口 + 契约护栏（评审第三/四轮）
-    assert "_contract_window_covers" in sse and "_CFFEX_ROLL_WINDOW_DAYS = 15" in sse,         "缺最近优先/换月窗口实现"
+    # 2026-12-17：主力真值 = 天勤主连映射表（旧「15 天换月窗口 / 最近交割优先」假设已删）
+    assert "def _load_cont_table(" in sse and "def _futures_main_on(" in sse \
+        and "_cont_table_lock" in sse and "TQ_CONT_TABLE_URL" in sse, \
+        "缺主连映射表真值实现（逐日主力 + 可覆盖 URL + 缓存 + 失败回退）"
+    assert "\n_CFFEX_ROLL_WINDOW_DAYS = " not in sse \
+        and "\ndef _contract_window_covers(" not in sse, \
+        "旧的 15 天换月窗口 / 最近交割优先假设未删净"
+    _truth_pos = sse.find("truth = _futures_main_on(symbol, target_dt)")
+    _fb_pos = sse.find("if vol > best_vol:")
+    assert 0 < _truth_pos < _fb_pos, \
+        "建议合约必须先查主连映射表真值，再回退全候选成交量仲裁"
     assert "_suggest_contract_with_expiry" in sse and "_contract_candidates_with_expiry" in sse,         "缺带交割日的内部形态（生成处随附，消除字符串解析）"
     assert "target_dt > datetime.now()" in sse, "缺未来日期早退（公开接口直调可达）"
     assert "最后交易日约" in sse, "方案二文案（最后交易日约）未落地"
@@ -662,7 +767,7 @@ def test_frontend_contracts():
         "不应再用「冷启动后再 gotoDate」两步走（对已交割合约会先落在交割日附近、再弹一次加载更多）"
     assert "window.__pendingFuturesReplay" not in js, "不应新增 window 全局（phase6 window API 面冻结）"
     assert "_contract_volume_on" in sse and "vol > best_vol" in sse, \
-        "多候选覆盖时应按当日成交量取主力合约"
+        "映射表不可用时多候选覆盖应按目标日成交量取主力合约（回退仲裁）"
     # 诊断帧必须在三处 init 调用点被接住（否则 = 连接异常中断，前端拿不到切换按钮）
     assert sse.count("except FuturesReplayBlocked as _blk:") >= 3, \
         "单窗/双窗上下窗三处 init 调用都必须捕获诊断，转成带 code 的错误帧"
@@ -1165,7 +1270,8 @@ def test_late_direction_stale_guard():
         (_live, 1800): _span(_last - timedelta(days=60), _last),
         (_live, 60): _span(_last - timedelta(days=10), _last),
     }
-    blk = _classify_futures_replay(_LazySrc(dict(_bars)), _live, 60, _next)
+    with _no_calendar():
+        blk = _classify_futures_replay(_LazySrc(dict(_bars)), _live, 60, _next)
     assert blk is not None and blk.code == "contract_range", \
         f"分类器对「D 略晚于末根」本就判 contract_range（这正是守卫的必要性）：{blk}"
     # 桩无 set_data，建 chan 那步必然失败并打 traceback（与本节无关）⇒ 屏蔽输出。
@@ -1183,8 +1289,9 @@ def test_late_direction_stale_guard():
     try:
         with contextlib.redirect_stdout(_sink), contextlib.redirect_stderr(_sink):
             try:
-                init_chan_symbol(_LazySrc(dict(_bars)), _live, "IF", 60, "1m", None,
-                                 _next.strftime("%Y/%m/%d %H:%M"))
+                with _no_calendar():
+                    init_chan_symbol(_LazySrc(dict(_bars)), _live, "IF", 60, "1m", None,
+                                     _next.strftime("%Y/%m/%d %H:%M"))
             except FuturesReplayBlocked as b:
                 _blocked = b
             except Exception:
@@ -1266,8 +1373,11 @@ def test_live_target_on_stale_contract():
     }
 
     # ① 诊断本体：文案说「今天」+ 最后交易日，出路 = 今日主力（suggest 恒 str）
-    blk = _live_target_blocked(_LazySrc(dict(bars)), "CFFEX.IF2410", 300,
-                               datetime(2024, 10, 18, 14, 55))
+    # 主力真值走主连映射表（离线注入：今天 → today_main，不依赖真实表/网络）
+    _truth_today = {now.strftime("%Y%m%d"): today_main}
+    with _calendar_truth(_truth_today):
+        blk = _live_target_blocked(_LazySrc(dict(bars)), "CFFEX.IF2410", 300,
+                                   datetime(2024, 10, 18, 14, 55))
     assert blk.code == "contract_range", blk.code
     assert blk.suggest == today_main and isinstance(blk.suggest, str), blk.suggest
     assert "已无 CFFEX.IF2410 的行情" in blk.message, blk.message
@@ -1279,7 +1389,8 @@ def test_live_target_on_stale_contract():
         sink = io.StringIO()
         try:
             with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                init_chan_symbol(src, symbol, "IF", 300, "5m", live=live)
+                with _calendar_truth(_truth_today):
+                    init_chan_symbol(src, symbol, "IF", 300, "5m", live=live)
         except FuturesReplayBlocked as b:
             return b
         except Exception:
@@ -1332,8 +1443,9 @@ def test_live_target_on_stale_contract():
     # ⑥ 端到端接线：init 抛出的 A″ 必须落成**带 code/suggest 的 init 错误帧**
     #    （漏传 live=live ⇒ 这一帧不出现，前端只会看到图被静默重载 —— 正是本次现场）
     import FrontAPI
-    frames = list(FrontAPI.sse_futures_stream_single(
-        "CFFEX.IF2410", "5m", None, None, live=True, source=_SseSrc(dict(bars))))
+    with _calendar_truth(_truth_today):
+        frames = list(FrontAPI.sse_futures_stream_single(
+            "CFFEX.IF2410", "5m", None, None, live=True, source=_SseSrc(dict(bars))))
     assert len(frames) == 1, f"A″ 必须中止本次连接（实为 {len(frames)} 帧）"
     _raw = frames[0].decode("utf-8") if isinstance(frames[0], bytes) else frames[0]
     _pay = json.loads(_raw.split("data: ", 1)[1].split("\n")[0])
@@ -1358,7 +1470,7 @@ def main():
         test_browser()
     finally:
         restore_iso()
-    print("\n全部通过：期货复盘四类诊断（v1.18 最近优先 + 换月窗口仲裁 + v1.20 A″ 回最新）")
+    print("\n全部通过：期货复盘四类诊断（v1.18 换代仲裁 → 2026-12-17 主连映射表真值 + 回退成交量仲裁 + v1.20 A″ 回最新）")
 
 
 if __name__ == "__main__":
