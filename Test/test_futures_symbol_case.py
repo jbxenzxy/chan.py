@@ -34,6 +34,9 @@
        **负向**：未知品种根 + 月份、纯数字股票、`IF26`（月份位不足）仍返回 None；
        三位月份仅郑商所合法（评审 P3-1：`IF123`/`rb123`/`KQ.m@IF123` → None，
        不得拼成不存在的 `CFFEX.IF123` / `SHFE.rb123`）。
+       评审 R2-3：第三条路径「主连前缀 + 交易所 + 品种根 + 三月」（`KQ.m@CFFEX.IF123` /
+       `KQ.m@SHFE.rb123`）及带交易所前缀形态（`CFFEX.IF123` / `SHFE.rb123`）
+       同样返回 None，不留绕过；`KQ.m@CZCE.MA605` / `CZCE.MA605` 仍合法。
 
 跑法：python Test/test_futures_symbol_case.py
 """
@@ -160,9 +163,18 @@ def test_contract_short_codes():
     #   评审 P3-1：三位月份仅郑商所合法（MA605）；CFFEX/上期所等三位是非法合约
     #   （IF123 不得拼成 CFFEX.IF123 / rb123 不得拼成 SHFE.rb123 送天勤报错）
     for bad in ("ZZ2612", "IF26", "IF123", "rb123", "m123",
-                "KQ.m@IF123", "KQ.m@rb123", "IF26123", "2612", "600519"):
+                "KQ.m@IF123", "KQ.m@rb123",
+                # 评审 R2-3：第三条路径（主连前缀 + 交易所 + 品种根 + 三月）与
+                #   带交易所前缀形态也不得拼非法月份合约（与裸码同口径）
+                "KQ.m@CFFEX.IF123", "KQ.m@SHFE.rb123", "KQ.m@DCE.m123",
+                "CFFEX.IF123", "SHFE.rb123", "DCE.m123",
+                "IF26123", "2612", "600519"):
         check("%r 不是期货" % (bad,), normalize_futures_symbol(bad), None)
     # 郑商所三位/四位与其它所四位仍合法（含误加主连前缀）
+    check("CZCE.MA605（带交易所前缀的三位 CZCE）",
+          normalize_futures_symbol("CZCE.MA605"), "CZCE.MA605")
+    check("KQ.m@CZCE.MA605（三位 CZCE 去主连前缀）",
+          normalize_futures_symbol("KQ.m@CZCE.MA605"), "CZCE.MA605")
     check("MA2605（郑商所四位也收）", normalize_futures_symbol("MA2605"), "CZCE.MA2605")
     check("KQ.m@MA605（郑商所三位）", normalize_futures_symbol("KQ.m@MA605"), "CZCE.MA605")
     check("KQ.m@rb2410（上期所四位）", normalize_futures_symbol("KQ.m@rb2410"), "SHFE.rb2410")

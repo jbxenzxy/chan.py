@@ -642,6 +642,10 @@ def _short_months_valid(ex, digits):
     因此三位裸码仅 CZCE 品种合法：`IF123`/`rb123` 不得拼成不存在的
     `CFFEX.IF123`/`SHFE.rb123` 送天勤报 non-existent instrument，应返回 None
     走原「代码不存在」路径。四位仍按原样放行（不校验月份数值）。
+
+    评审 R2-3：`normalize_futures_symbol` 中**所有**拼月份的路径都必须过本判据
+    —— ①b 裸码、②b 主连前缀+裸码、② 带交易所前缀（含 `KQ.m@CFFEX.IF123`
+    去前缀分支与 `CFFEX.IF123`），不得只修前两条留第三条绕过。
     """
     return len(digits) == 4 or (ex == "CZCE" and len(digits) == 3)
 
@@ -664,6 +668,9 @@ def normalize_futures_symbol(code):
         rb2410 / MA605             → SHFE.rb2410 / CZCE.MA605
         KQ.m@IF2612                → CFFEX.IF2612        （主连前缀误加月份 → 月份合约）
         KQ.m@CFFEX.IF2612          → CFFEX.IF2612
+
+    月份位数不合交易所事实（三位月份非 CZCE，如 `IF123` / `KQ.m@CFFEX.IF123` /
+    `CFFEX.IF123`）一律返回 None，不拼成 `CFFEX.IF123` 这类不存在合约送天勤。
     """
     if not code:
         return None
@@ -718,6 +725,12 @@ def normalize_futures_symbol(code):
         return f"{prefix}{ex}.{rest}"
     root_raw, digits = m.group(1), m.group(2)
     root = _FUTURES_ROOT_CANON.get((ex, root_raw.upper()), root_raw)
+    if digits and not _short_months_valid(ex, digits):
+        # 月份位数按交易所事实校验（评审 P3-1 / R2-3）：三位月份仅郑商所合法。
+        # 「主连前缀 + 交易所 + 品种根 + 三位月份」（KQ.m@CFFEX.IF123 /
+        # KQ.m@SHFE.rb123）与「交易所 + 品种根 + 三位月份」（CFFEX.IF123）
+        # 同样不得拼成非法月份合约 → None（与裸码 IF123 同口径）。
+        return None
     if digits and prefix in ("KQ.m@", "KQD.m@"):
         # 主连前缀仅对无月份的品种根成立（KQ.m@CFFEX.IF）；带月份 = 月份合约
         return f"{ex}.{root}{digits}"
