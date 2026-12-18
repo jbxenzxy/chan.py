@@ -635,6 +635,68 @@ def test_szse_and_multifund():
           "⑮ 深交所请求参数：CATALOGID=scsj_fund_jjgm / jjlb=ETF / txtDm / 区间 / PAGENO",
           str(seen_params))
 
+    # A2. HTTPS 通道被对端断开（本机到 szse.cn:443 的 TLS 重协商重置）→ 自动降级 HTTP
+    import requests as _rq
+    seen_urls = []
+
+    class _Resp:
+        def __init__(self, payload):
+            self._p = payload
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self._p
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        seen_urls.append((url, (headers or {}).get("Referer", "")))
+        if url.startswith("https://"):
+            raise _rq.exceptions.ConnectionError(
+                "Remote end closed connection without response")
+        return _Resp([{"metadata": {"pagecount": "1"},
+                       "data": [{"size_date": "2026-12-17", "fund_code": "159919",
+                                 "security_short_name": "沪深300ETF嘉实",
+                                 "current_size": "2,133,831.66"}]}])
+
+    orig_get = _rq.get
+    _rq.get = fake_get
+    try:
+        table = E._sz_request({"SHOWTYPE": "JSON", "CATALOGID": "scsj_fund_jjgm"})
+        ok_fb, err_fb = bool(table.get("data")), None
+    except Exception as exc:
+        ok_fb, err_fb = False, str(exc)
+    finally:
+        _rq.get = orig_get
+    schemes = [u.split("://", 1)[0] for u, _ in seen_urls]
+    ref_ok = all(r.startswith(s + "://")
+                 for (u, r), s in zip(seen_urls, ("https", "http")))
+    check(ok_fb and schemes == ["https", "http"] and ref_ok
+          and E._SZ_URL.startswith("https://")
+          and E._SZ_URL_HTTP.startswith("http://"),
+          "⑮ HTTPS 被断开时自动降级 HTTP 重试（Referer 随协议切换）",
+          f"seen={seen_urls} err={err_fb}")
+
+    # 两条通道都失败 → DataFetchError 同时带两侧原因（供状态行展示）
+    seen_urls.clear()
+
+    def dead_get(url, params=None, headers=None, timeout=None):
+        seen_urls.append((url, (headers or {}).get("Referer", "")))
+        raise _rq.exceptions.ConnectionError(
+            "Remote end closed connection without response")
+
+    _rq.get = dead_get
+    try:
+        dead_err = None
+        try:
+            E._sz_request({"SHOWTYPE": "JSON"})
+        except DataFetchError as exc:
+            dead_err = str(exc)
+    finally:
+        _rq.get = orig_get
+    check(dead_err is not None and "https 通道" in dead_err
+          and "http 通道" in dead_err
+          and len(seen_urls) == 2,
+          "⑮ 两条通道都失败 → DataFetchError 带通道各自原因", str(dead_err))
+
     # B. 分窗回补 + covered 幂等 + 尾部刷新（mock _fetch_sz_window）
     tmpdir = tempfile.mkdtemp(prefix="etf_share_sz_")
     cache_path = os.path.join(tmpdir, "etf_share_cache.json")
@@ -734,6 +796,63 @@ def test_szse_and_multifund():
     finally:
         shutil.rmtree(tmpdir2, ignore_errors=True)
 
+    # D. 部分窗失败（网络抖动 / 对端断开）：缺口留 pending、原因走 last_error；
+    #    冷却后下一轮只补失败窗，补齐即恢复 pending=0 / last_error=None。
+    tmpdir3 = tempfile.mkdtemp(prefix="etf_share_sz_")
+    try:
+        E4 = _fresh_backend(os.path.join(tmpdir3, "etf_share_cache.json"))
+        today = date.today()
+        start = E4._shift_years(today, 1).isoformat()
+        end = today.isoformat()
+        plan = E4._sz_plan_windows(start, end, {"covered": [], "last_refresh_ts": 0.0},
+                                   time.time())
+        bad_ws, bad_we = ((plan[1][0], plan[1][1]) if len(plan) > 1
+                          else (plan[0][0], plan[0][1]))
+        win_calls = []
+        fail = {"left": 1}
+
+        def half_sz(code, ws, we):
+            win_calls.append((ws, we))
+            if ws == bad_ws and fail["left"] > 0:
+                fail["left"] -= 1
+                raise DataFetchError(
+                    "深交所 ETF 份额请求失败（https 通道 ConnectionError: "
+                    "Remote end closed connection without response）")
+            return [(d, 250.0, "沪深300ETF嘉实") for d in E4._weekdays(ws, we)]
+
+        E4._fetch_sz_window = half_sz
+        E4.call_etf_share("159919", 1)
+        check(_wait_idle(E4, ex="sz"), "⑮ 部分失败：后台回补结束")
+        with E4._LOCK:
+            cov = [list(x) for x in E4._CACHE["funds"]["159919"]["covered"]]
+        unc = E4._uncovered_ranges(start, end, cov)
+        miss_days = sum(len(E4._weekdays(s, e)) for s, e in unc)
+        r = E4.call_etf_share("159919", 1)
+        check(r["building"] is False and r["pending"] == miss_days
+              and r["pending"] > 0 and len(r["dates"]) > 0
+              and isinstance(r.get("last_error"), str)
+              and "Remote end closed connection" in r["last_error"],
+              "⑮ 部分窗失败：pending=缺口工作日数、last_error 透出原因、已有数据照常返回",
+              f"pending={r['pending']}(want {miss_days}) "
+              f"err={str(r.get('last_error'))[:80]}")
+        with E4._LOCK:
+            E4._STATE["sz"]["last_fail_ts"] = 0.0
+        n_before = len(win_calls)
+        r2 = E4.call_etf_share("159919", 1)
+        check(r2["building"] is True and _wait_idle(E4, ex="sz"),
+              "⑮ 冷却后自动重试缺口窗")
+        retried = win_calls[n_before:]
+        in_gap = all(any(u0 <= ws and we <= u1 for u0, u1 in unc)
+                     for ws, we in retried)
+        r3 = E4.call_etf_share("159919", 1)
+        check(len(retried) >= 1 and in_gap
+              and r3["pending"] == 0 and r3["last_error"] is None,
+              "⑮ 重试只重打未覆盖区间；补齐后 pending=0、last_error=None",
+              f"retried={retried} unc={unc} pending={r3['pending']} "
+              f"err={r3['last_error']}")
+    finally:
+        shutil.rmtree(tmpdir3, ignore_errors=True)
+
 
 # ── 前端真渲染（node）───────────────────────────────────────────────
 
@@ -804,6 +923,15 @@ rec.texts = []; rec.strokes = 0;
 renderEtfShareChart(BUILDING1);
 out.building1Status = els["etf-share-status"].textContent;
 out.building1Strokes = rec.strokes;
+// 有缺口待重试：状态行带 pending 数 + 最近失败原因（过长截断）
+var PENDING = Object.assign({}, DATA, {building: false, pending: 385,
+    last_error: "深交所 ETF 份额请求失败（https 通道 ConnectionError: HTTPSConnectionPool(host='www.szse.cn', port=443): Max retries exceeded with url /api/report/ShowReport/data (Remote end closed connection without response)）"});
+renderEtfShareChart(PENDING);
+out.pendingStatus = els["etf-share-status"].textContent;
+out.pendingDisplay = els["etf-share-status"].style.display;
+var PENDING_NOERR = Object.assign({}, PENDING, {last_error: null});
+renderEtfShareChart(PENDING_NOERR);
+out.pendingNoErr = els["etf-share-status"].textContent;
 // 峰值落在最后一点：标签应翻到点左侧（右对齐），避免被画布右边界裁掉
 rec.texts = []; rec.placed = []; rec.arcs = 0;
 var DATA2 = Object.assign({}, DATA, {shares: DATA.shares.slice()});
@@ -925,6 +1053,15 @@ def test_real_render():
           and out["building1Strokes"] >= 1,
           "⑬ 回补中（已有部分数据）：曲线照画 + 状态行显示进度",
           out["building1Status"])
+    check(out["pendingStatus"].startswith("仍有 385 个工作日未补齐，稍后自动重试")
+          and "（最近失败：" in out["pendingStatus"]
+          and "ConnectionError" in out["pendingStatus"]
+          and "…）" in out["pendingStatus"]
+          and out["pendingDisplay"] == "block",
+          "⑬ 缺口待重试：状态行显示缺口数 + 最近失败原因（超长截断）",
+          out["pendingStatus"])
+    check(out["pendingNoErr"] == "仍有 385 个工作日未补齐，稍后自动重试",
+          "⑬ 无 last_error 时状态行回退为纯缺口文案", out["pendingNoErr"])
 
 
 AVAIL_HARNESS = r"""

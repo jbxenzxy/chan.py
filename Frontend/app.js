@@ -12027,7 +12027,11 @@
                         + "（首次约 2~3 分钟，曲线随回补逐步延长）";
                 } else if (data.pending > 0) {
                     status.style.display = "block";
-                    status.textContent = "仍有 " + data.pending + " 个工作日未补齐，稍后自动重试";
+                    // 缺失原因随接口返回（last_error）：区分网络 / 上游失败与服务器问题
+                    var why = data.last_error ? String(data.last_error) : "";
+                    if (why.length > 90) why = why.slice(0, 90) + "…";
+                    status.textContent = "仍有 " + data.pending + " 个工作日未补齐，稍后自动重试"
+                        + (why ? "（最近失败：" + why + "）" : "");
                 } else {
                     status.style.display = "none";
                     status.textContent = "";

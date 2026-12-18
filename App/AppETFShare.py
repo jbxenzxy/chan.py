@@ -79,8 +79,12 @@ _RECENT_DAYS = 7
 _RECHECK_SEC = 120.0
 # 出现过抓取失败后的重试冷却（秒）：避免断网时每次轮询都重打全量日期
 _RETRY_COOLDOWN_SEC = 30.0
-# 深交所历史规模接口：地址 / 单窗跨度（天）/ 尾部刷新天数 / 刷新最短间隔（秒）
+# 深交所历史规模接口：地址（HTTPS 主通道 + HTTP 降级通道）/ 单窗跨度（天）/
+# 尾部刷新天数 / 刷新最短间隔（秒）。本机网络到 szse.cn:443 偶发在 TLS 重协商
+# 阶段被对端断开（RemoteDisconnected，整站 HTTPS 都不可用），同域名 HTTP 仍正常，
+# 故 _sz_request 先 HTTPS、连接/TLS 层失败再降级 HTTP（公开披露数据、无凭据）。
 _SZ_URL = "https://www.szse.cn/api/report/ShowReport/data"
+_SZ_URL_HTTP = "http://www.szse.cn/api/report/ShowReport/data"
 _SZ_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -342,21 +346,34 @@ def _fetch_one(code: str, ymd: str):
 # ═══════════════════════════════════════════════════════════════════════
 
 def _sz_request(params: dict) -> dict:
-    """单次请求深交所基金规模 JSON，返回第一张表（metadata/data）。"""
+    """单次请求深交所基金规模 JSON，返回第一张表（metadata/data）。
+
+    HTTPS 与 HTTP 两个入口按序尝试：本机网络到 szse.cn:443 偶发在 TLS 重协商
+    阶段被对端断开（requests 报 RemoteDisconnected），此时降级到同域名 HTTP
+    入口（公开披露数据、无凭据，返回结构一致）。
+    """
     try:
         import requests
     except Exception as exc:
         raise DataFetchError(f"深交所 ETF 份额数据源依赖缺失（requests）: {exc}") from exc
-    try:
-        r = requests.get(_SZ_URL, params=params, headers=_SZ_HEADERS,
-                         timeout=_SZ_TIMEOUT)
-        r.raise_for_status()
-        data = r.json()
-    except Exception as exc:
-        raise DataFetchError(f"深交所 ETF 份额请求失败: {exc}") from exc
-    if not (isinstance(data, list) and data and isinstance(data[0], dict)):
-        raise DataFetchError("深交所 ETF 份额返回结构异常")
-    return data[0]
+    errors = []
+    for url in (_SZ_URL, _SZ_URL_HTTP):
+        scheme = url.split("://", 1)[0]
+        headers = dict(_SZ_HEADERS)
+        headers["Referer"] = scheme + _SZ_HEADERS["Referer"][len("https"):]
+        try:
+            r = requests.get(url, params=params, headers=headers,
+                             timeout=_SZ_TIMEOUT)
+            r.raise_for_status()
+            data = r.json()
+        except Exception as exc:
+            errors.append(f"{scheme} 通道 {type(exc).__name__}: {str(exc)[:120]}")
+            continue
+        if not (isinstance(data, list) and data and isinstance(data[0], dict)):
+            errors.append(f"{scheme} 通道返回结构异常")
+            continue
+        return data[0]
+    raise DataFetchError("深交所 ETF 份额请求失败（" + "；".join(errors) + "）")
 
 
 def _fetch_sz_window(code: str, start_iso: str, end_iso: str):
@@ -688,10 +705,11 @@ def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
       面板预置 510300 / 510330 / 510310 / 159919）；years 1~10。
     - 返回 {code, name, dates(斜杠 %Y/%m/%d), shares(亿份, 2 位小数),
       stats:{peak, peak_date, current, current_date, peak_ratio},
-      building, progress:{done, total}, pending}；数据源失败抛 DataFetchError，
-      参数非法抛 BadRequestError。
+      building, progress:{done, total}, pending, last_error}；数据源失败抛
+      DataFetchError，参数非法抛 BadRequestError。
     - 首次回补在后台进行：building=True 时返回已缓存部分与前端口径的进度；
-      pending 为补齐失败 / 仍待重查的缺失工作日数（0 = 已齐全）。
+      pending 为补齐失败 / 仍待重查的缺失工作日数（0 = 已齐全）；
+      last_error 为最近一次失败的原因（None = 无失败，供状态行定位网络 / 上游）。
     """
     code = (code or _FUND_CODE).strip()
     if not (len(code) == 6 and code.isdigit()):
@@ -775,6 +793,7 @@ def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
             "building": building,
             "progress": progress,
             "pending": pending,
+            "last_error": last_error,
         }
 
     peak_idx = max(range(len(shares_yi)), key=lambda i: shares_yi[i])
@@ -797,6 +816,7 @@ def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
         "building": building,
         "progress": progress,
         "pending": pending,
+        "last_error": last_error,
     }
     log.debug(f"[api] /api/etf-share/read 完成: {len(dates_iso)} 天 "
               f"building={building} 耗时 {time.time() - t0:.2f}s")
