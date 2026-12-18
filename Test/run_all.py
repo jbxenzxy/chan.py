@@ -271,6 +271,10 @@ COMPONENTS = [
      [sys.executable, os.path.join("Test", "test_app_margin.py")]),
     ("margin_panel_guard",
      [sys.executable, os.path.join("Test", "test_margin_panel.py")]),
+    # ETF份额面板（AppETFShare，akshare 上交所每日 ETF 份额 + 日频缓存 + 后台回补）：
+    #   后端回补/缓存/重查/失败路径/解析 + 前端按钮与面板契约 + node 真渲染
+    ("etf_share_panel_guard",
+     [sys.executable, os.path.join("Test", "test_etf_share_panel.py")]),
     # PE/PB Band（AppPEPB，eltdx 7615 估值序列 PE-TTM/PB-MRQ 日频 + 7709 不复权
     #   日线）：对齐/剔除/隐含分母/带线五等分/缓存/拒绝路径（指数·港股·非法参数）/
     #   口径钉（TTM 非盈利预测、adjust=None）/ 前端按钮与 PE-PB 切换契约 / 路由注册

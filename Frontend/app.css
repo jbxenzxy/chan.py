@@ -862,6 +862,24 @@
         }
         /* 剔除亏损/无价天数：红色 — 这是图上出现断点的唯一说明，必须显眼 */
         .pepb-drop { color: #e94560; font-weight: 600; }
+        /* ETF份额面板（Wind「区间基金流通份额变动趋势」同款白底）—— 版式沿用
+           .amo-panel，覆盖白底 / 红色基金名 / 深色正文，画布更高（300px）。
+           浮层位置与两融余额 / 盘后量能 / PE-BAND 互斥（见 toggleEtfSharePanel）。 */
+        .etf-panel { width: 600px; background: #ffffff; border-color: #d0d0d0; }
+        .etf-panel .amo-header { background: #ffffff; border-bottom: 1px solid #eeeeee; }
+        .etf-panel .amo-title { color: #333333; }
+        .etf-panel .etf-name { color: #e02020; font-size: 15px; font-weight: 700; margin-right: 10px; }
+        .etf-panel .etf-sub { color: #333333; font-size: 13px; font-weight: 600; }
+        .etf-panel .amo-close { color: #666666; }
+        .etf-panel .amo-close:hover { color: #e02020; }
+        .etf-panel .amo-stats { border-top: 1px solid #e6e6e6; }
+        .etf-panel .amo-label { color: #666666; }
+        .etf-panel .amo-value { color: #333333; }
+        .etf-panel .amo-value.shrink { color: #1a73e8; }
+        .etf-panel .amo-value.shrink.warn { color: #e02020; }
+        .etf-panel .amo-empty { color: #888888; }
+        #etf-share-chart { width: 100%; height: 300px; display: block; background: #ffffff; }
+        .etf-status { margin-top: 6px; color: #1a73e8; font-size: 11px; text-align: center; }
         /* 预测量能面板（左下角浮层）
            版式照「开盘红」App 截图 1:1 复刻：白底 / 蓝色标签条 / 绿色缩量 /
            0 轴蓝线 + 蓝色「昨日总量能」图例 / 绿色 y 轴刻度 / 底部注释。

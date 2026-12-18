@@ -48,6 +48,8 @@ EXPECTED_ROUTES = {
     ("GET", "/api/amo/read"),
     # 两融余额：全 A 股（沪深北三市）融资融券余额面板
     ("GET", "/api/margin/read"),
+    # ETF份额：上交所每日披露的 ETF 基金流通份额（日频缓存 + 后台回补）
+    ("GET", "/api/etf-share/read"),
     ("GET", "/api/stocks/{code}/analyze"),
     ("GET", "/api/stocks/{code}/red-range"),
     ("GET", "/api/stocks/{code}/read/annotation"),

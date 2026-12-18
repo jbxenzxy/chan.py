@@ -323,6 +323,15 @@ class _AppConfigBase:
         """
         return os.path.join(self.app_data_dir, "energy_ratio.json")
 
+    @property
+    def etf_share_cache_file(self) -> str:
+        """ETF 份额日频缓存文件（上交所每日披露，按交易日累积入库）。
+
+        五年日频约 1200+ 个工作日，每个统计日一次上交所查询（首次全量回补
+        实测约 2~3 分钟），故必须落盘复用；之后每次只补新增 / 缺失工作日。
+        """
+        return os.path.join(self.app_data_dir, "etf_share_cache.json")
+
     # ── TQ 凭据（本地文件 / 环境变量，不进缓存）────────────────────
     def load_tq_account(self) -> dict:
         """

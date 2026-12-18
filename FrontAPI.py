@@ -529,6 +529,31 @@ async def api_margin_read(
     return _json_response(result)
 
 
+# ── 路由 — ETF份额 ──────────────────────────────────────────────────
+
+@router.get("/api/etf-share/read")
+async def api_etf_share_read(
+    code: str = Query("510300"),
+    years: int = Query(5),
+):
+    """获取 ETF 基金流通份额日频序列（orch.call_etf_share）
+
+    数据源为上交所每日披露的 ETF 基金份额（akshare fund_etf_scale_sse，
+    逐交易日查询并落本地日频缓存）；默认 510300 沪深300ETF、近 5 年。
+    首次回补在后台线程进行，响应带 building/progress/pending，前端轮询补齐。
+    """
+    try:
+        result = await run_in_threadpool(orch.call_etf_share, code, years)
+    except AppError:
+        raise  # 领域异常：交给统一异常处理器
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"服务器内部错误: {exc}")
+    if "error" in result:
+        return _json_response(result, 400)
+    return _json_response(result)
+
+
 # ── 路由 — 市场量能 ──────────────────────────────────────────────────
 
 @router.get("/api/amo/read")

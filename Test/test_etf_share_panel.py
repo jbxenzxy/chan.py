@@ -1,0 +1,781 @@
+# -*- coding: utf-8 -*-
+"""
+「ETF份额」按钮 / 面板 / 后端（AppETFShare）契约护栏
+=====================================================================
+需求原文：在页面右上角「两融余额」按钮后增加「ETF份额」按钮，点击后按
+Wind「沪深300ETF 区间基金流通份额变动趋势」截图样式显示内容；数据源优先
+akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线。
+
+分层护栏（全部零网络）：
+  静态层：
+    ① 按钮位置 / 文案 / 内联事件 / 面板骨架 / CSS 白底版式
+    ② 前端组件区块 + 取数接口 + 四面板互斥 + 视口重取钩子
+    ③ 后端：akshare fund_etf_scale_sse / 路由 / AppOrch re-export / 路由基线
+    ④ phase6 window API 面登记（toggleEtfSharePanel / closeEtfSharePanel）
+  后端真行为（AppETFShare，mock _fetch_one + 临时目录缓存）：
+    ⑤ 后台回补：building/progress → 补齐后 dates/shares/stats 口径正确
+    ⑥ 缓存落盘 + 二次调用零重复请求（老日期不再打网络）
+    ⑦ 近 7 天 no_data 120s 内不重查；超时后自动重查（当日披露补齐路径）
+    ⑧ 全失败路径：不进 no_data、series 为空时抛 DataFetchError + 冷却不重打
+    ⑨ 参数校验：非法代码 / 深市代码 / years 越界 → BadRequestError
+    ⑩ akshare 返回解析：命中 / 未命中 / 空表 / KeyError 空 result / 网络异常
+    ⑪ 缓存配置：AppConfig.etf_share_cache_file 落在 app_data_dir
+  前端真渲染（node 抽真函数 + canvas/DOM 桩）：
+    ⑫ 统计栏 + 左右「百万份」刻度 + 日期轴 + 图例 + 脏字段不上屏
+    ⑬ 空态 / 回补中态 / 状态行进度文案
+    ⑭ 按钮可用性：syncDataBtnState 唯一写入点 + 股票日K 可用 / 期货与非日K 灰化
+
+运行：python Test/test_etf_share_panel.py
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+from datetime import date, timedelta
+
+TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(TEST_DIR)
+sys.path.insert(0, REPO_ROOT)
+FRONTEND = os.path.join(REPO_ROOT, "Frontend")
+APP_JS = os.path.join(FRONTEND, "app.js")
+APP_HTML = os.path.join(FRONTEND, "app.html")
+APP_CSS = os.path.join(FRONTEND, "app.css")
+
+_FAILURES = []
+
+
+def check(cond, desc, extra=""):
+    if cond:
+        print(f"  [OK] {desc}")
+    else:
+        print(f"  [FAIL] {desc} {extra}")
+        _FAILURES.append(desc)
+
+
+def read(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read().replace("\r\n", "\n")
+
+
+def _extract_fn(src, name):
+    m = re.search(r"^\s{8}function\s+" + re.escape(name) + r"\s*\(", src, re.M)
+    if not m:
+        return None
+    brace = src.find("{", m.end())
+    if brace < 0:
+        return None
+    depth = 0
+    for i in range(brace, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[m.start():i + 1]
+    return None
+
+
+def _extract_win_fn(src, name):
+    m = re.search(r"^\s*window\." + re.escape(name)
+                  + r"\s*=\s*function\s*\(", src, re.M)
+    if not m:
+        return None
+    brace = src.find("{", m.end())
+    if brace < 0:
+        return None
+    depth = 0
+    for i in range(brace, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[m.start():i + 1]
+    return None
+
+
+# ── 静态层 ────────────────────────────────────────────────────────────
+
+def test_static():
+    html = read(APP_HTML)
+    css = read(APP_CSS)
+    js = read(APP_JS)
+    api = read(os.path.join(REPO_ROOT, "FrontAPI.py"))
+    orch = read(os.path.join(REPO_ROOT, "App", "AppOrch.py"))
+    core = read(os.path.join(REPO_ROOT, "App", "AppETFShare.py"))
+    guards = read(os.path.join(TEST_DIR, "test_phase6_guards.py"))
+    snap = read(os.path.join(TEST_DIR, "snapshots", "phase3_routes.json"))
+
+    i_margin = html.find('id="btn-margin"')
+    i_etf = html.find('id="btn-etf-share"')
+    i_pepb = html.find('id="btn-pepb"')
+    check(i_margin >= 0 and i_etf > i_margin and i_etf < i_pepb,
+          "① ETF份额按钮在「两融余额」之后（盘中量能→盘后量能→两融余额→ETF份额→PE/PB BAND）",
+          f"margin={i_margin} etf={i_etf} pepb={i_pepb}")
+    check('onclick="toggleEtfSharePanel()"' in html
+          and ">ETF份额</button>" in html,
+          "① 按钮文案与内联事件", html[i_etf:i_etf + 220])
+    check('id="etf-share-panel"' in html and 'id="etf-share-chart"' in html
+          and all(f'id="etf-share-{k}"' in html
+                  for k in ("name", "peak", "current", "shrink", "empty", "status", "stats")),
+          "① 面板骨架：canvas + 基金名 + 三格统计 + 空态 + 进度行齐全")
+    check('onclick="closeEtfSharePanel()"' in html,
+          "① 面板关闭键绑定 closeEtfSharePanel()")
+    check("区间基金流通份额变动趋势" in html,
+          "① 面板标题含 Wind 趋势说明文案")
+    check(".etf-panel" in css and "#etf-share-chart" in css
+          and ".etf-panel .etf-name" in css,
+          "① CSS：白底 ETF 面板 + 300px 画布 + 红色基金名")
+
+    check("[COMPONENT] EtfSharePanel" in js, "② 组件区块 EtfSharePanel 在位")
+    for fn in ("loadEtfShareData", "renderEtfShareChart", "fmtEtfYi",
+               "fmtEtfMillions", "fmtEtfAxisDate"):
+        check(f"function {fn}(" in js, f"② 函数 {fn} 在位")
+    check('fetch("/api/etf-share/read")' in js,
+          "② 取数走 /api/etf-share/read")
+    toggle = _extract_win_fn(js, "toggleEtfSharePanel") or ""
+    check("btn.disabled" in toggle, "② toggleEtfSharePanel 带灰化守卫")
+    check(all(w in toggle for w in ("closeAmoPanel()", "closeMarginPanel()",
+                                    "closePepbPanel()", "loadEtfShareData()")),
+          "② 打开 ETF份额时关掉其余三块浮层（四者互斥）")
+    close_fn = _extract_win_fn(js, "closeEtfSharePanel") or ""
+    check("clearTimeout" in close_fn and "classList.remove" in close_fn,
+          "② 关闭面板即停轮询并隐藏")
+    for win, name in (("toggleAmoPanel", "Amo"), ("toggleMarginPanel", "Margin"),
+                      ("togglePepbPanel", "Pepb")):
+        body = _extract_win_fn(js, win) or ""
+        check("closeEtfSharePanel" in body,
+              f"② 打开 {name} 面板时同时关闭 ETF份额（互斥）")
+    refresh = _extract_fn(js, "refreshOpenDataPanels") or ""
+    check('"etf-share-panel"' in refresh and "loadEtfShareData()" in refresh,
+          "② 切图后按需重取打开着的 ETF份额面板")
+    sync_fn = _extract_fn(js, "syncDataBtnState") or ""
+    check(sync_fn.count('"btn-etf-share"') == 1,
+          "② syncDataBtnState 是 btn-etf-share 的唯一写入点（恰 1 次）")
+    check("closeEtfSharePanel" in sync_fn,
+          "② 按钮变灰时面板立即关闭")
+    avail_fn = _extract_fn(js, "dataBtnAvailability") or ""
+    check(avail_fn != "" and "symbol" not in avail_fn,
+          "② 可用性判据仍不认标的（个股 / 指数 / ETF 一视同仁）")
+
+    check('@router.get("/api/etf-share/read")' in api
+          and "orch.call_etf_share" in api
+          and "async def api_etf_share_read" in api,
+          "③ REST 路由 /api/etf-share/read → orch.call_etf_share")
+    check("from App.AppETFShare import call_etf_share" in orch
+          and '"call_etf_share"' in orch,
+          "③ AppOrch re-export call_etf_share")
+    check("fund_etf_scale_sse" in core,
+          "③ 数据源走上交所每日披露（akshare fund_etf_scale_sse）")
+    check("os.replace" in core and "_CACHE_VERSION" in core,
+          "③ 日频缓存版本号 + 原子落盘")
+    check("/api/etf-share/read" in snap,
+          "③ 路由基线快照（phase3_routes.json）已登记新路由")
+    check('"toggleEtfSharePanel"' in guards and '"closeEtfSharePanel"' in guards,
+          "④ phase6 window API 面已登记两个内联事件桥")
+
+
+# ── 后端真行为（零网络：mock _fetch_one + 临时目录缓存）───────────────
+
+_ORIG_FETCH_ONE = None
+
+
+def _fresh_backend(cache_path):
+    from App import AppETFShare as E
+    global _ORIG_FETCH_ONE
+    if _ORIG_FETCH_ONE is None:
+        _ORIG_FETCH_ONE = E._fetch_one
+    E._CACHE = None
+    E._fetch_one = _ORIG_FETCH_ONE
+    E._STATE.update({
+        "building": False, "code": None, "done": 0, "total": 0,
+        "last_error": None, "last_fail_ts": 0.0, "started_ts": 0.0,
+    })
+    E._cache_file = lambda: cache_path
+    return E
+
+
+def _wait_idle(E, timeout=10.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with E._LOCK:
+            if not E._STATE["building"]:
+                return True
+        time.sleep(0.01)
+    return False
+
+
+def test_backend_build_and_cache():
+    from App.AppErrors import DataFetchError  # noqa: F401 —— 确认依赖可导入
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        E = _fresh_backend(cache_path)
+        today = date.today()
+        weekdays = E._weekdays(E._shift_years(today, 5).isoformat(), today.isoformat())
+        holiday = today - timedelta(days=60)
+        while holiday.weekday() >= 5:
+            holiday -= timedelta(days=1)
+        holiday_iso = holiday.isoformat()
+        expected_iso = [d for d in weekdays if d != holiday_iso]
+        # 防万一：60 天前必在窗口内
+        check(holiday_iso in weekdays, "⑤ 样例节假日落在 5 年窗口内", holiday_iso)
+
+        gate = threading.Event()
+        calls = []
+
+        def fake_fetch(code, ymd):
+            calls.append(ymd)
+            gate.wait(10)
+            if ymd == holiday_iso:
+                return ymd, None, ""
+            val = 100.0 + (date.fromisoformat(ymd).toordinal() % 500) / 10.0
+            return ymd, round(val, 4), "沪深300ETF"
+
+        E._fetch_one = fake_fetch
+        first = E.call_etf_share("510300", 5)
+        check(first["building"] is True
+              and first["progress"]["total"] == len(weekdays),
+              "⑤ 首次调用立即返回 building=True 且给出回补总数",
+              str(first["progress"]))
+        check(first["dates"] == [] and first["shares"] == []
+              and first["pending"] == 0,
+              "⑤ 回补未开始时返回空序列（不阻塞请求）")
+        gate.set()
+        check(_wait_idle(E), "⑤ 后台回补在超时内结束")
+
+        second = E.call_etf_share("510300", 5)
+        check(second["building"] is False and second["pending"] == 0
+              and second["progress"]["done"] == len(weekdays)
+              and second["progress"]["total"] == len(weekdays),
+              "⑤ 补齐后 building=False / pending=0 / progress 完成",
+              str(second["progress"]))
+        want_dates = [d.replace("-", "/") for d in expected_iso]
+        check(second["dates"] == want_dates,
+              "⑤ dates 为斜杠格式、升序、仅含披露日（节假日除外）",
+              f"got={len(second['dates'])} want={len(want_dates)}")
+        check(len(second["shares"]) == len(want_dates)
+              and all(abs(s - round(s, 2)) < 1e-9 for s in second["shares"]),
+              "⑤ shares 与 dates 等长且保留 2 位小数（亿份）")
+        shares = second["shares"]
+        stats = second["stats"]
+        peak_i = max(range(len(shares)), key=lambda i: shares[i])
+        check(stats["peak"] == shares[peak_i]
+              and stats["peak_date"] == want_dates[peak_i]
+              and stats["current"] == shares[-1]
+              and stats["current_date"] == want_dates[-1]
+              and stats["peak_ratio"] == round(shares[-1] / shares[peak_i] * 100.0, 2),
+              "⑤ stats 峰值/当前/缩至峰值 与序列同源同口径", str(stats))
+        check(second["name"] == "沪深300ETF" and second["code"] == "510300",
+              "⑤ 返回基金名与代码")
+        check(len(second["dates"]) == len(expected_iso)
+              and len(calls) == len(weekdays),
+              "⑤ 每个工作日恰好请求一次（含被判定无披露的节假日）",
+              f"calls={len(calls)} weekdays={len(weekdays)}")
+
+        # ⑥ 缓存落盘 + 二次调用零重复请求
+        check(os.path.exists(cache_path), "⑥ 日频缓存文件已落盘")
+        with open(cache_path, encoding="utf-8") as f:
+            cached = json.load(f)
+        check(cached.get("version") == 1
+              and set(cached["funds"]["510300"]["series"]) == set(expected_iso)
+              and set(cached["funds"]["510300"]["no_data"]) == {holiday_iso},
+              "⑥ 缓存内容：series=披露日 / no_data=无披露日（版本号 1）")
+        n_calls = len(calls)
+        third = E.call_etf_share("510300", 5)
+        check(len(calls) == n_calls,
+              "⑥ 二次调用不再请求任何老日期（零网络）", f"delta={len(calls) - n_calls}")
+        check(third["dates"] == want_dates and third["building"] is False,
+              "⑥ 二次调用直接命中缓存返回同一序列")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_recent_recheck():
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        E = _fresh_backend(cache_path)
+        calls = []
+
+        def fake_none(code, ymd):
+            calls.append(ymd)
+            return ymd, None, ""
+
+        E._fetch_one = fake_none
+        r1 = E.call_etf_share("510300", 1)
+        check(r1["building"] is True and r1["progress"]["total"] > 0,
+              "⑦ 首次调用进入后台回补（全无披露场景）", str(r1["progress"]))
+        check(_wait_idle(E), "⑦ 回补结束")
+        n1 = len(calls)
+        r2 = E.call_etf_share("510300", 1)
+        check(r2["building"] is False and len(calls) == n1,
+              "⑦ 近 7 天 no_data 在 120s 内不重查", f"delta={len(calls) - n1}")
+        check(r2["dates"] == [] and r2["shares"] == [] and r2["pending"] == 0,
+              "⑦ 全无数据且未到重查时间：空序列 + pending=0（不空转）",
+              str(r2["pending"]))
+        check("暂无 ETF 份额数据" not in json.dumps(r2, ensure_ascii=False),
+              "⑦ 后端只给结构化字段（空态文案由前端渲染）")
+
+        with E._LOCK:
+            fund = E._CACHE["funds"]["510300"]
+            recent = max(fund["no_data"])
+            fund["no_data"][recent] = "2020-01-01 00:00:00"
+        r3 = E.call_etf_share("510300", 1)
+        check(r3["building"] is True and r3["progress"]["total"] == 1,
+              "⑦ 超过 120s 的近期 no_data 触发自动重查（仅该日）",
+              str(r3["progress"]))
+        check(_wait_idle(E), "⑦ 重查结束")
+        check(len(calls) == n1 + 1 and calls[-1] == recent,
+              "⑦ 只重查了那一日", f"calls_delta={len(calls) - n1} last={calls[-1]}")
+        with E._LOCK:
+            ts = E._CACHE["funds"]["510300"]["no_data"][recent]
+        check(ts[:10] == date.today().isoformat(),
+              "⑦ 重查后时间戳刷新（重新进入 120s 静默期）", ts)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_failure_path():
+    from App.AppErrors import DataFetchError
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        E = _fresh_backend(cache_path)
+        calls = []
+
+        def boom(code, ymd):
+            calls.append(ymd)
+            raise DataFetchError("模拟上游失败")
+
+        E._fetch_one = boom
+        r1 = E.call_etf_share("510300", 1)
+        check(r1["building"] is True, "⑧ 首次调用仍进入后台回补")
+        check(_wait_idle(E), "⑧ 回补结束（全部失败）")
+        n_calls = len(calls)
+        raised = None
+        try:
+            E.call_etf_share("510300", 1)
+        except DataFetchError as exc:
+            raised = str(exc)
+        check(raised is not None and "模拟上游失败" in raised,
+              "⑧ 全失败且无缓存 → 抛 DataFetchError（透传上游原因）", str(raised))
+        check(len(calls) == n_calls,
+              "⑧ 冷却期内不重复打上游", f"delta={len(calls) - n_calls}")
+        with open(cache_path, encoding="utf-8") as f:
+            cached = json.load(f)
+        fund = cached["funds"]["510300"]
+        check(fund["series"] == {} and fund["no_data"] == {},
+              "⑧ 失败日期不写入 series / no_data（下次仍会重试）", str(fund)[:120])
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_bad_args():
+    from App.AppErrors import BadRequestError
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        E = _fresh_backend(cache_path)
+        orig_fetch = E._fetch_one
+
+        def no_fetch(code, ymd):
+            raise AssertionError("不应发起请求")
+
+        E._fetch_one = no_fetch
+        cases = [("159915", 5, "深市代码"), ("51030", 5, "非 6 位"),
+                 ("abcdef", 5, "非数字"), ("510300", 0, "years=0"),
+                 ("510300", 11, "years=11")]
+        for code, years, tag in cases:
+            raised = None
+            try:
+                E.call_etf_share(code, years)
+            except BadRequestError as exc:
+                raised = str(exc)
+            check(raised is not None, f"⑨ 参数校验：{tag} → BadRequestError", str(raised))
+    finally:
+        if "E" in locals():
+            E._fetch_one = orig_fetch
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_fetch_one_parsing():
+    import pandas as pd
+    from App.AppErrors import DataFetchError
+    from App import AppETFShare as E
+
+    orig = sys.modules.get("akshare")
+    fake = types.ModuleType("akshare")
+    sys.modules["akshare"] = fake
+    try:
+        seen_dates = []
+
+        def fake_sse(date):
+            seen_dates.append(date)
+            return pd.DataFrame({
+                "基金代码": ["510300", "510500"],
+                "基金简称": ["300ETF", "500ETF"],
+                "基金份额": [88829587700.0, 1.0e9],
+            })
+
+        fake.fund_etf_scale_sse = fake_sse
+        got = E._fetch_one("510300", "2025-12-31")
+        check(seen_dates == ["20251231"],
+              "⑩ akshare 入参为紧凑格式 YYYYMMDD（ISO 日期必须转换，否则 STAT_DATE 非法返回空表）",
+              str(seen_dates))
+        check(got[0] == "2025-12-31" and abs(got[1] - 888.2959) < 1e-4
+              and got[2] == "沪深300ETF",
+              "⑩ 命中：份→亿份换算（8882958.77 万份 → 888.2959 亿份）+ 名称",
+              str(got))
+        check(E._fetch_one("510999", "20251231")[1] is None,
+              "⑩ 未命中该基金 → None（记 no_data）")
+
+        fake.fund_etf_scale_sse = lambda date: pd.DataFrame()
+        check(E._fetch_one("510300", "20251231")[1] is None,
+              "⑩ 空表 → None")
+
+        def raise_key(date):
+            raise KeyError("None of [Index(['序号', '基金代码'], dtype='str')] "
+                           "are in the [columns]")
+        fake.fund_etf_scale_sse = raise_key
+        check(E._fetch_one("510300", "20251231")[1] is None,
+              "⑩ 非交易日 KeyError(are in the [columns]) → 无披露而非失败")
+
+        def raise_key2(date):
+            raise KeyError("bogus")
+        fake.fund_etf_scale_sse = raise_key2
+        raised = None
+        try:
+            E._fetch_one("510300", "20251231")
+        except DataFetchError as exc:
+            raised = str(exc)
+        check(raised is not None, "⑩ 其它 KeyError → DataFetchError", str(raised))
+
+        def raise_net(date):
+            raise RuntimeError("connection reset")
+        fake.fund_etf_scale_sse = raise_net
+        raised = None
+        try:
+            E._fetch_one("510300", "20251231")
+        except DataFetchError as exc:
+            raised = str(exc)
+        check(raised is not None and "connection reset" in raised,
+              "⑩ 网络异常 → DataFetchError", str(raised))
+    finally:
+        if orig is not None:
+            sys.modules["akshare"] = orig
+        else:
+            sys.modules.pop("akshare", None)
+
+    # 依赖缺失：akshare 不可导入 → DataFetchError
+    orig = sys.modules.get("akshare")
+    sys.modules["akshare"] = None
+    try:
+        raised = None
+        try:
+            E._fetch_one("510300", "20251231")
+        except DataFetchError as exc:
+            raised = str(exc)
+        check(raised is not None, "⑩ akshare 缺失 → DataFetchError", str(raised))
+    finally:
+        if orig is not None:
+            sys.modules["akshare"] = orig
+        else:
+            sys.modules.pop("akshare", None)
+
+
+def test_cache_config():
+    from App.AppConfig import app_config
+    check(app_config.etf_share_cache_file
+          == os.path.join(app_config.app_data_dir, "etf_share_cache.json"),
+          "⑪ 缓存路径单一来源：AppConfig.etf_share_cache_file",
+          app_config.etf_share_cache_file)
+    from App import AppETFShare as E
+    check(E._shift_years(date(2024, 2, 29), 4) == date(2020, 2, 29)
+          and E._shift_years(date(2024, 2, 29), 5) == date(2019, 2, 28),
+          "⑪ 五年窗口日期回退：闰日 → 2 月 28 日")
+
+
+# ── 前端真渲染（node）───────────────────────────────────────────────
+
+RENDER_HARNESS = r"""
+var rec = {texts: [], fills: 0, strokes: 0, arcs: 0, rects: 0};
+var ctx = {
+    clearRect: function(){}, fillRect: function(){rec.rects++;}, beginPath: function(){},
+    moveTo: function(){}, lineTo: function(){}, closePath: function(){},
+    arc: function(){rec.arcs++;}, stroke: function(){rec.strokes++;},
+    fill: function(){rec.fills++;}, setLineDash: function(){},
+    createLinearGradient: function(){return {addColorStop: function(){}};},
+    fillText: function(t, x, y){rec.texts.push(String(t));}
+};
+function mk(id){
+    return { id: id, textContent: "", style: {}, width: 660, height: 300,
+        classList: { _s: {},
+            add: function(k){ this._s[k] = true; },
+            remove: function(k){ delete this._s[k]; },
+            toggle: function(k, f){ if (f === undefined) f = !this._s[k];
+                if (f) this._s[k] = true; else delete this._s[k]; },
+            contains: function(k){ return !!this._s[k]; } },
+        getContext: function(){ return ctx; } };
+}
+var ids = ["etf-share-chart", "etf-share-name", "etf-share-empty",
+           "etf-share-status", "etf-share-current", "etf-share-peak",
+           "etf-share-shrink"];
+var els = {};
+ids.forEach(function(i){ els[i] = mk(i); });
+var document = { getElementById: function(id){ return els[id] || null; } };
+%FUNCS%
+var DATA = %DATA%;
+renderEtfShareChart(DATA);
+var out = {
+    name: els["etf-share-name"].textContent,
+    current: els["etf-share-current"].textContent,
+    peak: els["etf-share-peak"].textContent,
+    shrink: els["etf-share-shrink"].textContent,
+    empty: els["etf-share-empty"].textContent,
+    emptyDisplay: els["etf-share-empty"].style.display,
+    status: els["etf-share-status"].textContent,
+    statusDisplay: els["etf-share-status"].style.display,
+    texts: rec.texts.slice(), strokes: rec.strokes, fills: rec.fills,
+    arcs: rec.arcs, rects: rec.rects
+};
+var EMPTY = {code: "510300", name: DATA.name, dates: [], shares: [],
+             stats: {}, building: false, progress: {done: 0, total: 0}, pending: 0};
+rec.texts = []; rec.strokes = 0; rec.fills = 0; rec.arcs = 0; rec.rects = 0;
+els["etf-share-empty"].style.display = "none";
+els["etf-share-status"].style.display = "none";
+renderEtfShareChart(EMPTY);
+out.empty2 = els["etf-share-empty"].textContent;
+out.empty2Display = els["etf-share-empty"].style.display;
+out.empty2Strokes = rec.strokes;
+var BUILDING0 = {code: "510300", name: "沪深300ETF", dates: [], shares: [],
+                 stats: {peak: null, current: null, peak_ratio: null},
+                 building: true, progress: {done: 12, total: 1215}, pending: 0};
+rec.texts = []; els["etf-share-empty"].style.display = "none";
+renderEtfShareChart(BUILDING0);
+out.building0 = els["etf-share-empty"].textContent;
+out.building0Status = els["etf-share-status"].textContent;
+var BUILDING1 = Object.assign({}, DATA, {building: true,
+                 progress: {done: 600, total: 1215}, pending: 0});
+rec.texts = []; rec.strokes = 0;
+renderEtfShareChart(BUILDING1);
+out.building1Status = els["etf-share-status"].textContent;
+out.building1Strokes = rec.strokes;
+console.log(JSON.stringify(out));
+"""
+
+
+def _run_node(harness, funcs, payload):
+    node = shutil.which("node")
+    if not node:
+        return None, "node 不在位（真渲染层必须实跑，不降级 SKIP）"
+    src = read(APP_JS)
+    bodies = []
+    for name in funcs:
+        body = _extract_fn(src, name)
+        if body is None:
+            return None, f"抽不到真函数 {name}"
+        bodies.append(body)
+    code = (harness.replace("%FUNCS%", "\n".join(bodies))
+            .replace("%DATA%", json.dumps(payload, ensure_ascii=False)))
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_panel_")
+    jf = os.path.join(tmpdir, "harness.js")
+    try:
+        with open(jf, "w", encoding="utf-8") as f:
+            f.write(code)
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            return None, (proc.stderr or proc.stdout)[:300]
+        return json.loads(proc.stdout.strip().splitlines()[-1]), None
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_real_render():
+    dates = ["2021/12/20", "2022/06/24", "2022/12/21", "2023/06/27",
+             "2023/12/22", "2024/06/28", "2024/12/26", "2025/07/02",
+             "2025/12/29", "2026/12/17"]
+    shares = [105.33, 200.5, 180.0, 300.25, 450.8, 700.4, 888.3,
+              850.0, 750.6, 607.22]
+    ratio = round(607.22 / 888.3 * 100.0, 2)
+    dirty = {
+        "code": "510300", "name": "沪深300ETF",
+        "dates": dates, "shares": shares,
+        "stats": {"peak": 888.3, "peak_date": "2024/12/26",
+                  "current": 607.22, "current_date": "2026/12/17",
+                  "peak_ratio": ratio},
+        "building": False, "progress": {"done": 0, "total": 0}, "pending": 0,
+        "balances": [999999], "RZYE": 777777,
+        "amounts": [888888], "financing_balance": 666666,
+    }
+    out, err = _run_node(RENDER_HARNESS,
+                         ("fmtEtfYi", "fmtEtfMillions", "fmtEtfAxisDate",
+                          "renderEtfShareChart"),
+                         dirty)
+    if err:
+        check(False, "⑫ node 真渲染 harness 执行失败", err)
+        return
+    check(out["name"] == "沪深300ETF", "⑫ 基金名上屏", out["name"])
+    check(out["peak"] == "888.30 亿份" and out["current"] == "607.22 亿份",
+          "⑫ 峰值/当前份额按亿份显示", f"{out['peak']} / {out['current']}")
+    check(out["shrink"] == f"{ratio}%", "⑫ 缩至峰值占比与 stats 同源", out["shrink"])
+    texts = out["texts"]
+    check(texts.count("百万份") == 2,
+          "⑫ 左右纵轴均标注「百万份」（Wind 同款）", str(texts[:10]))
+    check("100,000" in texts and texts.count("0") >= 2
+          and "20,000" in texts and "80,000" in texts,
+          "⑫ 纵轴刻度从 0 起、千分位、约 5 格（888.3 亿份 → 顶格 100,000 百万份）",
+          str(texts))
+    date_labels = [t for t in texts if re.match(r"^\d{2}-\d{2}-\d{2}$", t)]
+    check(len(date_labels) == 8 and date_labels[0] == "21-12-20"
+          and date_labels[-1] == "26-12-17" and "22-06-24" in date_labels,
+          "⑫ 日期轴 8 个等距标签、YY-MM-DD 格式",
+          str(date_labels))
+    check("流通份额" in texts, "⑫ 图例「流通份额」在位")
+    check(out["strokes"] >= 1 and out["fills"] >= 1 and out["arcs"] == 1,
+          "⑫ 画布画出面积 + 折线 + 图例圆点",
+          f"strokes={out['strokes']} fills={out['fills']} arcs={out['arcs']}")
+    joined = " ".join([out["peak"], out["current"], out["shrink"],
+                       out["empty"], out["status"]] + texts)
+    check(all(w not in joined for w in ("999999", "888888", "777777",
+                                        "666666", "balances", "RZYE",
+                                        "amounts", "financing_balance")),
+          "⑫ 脏字段（其它面板数据）一个都不上屏", joined[:160])
+    check(out["empty2"] == "暂无 ETF 份额数据"
+          and out["empty2Display"] == "block" and out["empty2Strokes"] == 0,
+          "⑬ 空序列 → 空态文案且不画曲线", str(out["empty2"]))
+    check("正在回补 沪深300ETF" in out["building0"]
+          and "12 / 1215" in out["building0"]
+          and "12 / 1215" in out["building0Status"]
+          and "回补历史日频份额" in out["building0Status"],
+          "⑬ 回补中（无数据）：空态与状态行均显示回补进度",
+          f"{out['building0']} | {out['building0Status']}")
+    check("600 / 1215" in out["building1Status"]
+          and out["building1Strokes"] >= 1,
+          "⑬ 回补中（已有部分数据）：曲线照画 + 状态行显示进度",
+          out["building1Status"])
+
+
+AVAIL_HARNESS = r"""
+var SC = %SCENARIOS%;
+function mkBtn(id){ return {id: id, disabled: false, title: ""}; }
+var els = {
+    "btn-scan": mkBtn("btn-scan"), "btn-amo": mkBtn("btn-amo"),
+    "btn-margin": mkBtn("btn-margin"), "btn-etf-share": mkBtn("btn-etf-share")
+};
+var document = { getElementById: function(id){ return els[id] || null; } };
+var chartData = null, currentFreq = null, _scanRunning = false;
+var closedEtf = 0;
+function closeAmoPanel(){}
+function closeMarginPanel(){}
+function closeEtfSharePanel(){ closedEtf++; }
+%FUNCS%
+var out = [];
+SC.forEach(function(s){
+    chartData = s.chartData; currentFreq = s.freq; _scanRunning = false;
+    els["btn-etf-share"].disabled = false;
+    els["btn-etf-share"].title = "";
+    closedEtf = 0;
+    syncDataBtnState(s.futures);
+    out.push({tag: s.tag, disabled: els["btn-etf-share"].disabled,
+              title: els["btn-etf-share"].title, closedEtf: closedEtf});
+});
+console.log(JSON.stringify(out));
+"""
+
+
+def test_availability():
+    def cd(sym, market=None):
+        meta = {"symbol": sym}
+        if market:
+            meta["market"] = market
+        return {"meta": meta, "klines": [{"date": "2026-12-18"}]}
+
+    scenarios = [
+        {"tag": "stock_d", "freq": "d", "futures": False,
+         "chartData": cd("sh600519")},
+        {"tag": "etf_d", "freq": "d", "futures": False,
+         "chartData": cd("sh510300")},
+        {"tag": "stock_30m", "freq": "30m", "futures": False,
+         "chartData": cd("sh600519")},
+        {"tag": "fut_1m", "freq": "1m", "futures": True,
+         "chartData": cd("IF2312", "futures")},
+        {"tag": "no_chart", "freq": "d", "futures": False, "chartData": None},
+    ]
+    # payload 走 SCENARIOS 占位（不能用 _run_node 的 %DATA% 替换）
+    node = shutil.which("node")
+    if not node:
+        check(False, "⑭ node 不在位")
+        return
+    src = read(APP_JS)
+    bodies = []
+    for name in ("dataBtnAvailability", "syncDataBtnState"):
+        body = _extract_fn(src, name)
+        if body is None:
+            check(False, f"⑭ 抽不到真函数 {name}")
+            return
+        bodies.append(body)
+    code = (AVAIL_HARNESS.replace("%FUNCS%", "\n".join(bodies))
+            .replace("%SCENARIOS%", json.dumps(scenarios, ensure_ascii=False)))
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_avail_")
+    jf = os.path.join(tmpdir, "avail.js")
+    try:
+        with open(jf, "w", encoding="utf-8") as f:
+            f.write(code)
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            check(False, "⑭ node 可用性 harness 执行失败",
+                  (proc.stderr or proc.stdout)[:300])
+            return
+        rows = {r["tag"]: r for r in json.loads(proc.stdout.strip().splitlines()[-1])}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    for tag in ("stock_d", "etf_d"):
+        r = rows[tag]
+        check(r["disabled"] is False
+              and "ETF份额（沪深300ETF 日频基金流通份额）" == r["title"]
+              and r["closedEtf"] == 0,
+              f"⑭ {tag}：股票日K 可用（指数 / ETF 一视同仁）、title 写口径",
+              str(r))
+    for tag in ("stock_30m", "fut_1m", "no_chart"):
+        r = rows[tag]
+        check(r["disabled"] is True
+              and r["title"] == "ETF份额（仅股票日K可用）"
+              and r["closedEtf"] == 1,
+              f"⑭ {tag}：灰化 + title 写原因 + 已开面板被关闭",
+              str(r))
+
+
+def main():
+    print("===== ETF份额面板 / 后端契约护栏 =====")
+    test_static()
+    test_backend_build_and_cache()
+    test_recent_recheck()
+    test_failure_path()
+    test_bad_args()
+    test_fetch_one_parsing()
+    test_cache_config()
+    test_real_render()
+    test_availability()
+    print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
+    if _FAILURES:
+        for f in _FAILURES:
+            print("  - " + f)
+        sys.exit(1)
+    print("===== 全部通过 =====")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

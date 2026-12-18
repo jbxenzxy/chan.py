@@ -54,6 +54,8 @@ from App.AppRefresh import (
     refresh_status, refresh_stock_names_async,
 )
 from App.AppMargin import call_margin
+# ETF份额（AppETFShare）：上交所每日披露的 ETF 基金流通份额（日频缓存 + 后台回补）
+from App.AppETFShare import call_etf_share
 from App.AppAMO import call_amo
 # 预测量能（AppEnergy）：盘中实时口径，走 eltdx 7709（与市场量能的本地日线口径不同源）
 from App.AppEnergy import call_energy
@@ -331,6 +333,8 @@ __all__ = [
     "get_index_belong", "refresh_status", "refresh_stock_names_async",
     # 两融余额（AppMargin）
     "call_margin",
+    # ETF份额（AppETFShare）
+    "call_etf_share",
     # 市场量能（AppAMO）
     "call_amo",
     # 预测量能（AppEnergy）

@@ -6350,6 +6350,14 @@
                 margin.title = av.panels ? "两融余额（全A股沪深北三市）"
                                          : "两融余额（仅股票日K可用）";
             }
+            // 「ETF份额」与盘后量能 / 两融余额同口径：只认「是否期货 + 当前周期」，
+            // 不认标的（面板默认展示 510300 沪深300ETF 的 5 年日频流通份额）。
+            var etfShare = document.getElementById("btn-etf-share");
+            if (etfShare) {
+                etfShare.disabled = !av.panels;
+                etfShare.title = av.panels ? "ETF份额（沪深300ETF 日频基金流通份额）"
+                                           : "ETF份额（仅股票日K可用）";
+            }
             // 「PE/PB BAND」的可用性：个股（A 股 / 港股）与 A 股指数都开（数据是
             // 日频估值序列，面板内可选 5Y / 10Y，默认 10Y，与当前 K 线周期无关）；
             // 港股指数灰化（恒生系没有任何日频估值源）。指数族群的差异（深证/国证/
@@ -6372,6 +6380,7 @@
                 // 灰化即关面板：否则面板会停在上一张图 / 上一个周期的视口区间
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
+                if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
             }
         }
 
@@ -10984,8 +10993,9 @@
             if (panel.classList.contains("show")) {
                 closeAmoPanel();
             } else {
-                // 与「两融余额」互斥：两个面板共用同一浮层位置
+                // 与「两融余额 / ETF份额」互斥：面板共用同一浮层位置
                 closeMarginPanel();
+                if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
                 panel.classList.add("show");
                 loadAmoData();
             }
@@ -11237,9 +11247,10 @@
                 closePepbPanel();
                 return;
             }
-            // 三块浮层在同一位置 → 打开这块先把另两块关掉
+            // 四块浮层在同一位置 → 打开这块先把另三块关掉
             if (typeof closeAmoPanel === "function") closeAmoPanel();
             if (typeof closeMarginPanel === "function") closeMarginPanel();
+            if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
             panel.classList.add("show");
             loadPepbData();
         };
@@ -11674,8 +11685,9 @@
             if (panel.classList.contains("show")) {
                 closeMarginPanel();
             } else {
-                // 与「市场量能」互斥：两个面板共用同一浮层位置
+                // 与「市场量能 / ETF份额」互斥：面板共用同一浮层位置
                 closeAmoPanel();
+                if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
                 panel.classList.add("show");
                 loadMarginData();
             }
@@ -11716,6 +11728,9 @@
             if (ap && ap.classList.contains("show")) loadAmoData();
             var mp = document.getElementById("margin-panel");
             if (mp && mp.classList.contains("show")) loadMarginData();
+            // ETF份额面板固定展示 5 年窗口（不随视口），切图后若开着就刷新一次
+            var ep = document.getElementById("etf-share-panel");
+            if (ep && ep.classList.contains("show")) loadEtfShareData();
             // PE/PB Band 面板跟着**标的**走（不是视口）：切股票后 meta.symbol 变了，
             // 缓存键也随之改变，这里直接重取即为新标的的数据。
             var pp = document.getElementById("pepb-panel");
@@ -11852,6 +11867,268 @@
             ctx.fillText(fmtAxisDate(dates[midIdx]), x(midIdx), H - 8);
             ctx.textAlign = "right";
             ctx.fillText(fmtAxisDate(dates[lastIdx]), W - padR, H - 8);
+            ctx.textAlign = "left";
+        }
+
+
+// ══════════════════════════════════════════════════════════════════
+        // [COMPONENT] EtfSharePanel —— ETF份额面板（右上角「ETF份额」按钮）
+        // 数据源：上交所每日披露的 ETF 基金份额（akshare fund_etf_scale_sse；
+        // 后端 App/AppETFShare.py 逐交易日查询并落本地日频缓存）。默认展示
+        // 510300 沪深300ETF 近 5 年日频流通份额，版式照 Wind「区间基金流通份额
+        // 变动趋势」：白底、蓝色折线 + 浅蓝面积、左右纵轴「百万份」、
+        // 底部日期轴与图例、头部红色基金名 + 趋势说明。
+        // 与两融余额 / 盘后量能 / PE-BAND 互斥（同一浮层位置）；按钮能否点由
+        // syncDataBtnState() 按 av.panels（股票日K）决定。
+        // 首次全量回补约 2~3 分钟：后端立即返回已缓存部分 + building/progress，
+        // 本面板轮询直到补齐（building=false 且 pending=0 才停）。
+// ══════════════════════════════════════════════════════════════════
+
+        var _etfShareTimer = null;
+
+        window.toggleEtfSharePanel = function() {
+            var btn = document.getElementById("btn-etf-share");
+            if (btn && btn.disabled) return;   // 灰化态（期货页 / 非日K）不许开
+            var panel = document.getElementById("etf-share-panel");
+            if (!panel) return;
+            if (panel.classList.contains("show")) {
+                closeEtfSharePanel();
+            } else {
+                // 与其余三块浮层互斥（同一浮层位置）
+                if (typeof closeAmoPanel === "function") closeAmoPanel();
+                if (typeof closeMarginPanel === "function") closeMarginPanel();
+                if (typeof closePepbPanel === "function") closePepbPanel();
+                panel.classList.add("show");
+                loadEtfShareData();
+            }
+        };
+
+        window.closeEtfSharePanel = function() {
+            if (_etfShareTimer) { clearTimeout(_etfShareTimer); _etfShareTimer = null; }
+            var panel = document.getElementById("etf-share-panel");
+            if (panel) panel.classList.remove("show");
+        };
+
+        // 打开面板后点击面板之外区域 → 自动关闭面板并停止轮询
+        document.addEventListener("mousedown", function(e) {
+            var panel = document.getElementById("etf-share-panel");
+            if (!panel || !panel.classList.contains("show")) return;
+            // 点击面板内部 或「ETF份额」按钮本身（避免与按钮 toggle 抢）→ 不关闭
+            if (panel.contains(e.target)) return;
+            var btn = document.getElementById("btn-etf-share");
+            if (btn && btn.contains(e.target)) return;
+            closeEtfSharePanel();
+        });
+
+        function loadEtfShareData() {
+            if (_etfShareTimer) { clearTimeout(_etfShareTimer); _etfShareTimer = null; }
+            fetch("/api/etf-share/read")
+                .then(function(resp) {
+                    if (!resp.ok) return resp.json().then(function(e) { throw new Error(e.detail || e.error || "查询失败"); });
+                    return resp.json();
+                })
+                .then(function(data) {
+                    renderEtfShareChart(data);
+                    var panel = document.getElementById("etf-share-panel");
+                    if (!panel || !panel.classList.contains("show")) return;
+                    // 后台回补中每 2s 刷新一次（曲线逐步延长）；仅剩失败待重试
+                    // （pending>0）时放缓到 6s，等后端冷却后自动补上；都齐了停止轮询。
+                    if (data.building) {
+                        _etfShareTimer = setTimeout(loadEtfShareData, 2000);
+                    } else if (data.pending > 0) {
+                        _etfShareTimer = setTimeout(loadEtfShareData, 6000);
+                    }
+                })
+                .catch(function(err) {
+                    var empty = document.getElementById("etf-share-empty");
+                    var canvas = document.getElementById("etf-share-chart");
+                    var status = document.getElementById("etf-share-status");
+                    if (empty) { empty.style.display = "block"; empty.textContent = "加载失败: " + err.message; }
+                    if (status) status.style.display = "none";
+                    if (canvas) { var ctx = canvas.getContext("2d"); ctx.clearRect(0, 0, canvas.width, canvas.height); }
+                });
+        }
+
+        function fmtEtfYi(v) {
+            // 份额友好显示：后端单位为「亿份」
+            if (v == null) return "--";
+            var a = Number(v);
+            if (!isFinite(a)) return "--";
+            return a.toFixed(2) + " 亿份";
+        }
+
+        function fmtEtfMillions(v) {
+            // 纵轴单位「百万份」：1 亿份 = 100 百万份，千分位整数（Wind 刻度口径）
+            var n = Math.round(Number(v) * 100);
+            return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+        }
+
+        function fmtEtfAxisDate(d) {
+            // 全站日期契约 %Y/%m/%d → Wind 横轴口径 YY-MM-DD
+            return d && d.length >= 10 ? d.slice(2).replace(/\//g, "-") : d;
+        }
+
+        function renderEtfShareChart(data) {
+            var canvas = document.getElementById("etf-share-chart");
+            var empty = document.getElementById("etf-share-empty");
+            var status = document.getElementById("etf-share-status");
+            if (!canvas) return;
+            var ctx = canvas.getContext("2d");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            var nameEl = document.getElementById("etf-share-name");
+            if (nameEl && data.name) nameEl.textContent = data.name;
+
+            var dates = data.dates || [];
+            var shares = data.shares || [];
+            var stats = data.stats || {};
+            var building = !!data.building;
+            var pr = data.progress || {};
+
+            // 统计栏（与两融余额同版式：峰值 / 当前 / 缩至峰值）
+            document.getElementById("etf-share-current").textContent = fmtEtfYi(stats.current);
+            document.getElementById("etf-share-peak").textContent = fmtEtfYi(stats.peak);
+            var shrinkEl = document.getElementById("etf-share-shrink");
+            if (stats.peak_ratio != null) {
+                shrinkEl.textContent = stats.peak_ratio + "%";
+                shrinkEl.classList.add("shrink");
+                shrinkEl.classList.toggle("warn", stats.peak_ratio <= 50);
+            } else {
+                shrinkEl.textContent = "--";
+                shrinkEl.classList.remove("shrink", "warn");
+            }
+
+            // 状态行：后台回补进度 / 补齐失败待重试
+            if (status) {
+                if (building) {
+                    status.style.display = "block";
+                    status.textContent = "正在回补历史日频份额 " + (pr.done || 0) + " / " + (pr.total || 0)
+                        + "（首次约 2~3 分钟，曲线随回补逐步延长）";
+                } else if (data.pending > 0) {
+                    status.style.display = "block";
+                    status.textContent = "仍有 " + data.pending + " 个工作日未补齐，稍后自动重试";
+                } else {
+                    status.style.display = "none";
+                    status.textContent = "";
+                }
+            }
+
+            if (!dates.length) {
+                if (empty) {
+                    empty.style.display = "block";
+                    empty.textContent = building
+                        ? "正在回补 " + (data.name || "ETF") + " 近 5 年日频流通份额 …（"
+                          + (pr.done || 0) + " / " + (pr.total || 0) + "）"
+                        : "暂无 ETF 份额数据";
+                }
+                return;
+            }
+            if (empty) { empty.style.display = "none"; empty.textContent = ""; }
+
+            var W = canvas.width, H = canvas.height;
+            var padL = 62, padR = 62, padT = 30, padB = 46;
+            var plotW = W - padL - padR;
+            var plotH = H - padT - padB;
+
+            // 纵轴从 0 起（Wind 同款），步长取 1 / 2 / 2.5 / 5 × 10^k，约 5~6 格
+            // （按 6 格取步长：1010.81 亿份 → 顶格 120,000 百万份 / 步长 20,000，
+            //   与 Wind 截图的 0~120,000 刻度一致）
+            var maxS = Math.max.apply(null, shares);
+            var top = maxS * 1.05;
+            if (!(top > 0)) top = 1;
+            var rough = top / 6;
+            var mag = Math.pow(10, Math.floor(Math.log(rough) / Math.LN10));
+            var norm = rough / mag;
+            var step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * mag;
+            var yMax = Math.ceil(top / step) * step;
+            var nTicks = Math.round(yMax / step);
+            if (!(nTicks >= 1)) { nTicks = 5; yMax = step * 5; }
+
+            function xOf(i) { return padL + (dates.length === 1 ? plotW / 2 : (i / (dates.length - 1)) * plotW); }
+            function yOf(v) { return padT + (1 - v / yMax) * plotH; }
+
+            // 画布底色（白，与面板同色）
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, W, H);
+
+            // 网格线（浅灰虚线 + 左右小刻度方块）+ 左右两侧「百万份」刻度
+            ctx.font = "11px sans-serif";
+            for (var g = 0; g <= nTicks; g++) {
+                var val = g * step;
+                var gy = padT + (1 - val / yMax) * plotH;
+                ctx.strokeStyle = "#d9d9d9";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([2, 3]);
+                ctx.beginPath();
+                ctx.moveTo(padL, gy);
+                ctx.lineTo(W - padR, gy);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#666666";
+                ctx.textAlign = "right";
+                ctx.fillText(fmtEtfMillions(val), padL - 8, gy + 4);
+                ctx.textAlign = "left";
+                ctx.fillText(fmtEtfMillions(val), W - padR + 8, gy + 4);
+                ctx.fillStyle = "#999999";
+                ctx.fillRect(padL - 3, gy - 2, 4, 4);
+                ctx.fillRect(W - padR - 1, gy - 2, 4, 4);
+            }
+            ctx.fillStyle = "#666666";
+            ctx.textAlign = "left";
+            ctx.fillText("百万份", padL - 34, padT - 12);
+            ctx.textAlign = "right";
+            ctx.fillText("百万份", W - padR + 34, padT - 12);
+
+            // 面积填充（浅蓝渐变）
+            ctx.beginPath();
+            ctx.moveTo(xOf(0), yOf(shares[0]));
+            for (var i = 1; i < shares.length; i++) ctx.lineTo(xOf(i), yOf(shares[i]));
+            ctx.lineTo(xOf(shares.length - 1), padT + plotH);
+            ctx.lineTo(xOf(0), padT + plotH);
+            ctx.closePath();
+            var grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+            grad.addColorStop(0, "rgba(120, 170, 225, 0.55)");
+            grad.addColorStop(1, "rgba(190, 215, 240, 0.35)");
+            ctx.fillStyle = grad;
+            ctx.fill();
+
+            // 曲线（蓝）
+            ctx.beginPath();
+            ctx.moveTo(xOf(0), yOf(shares[0]));
+            for (var j = 1; j < shares.length; j++) ctx.lineTo(xOf(j), yOf(shares[j]));
+            ctx.strokeStyle = "#2f7fd1";
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+
+            // 日期轴：约 8 个等距标签，首左对齐 / 尾右对齐避免被画布裁掉
+            ctx.fillStyle = "#666666";
+            ctx.font = "11px sans-serif";
+            var nLabels = Math.min(8, dates.length);
+            for (var k = 0; k < nLabels; k++) {
+                var idx = nLabels === 1 ? 0 : Math.round(k * (dates.length - 1) / (nLabels - 1));
+                var lx = xOf(idx);
+                if (k === 0) { ctx.textAlign = "left"; lx = padL; }
+                else if (k === nLabels - 1) { ctx.textAlign = "right"; lx = W - padR; }
+                else { ctx.textAlign = "center"; }
+                ctx.fillText(fmtEtfAxisDate(dates[idx]), lx, padT + plotH + 18);
+            }
+
+            // 图例：蓝线 + 圆点 +「流通份额」（底部居中，Wind 图例位置）
+            var lw = 22, ly = H - 12;
+            ctx.strokeStyle = "#2f7fd1";
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(W / 2 - 38, ly);
+            ctx.lineTo(W / 2 - 38 + lw, ly);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(W / 2 - 38 + lw / 2, ly, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = "#2f7fd1";
+            ctx.fill();
+            ctx.fillStyle = "#555555";
+            ctx.font = "12px sans-serif";
+            ctx.textAlign = "left";
+            ctx.fillText("流通份额", W / 2 - 38 + lw + 6, ly + 4);
             ctx.textAlign = "left";
         }
 

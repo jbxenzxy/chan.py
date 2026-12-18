@@ -4,6 +4,7 @@
  "GET /",
  "GET /api/amo/read",
  "GET /api/energy/read",
+ "GET /api/etf-share/read",
  "GET /api/futures/read/config",
  "GET /api/futures/read/status",
  "GET /api/futures/read/stream",
