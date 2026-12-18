@@ -6351,11 +6351,11 @@
                                          : "两融余额（仅股票日K可用）";
             }
             // 「ETF份额」与盘后量能 / 两融余额同口径：只认「是否期货 + 当前周期」，
-            // 不认标的（面板默认展示 510300 沪深300ETF 的 5 年日频流通份额）。
+            // 不认标的（面板默认展示 510300 沪深300 的 5 年日频流通份额）。
             var etfShare = document.getElementById("btn-etf-share");
             if (etfShare) {
                 etfShare.disabled = !av.panels;
-                etfShare.title = av.panels ? "ETF份额（沪深300ETF 日频基金流通份额）"
+                etfShare.title = av.panels ? "ETF份额（宽基ETF 近5年日频流通份额）"
                                            : "ETF份额（仅股票日K可用）";
             }
             // 「PE/PB BAND」的可用性：个股（A 股 / 港股）与 A 股指数都开（数据是
@@ -11874,12 +11874,14 @@
 // ══════════════════════════════════════════════════════════════════
         // [COMPONENT] EtfSharePanel —— ETF份额面板（右上角「ETF份额」按钮）
         // 数据源：上交所每日披露的 ETF 基金份额（akshare fund_etf_scale_sse）+
-        // 深交所「基金规模」历史接口（159919）；后端 App/AppETFShare.py 分别按
-        // 交易日 / 日期窗口回补并落本地日频缓存。面板顶部四个页签对应四只
-        // 沪深300ETF（510300 华泰柏瑞 / 510330 华夏 / 510310 易方达 / 159919 嘉实），
-        // 切换只改 _etfShareCode 并带 code 重取；默认 510300。版式照 Wind
+        // 深交所「基金规模」历史接口（1 开头代码）；后端 App/AppETFShare.py
+        // 分别按交易日 / 日期窗口回补并落本地日频缓存。标题栏是五个宽基指数的
+        // 单选（300 / 500 / 1000 / 科创50 / 创业板，原生 radio 同「扫描周期」
+        // 样式），选中指数后正文页签列出该指数下的 ETF（ETF_SHARE_GROUPS 一份
+        // 清单同时驱动单选与页签）；切指数默认选该组第一只，切基金只改
+        // _etfShareCode 并带 code 重取，默认 300 → 510300。版式照 Wind
         // 「区间基金流通份额变动趋势」：白底、蓝色折线 + 浅蓝面积、左右纵轴
-        // 「百万份」、底部日期轴与图例、头部红色基金名 + 趋势说明 + 峰值标注。
+        // 「百万份」、底部日期轴与图例、红字基金名 + 峰值标注。
         // 与两融余额 / 盘后量能 / PE-BAND 互斥（同一浮层位置）；按钮能否点由
         // syncDataBtnState() 按 av.panels（股票日K）决定。
         // 首次全量回补约 2~3 分钟（上交所逐日并发；深交所分窗并发约 1 分钟）：
@@ -11888,21 +11890,141 @@
 // ══════════════════════════════════════════════════════════════════
 
         var _etfShareTimer = null;
-        // 当前选中的 ETF（四只沪深300ETF：510300 华泰柏瑞 / 510330 华夏 /
-        // 510310 易方达 / 159919 嘉实）；页签切换只改这个值再重取
+        // 标的分组 SSOT：五个指数 → 该指数下的 ETF（code / 页签文案 / 悬停全称）。
+        // 后端 AppETFShare 接受任意 5/1 开头 ETF 代码；这里只决定面板给出哪些选项。
+        var ETF_SHARE_GROUPS = [
+            { key: "300", label: "300", funds: [
+                { code: "510300", label: "510300 华泰柏瑞", title: "华泰柏瑞沪深300ETF（510300）" },
+                { code: "510330", label: "510330 华夏", title: "华夏沪深300ETF（510330）" },
+                { code: "510310", label: "510310 易方达", title: "易方达沪深300ETF（510310）" },
+                { code: "159919", label: "159919 嘉实", title: "嘉实沪深300ETF（159919）" }
+            ] },
+            { key: "500", label: "500", funds: [
+                { code: "510500", label: "510500 南方", title: "南方中证500ETF（510500）" },
+                { code: "512500", label: "512500 华夏", title: "华夏中证500ETF（512500）" },
+                { code: "159922", label: "159922 嘉实", title: "嘉实中证500ETF（159922）" }
+            ] },
+            { key: "1000", label: "1000", funds: [
+                { code: "512100", label: "512100 南方", title: "南方中证1000ETF（512100）" },
+                { code: "560010", label: "560010 广发", title: "广发中证1000ETF（560010）" },
+                { code: "159845", label: "159845 华夏", title: "华夏中证1000ETF（159845）" },
+                { code: "159629", label: "159629 富国", title: "富国中证1000ETF（159629）" }
+            ] },
+            { key: "kc50", label: "科创50", funds: [
+                { code: "588000", label: "588000 华夏", title: "华夏上证科创板50ETF（588000）" },
+                { code: "588080", label: "588080 易方达", title: "易方达上证科创板50ETF（588080）" }
+            ] },
+            { key: "cyb", label: "创业板", funds: [
+                { code: "159915", label: "159915 易方达", title: "易方达创业板ETF（159915）" }
+            ] }
+        ];
+        // 当前选中的指数分组与 ETF；默认 300 → 510300（沪深300）
+        var _etfShareIndex = "300";
         var _etfShareCode = "510300";
 
-        window.switchEtfShareFund = function(code) {
+        function etfShareGroupByKey(key) {
+            for (var i = 0; i < ETF_SHARE_GROUPS.length; i++) {
+                if (ETF_SHARE_GROUPS[i].key === key) return ETF_SHARE_GROUPS[i];
+            }
+            return null;
+        }
+
+        function etfShareGroupOfFund(code) {
+            for (var i = 0; i < ETF_SHARE_GROUPS.length; i++) {
+                var g = ETF_SHARE_GROUPS[i];
+                for (var j = 0; j < g.funds.length; j++) {
+                    if (g.funds[j].code === code) return g;
+                }
+            }
+            return null;
+        }
+
+        // 指数单选 / ETF 页签的交互走容器事件委托（不挂 window 内联桥）：
+        //   · #etf-share-indices 的 change（input[name=etf-share-index]）→ 切指数
+        //   · #etf-share-tabs 的 click（最近的 button[data-code]）→ 切基金
+        var _etfShareNavBound = false;
+
+        function bindEtfShareNav() {
+            if (_etfShareNavBound) return;
+            var idxEl = document.getElementById("etf-share-indices");
+            var tabsEl = document.getElementById("etf-share-tabs");
+            if (!idxEl || !tabsEl) return;
+            idxEl.addEventListener("change", function(e) {
+                var t = e.target;
+                if (t && t.name === "etf-share-index") switchEtfShareIndex(t.value);
+            });
+            tabsEl.addEventListener("click", function(e) {
+                var t = e.target;
+                while (t && t !== tabsEl
+                       && !(t.getAttribute && t.getAttribute("data-code"))) {
+                    t = t.parentNode;
+                }
+                if (t && t !== tabsEl && t.getAttribute) {
+                    switchEtfShareFund(t.getAttribute("data-code"));
+                }
+            });
+            _etfShareNavBound = true;
+        }
+
+        // 渲染标题栏指数单选（原生 radio，同扫描周期样式）+ 正文该指数的 ETF 页签。
+        function renderEtfShareNav() {
+            bindEtfShareNav();
+            var idxEl = document.getElementById("etf-share-indices");
+            if (idxEl) {
+                var rh = "";
+                for (var i = 0; i < ETF_SHARE_GROUPS.length; i++) {
+                    var g = ETF_SHARE_GROUPS[i];
+                    var on = g.key === _etfShareIndex;
+                    rh += '<label class="etf-radio' + (on ? " active" : "") + '">'
+                        + '<input type="radio" name="etf-share-index" value="' + g.key + '"'
+                        + (on ? " checked" : "") + '>'
+                        + '<span>' + g.label + '</span></label>';
+                }
+                idxEl.innerHTML = rh;
+            }
+            renderEtfShareTabs();
+        }
+
+        function renderEtfShareTabs() {
+            var tabsEl = document.getElementById("etf-share-tabs");
+            if (!tabsEl) return;
+            var g = etfShareGroupByKey(_etfShareIndex);
+            if (!g) { tabsEl.innerHTML = ""; return; }
+            var h = "";
+            for (var i = 0; i < g.funds.length; i++) {
+                var f = g.funds[i];
+                h += '<button class="etf-tab' + (f.code === _etfShareCode ? " active" : "") + '"'
+                    + ' data-code="' + f.code + '"'
+                    + ' title="' + f.title + '">' + f.label + '</button>';
+            }
+            tabsEl.innerHTML = h;
+        }
+
+        function switchEtfShareIndex(key) {
+            var g = etfShareGroupByKey(key);
+            if (!g || !g.funds.length) return;
+            _etfShareIndex = g.key;
+            // 切指数默认选中该组第一只；旧基金的在途响应由 loadEtfShareData 丢弃
+            _etfShareCode = g.funds[0].code;
+            renderEtfShareNav();
+            var panel = document.getElementById("etf-share-panel");
+            if (panel && panel.classList.contains("show")) loadEtfShareData();
+        }
+
+        function switchEtfShareFund(code) {
             if (!code) return;
             _etfShareCode = code;
-            var tabs = document.querySelectorAll("#etf-share-tabs .etf-tab");
-            for (var i = 0; i < tabs.length; i++) {
-                var c = tabs[i].getAttribute("data-code");
-                tabs[i].classList.toggle("active", c === _etfShareCode);
+            var g = etfShareGroupOfFund(code);
+            if (g && g.key !== _etfShareIndex) {
+                // 跨组的安全兜底：同时把指数单选切过去并重建页签
+                _etfShareIndex = g.key;
+                renderEtfShareNav();
+            } else {
+                renderEtfShareTabs();   // 同组只重建页签（高亮当前 ETF）
             }
             var panel = document.getElementById("etf-share-panel");
             if (panel && panel.classList.contains("show")) loadEtfShareData();
-        };
+        }
 
         window.toggleEtfSharePanel = function() {
             var btn = document.getElementById("btn-etf-share");
@@ -11916,6 +12038,8 @@
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closePepbPanel === "function") closePepbPanel();
+                // 首次打开就位指数单选与 ETF 页签（幂等重建，保留当前选中）
+                renderEtfShareNav();
                 panel.classList.add("show");
                 loadEtfShareData();
             }

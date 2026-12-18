@@ -868,8 +868,19 @@
         .etf-panel { width: 600px; background: #ffffff; border-color: #d0d0d0; }
         .etf-panel .amo-header { background: #ffffff; border-bottom: 1px solid #eeeeee; }
         .etf-panel .amo-title { color: #333333; }
-        .etf-panel .etf-name { color: #e02020; font-size: 15px; font-weight: 700; margin-right: 10px; }
+        .etf-panel .etf-name { color: #e02020; font-size: 14px; font-weight: 700; margin-right: 8px; white-space: nowrap; }
         .etf-panel .etf-sub { color: #333333; font-size: 13px; font-weight: 600; }
+        /* 标题栏指数单选（300 / 500 / 1000 / 科创50 / 创业板）：原生 radio +
+           面板强调红 accent-color，与股票扫描的「扫描周期」单选同款。 */
+        .etf-indices { display: inline-flex; align-items: center; gap: 9px; margin-left: 2px; }
+        .etf-radio {
+            display: inline-flex; align-items: center; gap: 3px;
+            color: #555555; font-size: 12px; font-weight: 400;
+            cursor: pointer; white-space: nowrap;
+        }
+        .etf-radio input[type="radio"] { accent-color: #e02020; margin: 0; cursor: pointer; }
+        .etf-radio:hover { color: #e02020; }
+        .etf-radio.active { color: #e02020; font-weight: 600; }
         .etf-panel .amo-close { color: #666666; }
         .etf-panel .amo-close:hover { color: #e02020; }
         .etf-panel .amo-stats { border-top: 1px solid #e6e6e6; }
@@ -879,6 +890,8 @@
         .etf-panel .amo-value.shrink.warn { color: #e02020; }
         .etf-panel .amo-empty { color: #888888; }
         #etf-share-chart { width: 100%; height: 300px; display: block; background: #ffffff; }
+        .etf-navrow { display: flex; align-items: center; margin-bottom: 8px; }
+        .etf-navrow .etf-tabs { flex: 1; margin-bottom: 0; }
         .etf-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
         .etf-tab {
             flex: 1; padding: 4px 0; font-size: 12px; cursor: pointer;

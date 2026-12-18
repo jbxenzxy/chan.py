@@ -4,11 +4,18 @@ App/AppETFShare.py —— ETF 份额功能域（基金流通份额日频曲线�
 =========================================================================
 点击顶栏「ETF份额」按钮后的操作：读取交易所每日披露的 ETF 基金份额，
 按滚动窗口「近 N 年」（默认 5 年：终点 = date.today()，起点 = 今天往前推
-N 年，对应面板副标题「近5年ETF流通份额变动趋势」）的日频序列绘制曲线。
+N 年，对应面板标题栏「近5年ETF流通份额：300 / 500 / 1000 / 科创50 / 创业板」）
+的日频序列绘制曲线。
 
-支持的标的（四只沪深300ETF，国资/汇金托底常买的那一组）：
-  - 上交所：510300（华泰柏瑞）、510330（华夏）、510310（易方达）
-  - 深交所：159919（嘉实）
+支持的标的（五个宽基指数的 14 只 ETF，均为国资/汇金托底常买的一批；
+分组与页签展示由前端 Frontend/app.js 的 ETF_SHARE_GROUPS 定义）：
+  - 沪深300（4 只）：上交所 510300 华泰柏瑞 / 510330 华夏 / 510310 易方达，
+    深交所 159919 嘉实
+  - 中证500（3 只）：上交所 510500 南方 / 512500 华夏，深交所 159922 嘉实
+  - 中证1000（4 只）：上交所 512100 南方 / 560010 广发，
+    深交所 159845 华夏 / 159629 富国
+  - 科创50（2 只）：上交所 588000 华夏 / 588080 易方达
+  - 创业板（1 只）：深交所 159915 易方达
 
 数据源（在线 + 本地日频缓存，无其它兜底）：
   - 上交所：akshare `fund_etf_scale_sse(date="YYYYMMDD")` —— 上交所每日披露的
@@ -59,13 +66,30 @@ log = get_logger(__name__)
 # ═══════════════════════════════════════════════════════════════════════
 
 _FUND_CODE = "510300"
-# 展示名（SSOT）：四只沪深300ETF；SSE 官方简称是 300ETF / 华夏300 / HS300ETF，
-# 这里统一成 Wind 口径的中文名，避免同一面板里出现三种叫法。
+# 展示名（SSOT）：面板红字基金名只显示指数名（沪深300 / 中证500 / 中证1000 /
+# 科创50 / 创业板），管理人与具体代码由下方 ETF 页签区分。交易所官方简称
+# （如 300ETF / 中证500 / 1000基金 / 科创板50）口径不统一，这里统一成
+# 指数中文名；登记过的代码一律以本表为准（覆盖缓存里可能残留的旧展示名）。
 _FUND_NAMES = {
-    "510300": "沪深300ETF",
-    "510330": "沪深300ETF华夏",
-    "510310": "沪深300ETF易方达",
-    "159919": "沪深300ETF嘉实",
+    # 沪深300（4 只）
+    "510300": "沪深300",
+    "510330": "沪深300",
+    "510310": "沪深300",
+    "159919": "沪深300",
+    # 中证500（3 只）
+    "510500": "中证500",
+    "512500": "中证500",
+    "159922": "中证500",
+    # 中证1000（4 只）
+    "512100": "中证1000",
+    "560010": "中证1000",
+    "159845": "中证1000",
+    "159629": "中证1000",
+    # 科创50（2 只）
+    "588000": "科创50",
+    "588080": "科创50",
+    # 创业板（1 只）
+    "159915": "创业板",
 }
 _SSE_CODES = tuple(c for c in _FUND_NAMES if c.startswith("5"))
 _DEFAULT_YEARS = 5
@@ -240,6 +264,8 @@ def _fund_locked(code: str) -> dict:
         fund = {"name": _FUND_NAMES.get(code, ""), "series": {}, "no_data": {},
                 "covered": [], "last_refresh_ts": 0.0}
         cache["funds"][code] = fund
+    elif code in _FUND_NAMES:
+        fund["name"] = _FUND_NAMES[code]     # 展示名以登记表为准（覆盖旧缓存名）
     elif not fund.get("name"):
         fund["name"] = _FUND_NAMES.get(code, "")
     return fund
@@ -250,7 +276,7 @@ def _snapshot_locked() -> dict:
     out_funds = {}
     for code, fund in cache["funds"].items():
         out_funds[code] = {
-            "name": fund.get("name") or _FUND_NAMES.get(code, ""),
+            "name": _FUND_NAMES.get(code) or fund.get("name") or "",
             "series": dict(fund["series"]),
             "no_data": dict(fund["no_data"]),
             "covered": [list(r) for r in (fund.get("covered") or [])],
@@ -581,7 +607,8 @@ def _build_sse_worker(codes, todo_q: queue.Queue) -> None:
                         fund["no_data"].pop(ymd, None)
                     else:
                         fund["no_data"][ymd] = now
-                st["last_error"] = None
+                # last_error 只在 _start_sse_build_locked 开新一轮时清空：
+                # 并发回补里某个成功日不能把同轮别的失败原因抹掉
             else:
                 st["last_error"] = failed
                 st["last_fail_ts"] = time.time()
@@ -654,7 +681,7 @@ def _build_sz_worker(code: str, todo_q: queue.Queue) -> None:
                     list(fund.get("covered") or []) + [[ws, we]])
                 if is_refresh:
                     fund["last_refresh_ts"] = time.time()
-                st["last_error"] = None
+                # 同上：last_error 不在单窗成功时清，避免并发成功抹掉失败窗原因
             else:
                 st["last_error"] = failed
                 st["last_fail_ts"] = time.time()
@@ -701,8 +728,8 @@ def _start_sz_build_locked(code: str, windows) -> None:
 def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
     """ETF 基金流通份额日频数据（最近 years 年，默认 5 年）。
 
-    - 入参：code 默认 "510300"（上交所 5 开头 / 深交所 1 开头的 6 位 ETF 代码，
-      面板预置 510300 / 510330 / 510310 / 159919）；years 1~10。
+    - 入参：code 默认 "510300"（上交所 5 开头 / 深交所 1 开头的 6 位 ETF 代码；
+      面板预置五个宽基指数共 14 只，见模块头注释）；years 1~10。
     - 返回 {code, name, dates(斜杠 %Y/%m/%d), shares(亿份, 2 位小数),
       stats:{peak, peak_date, current, current_date, peak_ratio},
       building, progress:{done, total}, pending, last_error}；数据源失败抛

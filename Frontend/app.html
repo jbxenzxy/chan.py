@@ -129,7 +129,7 @@
                  近 5 年日频），版式照 Wind「区间基金流通份额变动趋势」。
                  可用性与「盘后量能 / 两融余额」同口径（dataBtnAvailability.panels =
                  股票日K），不认标的；disabled/title 唯一运行期写入点 = syncDataBtnState()。 -->
-            <button class="btn" id="btn-etf-share" onclick="toggleEtfSharePanel()" title="ETF份额（沪深300ETF 日频基金流通份额）">ETF份额</button>
+            <button class="btn" id="btn-etf-share" onclick="toggleEtfSharePanel()" title="ETF份额（宽基ETF 近5年日频流通份额）">ETF份额</button>
             <!-- 「PE/PB BAND」对**个股（A 股 / 港股）与 A 股指数**都可用（从 v1.6 起
                  不再按 meta.is_index 灰化，v1.7 起放开港股个股）：A 股个股走 eltdx
                  估值序列（PE-TTM / PB-MRQ 都有），港股个股走 F10 港股 band 入口
@@ -311,17 +311,18 @@
          取数走 /api/etf-share/read，首次回补在后台跑，status 行显示进度并轮询至补齐。 -->
     <div class="amo-panel etf-panel" id="etf-share-panel">
         <div class="amo-header">
-            <span class="amo-title etf-title"><span class="etf-name" id="etf-share-name">沪深300ETF</span><span class="etf-sub">近5年ETF流通份额变动趋势</span></span>
+            <span class="amo-title etf-title"><span class="etf-sub">近5年ETF流通份额：</span><span class="etf-indices" id="etf-share-indices"></span></span>
             <span class="amo-close" onclick="closeEtfSharePanel()" title="关闭面板">×</span>
         </div>
         <div class="amo-body">
-            <!-- 四只沪深300ETF页签（国资托底常买的一组：510300 华泰柏瑞 / 510330 华夏 /
-                 510310 易方达 / 159919 嘉实）：点击只切换当前基金，数据走同一接口的 code 参数 -->
-            <div class="etf-tabs" id="etf-share-tabs">
-                <button class="etf-tab active" data-code="510300" onclick="switchEtfShareFund('510300')" title="华泰柏瑞沪深300ETF（510300）">510300 华泰柏瑞</button>
-                <button class="etf-tab" data-code="510330" onclick="switchEtfShareFund('510330')" title="华夏沪深300ETF（510330）">510330 华夏</button>
-                <button class="etf-tab" data-code="510310" onclick="switchEtfShareFund('510310')" title="易方达沪深300ETF（510310）">510310 易方达</button>
-                <button class="etf-tab" data-code="159919" onclick="switchEtfShareFund('159919')" title="嘉实沪深300ETF（159919）">159919 嘉实</button>
+            <!-- 标的分组（指数单选 + 该指数下的 ETF 页签）由 app.js 的
+                 ETF_SHARE_GROUPS 这一份清单驱动渲染：指数单选（300 / 500 /
+                 1000 / 科创50 / 创业板，原生 radio 同扫描周期样式）渲染进
+                 #etf-share-indices；所选指数对应的 ETF 页签渲染进
+                 #etf-share-tabs。红字基金名显示当前 ETF 的中文名。 -->
+            <div class="etf-navrow">
+                <span class="etf-name" id="etf-share-name">沪深300</span>
+                <div class="etf-tabs" id="etf-share-tabs"></div>
             </div>
             <canvas id="etf-share-chart" width="660" height="300"></canvas>
             <div class="amo-stats" id="etf-share-stats">

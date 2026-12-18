@@ -9,11 +9,16 @@ akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线�
 追加需求：把 510330（华夏）、510310（易方达）、159919（嘉实）也统计进来
 （四只沪深300ETF = 国资托底常买的一组）。上交所三只共用同一份每日披露
 （一次请求回填三只）；159919 在深交所，走深交所「基金规模」历史接口分窗回补。
+再追加：标题栏改为「近5年ETF流通份额：300 500 1000 科创50 创业板」单选
+（原生 radio，同扫描周期样式），选中指数后正文页签列出该指数下的 ETF：
+300→510300/510330/510310/159919；500→510500/512500/159922；
+1000→512100/560010/159845/159629；科创50→588000/588080；创业板→159915。
+分组清单 SSOT = app.js 的 ETF_SHARE_GROUPS。
 
 分层护栏（全部零网络）：
   静态层：
-    ① 按钮位置 / 文案 / 内联事件 / 面板骨架 / 四只基金页签 / CSS 白底版式
-    ② 前端组件区块 + 取数接口（带 code）+ 四面板互斥 + 页签切换 + 视口重取钩子
+    ① 按钮位置 / 文案 / 内联事件 / 面板骨架 / 标题栏指数单选与分组清单 / CSS
+    ② 前端组件区块 + 取数接口（带 code）+ 四面板互斥 + 页签/指数切换 + 视口重取钩子
     ③ 后端：akshare fund_etf_scale_sse + 深交所 scsj_fund_jjgm / 路由 / re-export
     ④ phase6 window API 面登记（toggle/close/switch 三个内联事件桥）
   后端真行为（AppETFShare，mock 拉取函数 + 临时目录缓存）：
@@ -133,18 +138,49 @@ def test_static():
           "① 面板骨架：canvas + 基金名 + 三格统计 + 空态 + 进度行齐全")
     check('onclick="closeEtfSharePanel()"' in html,
           "① 面板关闭键绑定 closeEtfSharePanel()")
-    check('<span class="etf-sub">近5年ETF流通份额变动趋势</span>' in html,
-          "① 副标题为「近5年ETF流通份额变动趋势」（窗口是滚动近5年，不是固定起点）")
-    check('id="etf-share-tabs"' in html
-          and all(f'data-code="{c}"' in html
-                  and f"switchEtfShareFund('{c}')" in html
-                  for c in ("510300", "510330", "510310", "159919")),
-          "① 四只沪深300ETF页签在位（510300/510330/510310/159919）且内联切换掉")
+    check('<span class="etf-sub">近5年ETF流通份额：</span>' in html
+          and 'id="etf-share-indices"' in html and 'id="etf-share-tabs"' in html,
+          "① 标题栏为「近5年ETF流通份额：」+ 指数单选容器 + ETF 页签容器")
+    # 前端标的分组 SSOT（app.js ETF_SHARE_GROUPS）：五个指数单选与各自 ETF 清单
+    g_start = js.find("var ETF_SHARE_GROUPS = [")
+    g_end = js.find("];", g_start) if g_start >= 0 else -1
+    groups_src = js[g_start:g_end + 2] if g_start >= 0 and g_end > 0 else ""
+    want_groups = [
+        ("300", "300", ("510300", "510330", "510310", "159919")),
+        ("500", "500", ("510500", "512500", "159922")),
+        ("1000", "1000", ("512100", "560010", "159845", "159629")),
+        ("kc50", "科创50", ("588000", "588080")),
+        ("cyb", "创业板", ("159915",)),
+    ]
+    got_groups = []
+    for key, label, _codes in want_groups:
+        m = re.search(r'key:\s*"' + re.escape(key) + r'"\s*,\s*label:\s*"'
+                      + re.escape(label) + r'"(.*?)\]\s*\}', groups_src, re.S)
+        if not m:
+            got_groups.append((key, label, None))
+            continue
+        got_groups.append((key, label, tuple(re.findall(r'code:\s*"(\d{6})"',
+                                                        m.group(1)))))
+    check(got_groups == want_groups,
+          "① ETF_SHARE_GROUPS：五个指数单选（300/500/1000/科创50/创业板）"
+          "及各自 ETF 清单（4/3/4/2/1 只）",
+          str(got_groups))
+    check('name="etf-share-index"' in js and "function switchEtfShareIndex(" in js
+          and "function renderEtfShareNav(" in js
+          and "function renderEtfShareTabs(" in js
+          and 'idxEl.addEventListener("change"' in js
+          and 'tabsEl.addEventListener("click"' in js,
+          "① 指数单选用原生 radio（name=etf-share-index，同扫描周期样式），"
+          "交互走容器事件委托（不带内联 onchange/onclick）")
     check(".etf-tabs" in css and ".etf-tab.active" in css,
           "① CSS：页签行样式 + 选中态")
     check(".etf-panel" in css and "#etf-share-chart" in css
           and ".etf-panel .etf-name" in css,
           "① CSS：白底 ETF 面板 + 300px 画布 + 红色基金名")
+    check(".etf-indices" in css and ".etf-radio" in css
+          and '.etf-radio input[type="radio"]' in css
+          and ".etf-navrow" in css,
+          "① CSS：标题栏指数单选（accent 红色）+ 基金名与页签同行")
 
     check("[COMPONENT] EtfSharePanel" in js, "② 组件区块 EtfSharePanel 在位")
     for fn in ("loadEtfShareData", "renderEtfShareChart", "fmtEtfYi",
@@ -154,13 +190,27 @@ def test_static():
           and "encodeURIComponent(reqCode)" in js
           and "reqCode !== _etfShareCode" in js,
           "② 取数走 /api/etf-share/read?code=<当前基金>，切基金后丢弃旧响应")
-    switch_fn = _extract_win_fn(js, "switchEtfShareFund") or ""
+    switch_fn = _extract_fn(js, "switchEtfShareFund") or ""
     check("_etfShareCode" in switch_fn
-          and 'classList.toggle("active"' in switch_fn
+          and "renderEtfShareTabs()" in switch_fn
           and "loadEtfShareData()" in switch_fn,
-          "② switchEtfShareFund：切当前基金 + 页签高亮 + 面板开着时重取")
+          "② switchEtfShareFund：切当前基金 + 重绘页签高亮 + 面板开着时重取")
+    switch_idx = _extract_fn(js, "switchEtfShareIndex") or ""
+    check("etfShareGroupByKey" in switch_idx
+          and "_etfShareCode = g.funds[0].code" in switch_idx
+          and "renderEtfShareNav()" in switch_idx
+          and "loadEtfShareData()" in switch_idx,
+          "② switchEtfShareIndex：切指数默认选该组第一只 + 重建单选/页签 + 面板开着时重取")
+    bind_fn = _extract_fn(js, "bindEtfShareNav") or ""
+    check("etf-share-index" in bind_fn and "data-code" in bind_fn
+          and "_etfShareNavBound" in bind_fn,
+          "② bindEtfShareNav：radio change → switchEtfShareIndex；页签 click → switchEtfShareFund")
+    check("window.switchEtfShareFund" not in js
+          and "window.switchEtfShareIndex" not in js,
+          "② 切指数/切基金不挂 window（不依赖 html 内联桥）")
     toggle = _extract_win_fn(js, "toggleEtfSharePanel") or ""
-    check("btn.disabled" in toggle, "② toggleEtfSharePanel 带灰化守卫")
+    check("btn.disabled" in toggle and "renderEtfShareNav()" in toggle,
+          "② toggleEtfSharePanel 带灰化守卫，打开时先渲染指数单选与 ETF 页签")
     check(all(w in toggle for w in ("closeAmoPanel()", "closeMarginPanel()",
                                     "closePepbPanel()", "loadEtfShareData()")),
           "② 打开 ETF份额时关掉其余三块浮层（四者互斥）")
@@ -201,8 +251,8 @@ def test_static():
     check("/api/etf-share/read" in snap,
           "③ 路由基线快照（phase3_routes.json）已登记新路由")
     check('"toggleEtfSharePanel"' in guards and '"closeEtfSharePanel"' in guards
-          and '"switchEtfShareFund"' in guards,
-          "④ phase6 window API 面已登记三个内联事件桥（开/关/切基金）")
+          and '"switchEtfShareFund"' not in guards.split("WINDOW_INLINE_BRIDGES")[-1][:3000],
+          "④ phase6 window API 面只登记 html 内联桥（开/关）；切指数/切基金走事件委托")
 
 
 # ── 后端真行为（零网络：mock _fetch_one + 临时目录缓存）───────────────
@@ -305,7 +355,7 @@ def test_backend_build_and_cache():
               and stats["current_date"] == want_dates[-1]
               and stats["peak_ratio"] == round(shares[-1] / shares[peak_i] * 100.0, 2),
               "⑤ stats 峰值/当前/缩至峰值 与序列同源同口径", str(stats))
-        check(second["name"] == "沪深300ETF" and second["code"] == "510300",
+        check(second["name"] == "沪深300" and second["code"] == "510300",
               "⑤ 返回基金名与代码")
         check(len(second["dates"]) == len(expected_iso)
               and len(calls) == len(weekdays),
@@ -479,7 +529,7 @@ def test_fetch_one_parsing():
               "⑩ akshare 入参为紧凑格式 YYYYMMDD（ISO 日期必须转换，否则 STAT_DATE 非法返回空表）",
               str(seen_dates))
         check(got[0] == "2025-12-31" and abs(got[1] - 888.2959) < 1e-4
-              and got[2] == "沪深300ETF",
+              and got[2] == "沪深300",
               "⑩ 命中：份→亿份换算（8882958.77 万份 → 888.2959 亿份）+ 名称",
               str(got))
         check(E._fetch_one("510999", "20251231")[1] is None,
@@ -558,9 +608,16 @@ def test_cache_config():
     check(E._exchange_of("510300") == "sh" and E._exchange_of("159919") == "sz"
           and E._exchange_of("600000") is None,
           "⑪ 交易所判定：5 开头=上交所，1 开头=深交所，其它不支持")
-    check(tuple(E._SSE_CODES) == ("510300", "510330", "510310")
-          and E._FUND_NAMES.get("159919") == "沪深300ETF嘉实",
-          "⑪ 四只沪深300ETF登记表（SSE 三只 + 深市 159919）",
+    check(tuple(E._SSE_CODES) == ("510300", "510330", "510310", "510500",
+                                  "512500", "512100", "560010", "588000",
+                                  "588080")
+          and E._FUND_NAMES.get("159919") == "沪深300"
+          and E._FUND_NAMES.get("510330") == "沪深300"
+          and E._FUND_NAMES.get("159915") == "创业板"
+          and E._FUND_NAMES.get("588000") == "科创50"
+          and len(E._FUND_NAMES) == 14,
+          "⑪ 红字展示名为指数名（沪深300/中证500/中证1000/科创50/创业板）"
+          "⑪ 五组 14 只 ETF 登记表（上交所 9 只 + 深交所 5 只）",
           str(E._FUND_NAMES))
 
 
@@ -623,8 +680,8 @@ def test_szse_and_multifund():
         rows = E._fetch_sz_window("159919", "2026-06-01", "2026-06-30")
     finally:
         E._sz_request = orig_req
-    check(rows == [("2026-06-16", 210.0, "沪深300ETF嘉实"),
-                   ("2026-06-18", 213.3832, "沪深300ETF嘉实")],
+    check(rows == [("2026-06-16", 210.0, "沪深300"),
+                   ("2026-06-18", 213.3832, "沪深300")],
           "⑮ 深交所窗口解析：万份→亿份、升序、过滤非本基金、按 pagecount 翻页",
           str(rows))
     check(len(seen_params) == 2
@@ -735,7 +792,7 @@ def test_szse_and_multifund():
         r2 = E2.call_etf_share("159919", 1)
         check(r2["building"] is False and r2["pending"] == 0
               and r2["dates"] == [d.replace("-", "/") for d in exp]
-              and r2["code"] == "159919" and r2["name"] == "沪深300ETF嘉实",
+              and r2["code"] == "159919" and r2["name"] == "沪深300",
               "⑮ 深交所回补完成：dates 升序全量、pending=0、展示名走登记表",
               f"dates={len(r2['dates'])}/{len(exp)} name={r2['name']}")
         check(len(calls) == n_calls,
@@ -910,7 +967,7 @@ renderEtfShareChart(EMPTY);
 out.empty2 = els["etf-share-empty"].textContent;
 out.empty2Display = els["etf-share-empty"].style.display;
 out.empty2Strokes = rec.strokes;
-var BUILDING0 = {code: "510300", name: "沪深300ETF", dates: [], shares: [],
+var BUILDING0 = {code: "510300", name: "沪深300", dates: [], shares: [],
                  stats: {peak: null, current: null, peak_ratio: null},
                  building: true, progress: {done: 12, total: 1215}, pending: 0};
 rec.texts = []; els["etf-share-empty"].style.display = "none";
@@ -981,7 +1038,7 @@ def test_real_render():
               850.0, 750.6, 607.22]
     ratio = round(607.22 / 888.3 * 100.0, 2)
     dirty = {
-        "code": "510300", "name": "沪深300ETF",
+        "code": "510300", "name": "沪深300",
         "dates": dates, "shares": shares,
         "stats": {"peak": 888.3, "peak_date": "2024/12/26",
                   "current": 607.22, "current_date": "2026/12/17",
@@ -997,7 +1054,7 @@ def test_real_render():
     if err:
         check(False, "⑫ node 真渲染 harness 执行失败", err)
         return
-    check(out["name"] == "沪深300ETF", "⑫ 基金名上屏", out["name"])
+    check(out["name"] == "沪深300", "⑫ 基金名上屏（指数名）", out["name"])
     check(out["peak"] == "888.30 亿份" and out["current"] == "607.22 亿份",
           "⑫ 峰值/当前份额按亿份显示", f"{out['peak']} / {out['current']}")
     check(out["shrink"] == f"{ratio}%", "⑫ 缩至峰值占比与 stats 同源", out["shrink"])
@@ -1043,7 +1100,7 @@ def test_real_render():
     check(out["empty2"] == "暂无 ETF 份额数据"
           and out["empty2Display"] == "block" and out["empty2Strokes"] == 0,
           "⑬ 空序列 → 空态文案且不画曲线", str(out["empty2"]))
-    check("正在回补 沪深300ETF" in out["building0"]
+    check("正在回补 沪深300" in out["building0"]
           and "12 / 1215" in out["building0"]
           and "12 / 1215" in out["building0Status"]
           and "回补历史日频份额" in out["building0Status"],
@@ -1143,7 +1200,7 @@ def test_availability():
     for tag in ("stock_d", "etf_d"):
         r = rows[tag]
         check(r["disabled"] is False
-              and "ETF份额（沪深300ETF 日频基金流通份额）" == r["title"]
+              and "ETF份额（宽基ETF 近5年日频流通份额）" == r["title"]
               and r["closedEtf"] == 0,
               f"⑭ {tag}：股票日K 可用（指数 / ETF 一视同仁）、title 写口径",
               str(r))
@@ -1154,6 +1211,160 @@ def test_availability():
               and r["closedEtf"] == 1,
               f"⑭ {tag}：灰化 + title 写原因 + 已开面板被关闭",
               str(r))
+
+
+NAV_HARNESS = r"""
+var els = {};
+function mkEl(id){
+    return { id: id, innerHTML: "", textContent: "", style: {},
+        addEventListener: function(){},
+        classList: { _s: { show: true },
+            contains: function(k){ return !!this._s[k]; },
+            add: function(k){ this._s[k] = true; },
+            remove: function(k){ delete this._s[k]; },
+            toggle: function(k, f){ if (f === undefined) f = !this._s[k];
+                if (f) this._s[k] = true; else delete this._s[k]; } } };
+}
+["etf-share-indices", "etf-share-tabs", "etf-share-panel"].forEach(function(id){
+    els[id] = mkEl(id);
+});
+var document = {
+    getElementById: function(id){ return els[id] || null; },
+    querySelectorAll: function(){ return []; }
+};
+var _etfShareNavBound = false;
+var loads = [];
+function loadEtfShareData(){ loads.push(_etfShareIndex + ":" + _etfShareCode); }
+%GROUPS%
+%FUNCS%
+function snap(){
+    return { idx: _etfShareIndex, code: _etfShareCode,
+             indicesHtml: els["etf-share-indices"].innerHTML,
+             tabsHtml: els["etf-share-tabs"].innerHTML };
+}
+var out = {};
+renderEtfShareNav();
+out["default"] = snap();
+["500", "1000", "kc50", "cyb", "300"].forEach(function(k){
+    switchEtfShareIndex(k);
+    out["s_" + k] = snap();
+});
+switchEtfShareFund("159919");
+out.f159919 = snap();
+out.loads = loads.slice();
+console.log(JSON.stringify(out));
+"""
+
+
+def test_nav_render():
+    """⑯ 标题栏指数单选 + ETF 页签渲染（node 抽真函数实跑）：五组清单与切换。"""
+    node = shutil.which("node")
+    if not node:
+        check(False, "⑯ node 不在位")
+        return
+    src = read(APP_JS)
+    g_start = src.find("var ETF_SHARE_GROUPS = [")
+    g_end = src.find("];", g_start) if g_start >= 0 else -1
+    if g_start < 0 or g_end < 0:
+        check(False, "⑯ 找不到 ETF_SHARE_GROUPS")
+        return
+    groups_src = src[g_start:g_end + 2]
+    vars_src = []
+    for name in ("_etfShareIndex", "_etfShareCode"):
+        m = re.search(r"^\s*var\s+" + name + r"\s*=\s*\"[^\"]+\";", src, re.M)
+        if not m:
+            check(False, f"⑯ 找不到变量 {name}")
+            return
+        vars_src.append(m.group(0).strip())
+    bodies = []
+    for name in ("etfShareGroupByKey", "etfShareGroupOfFund",
+                 "renderEtfShareNav", "renderEtfShareTabs", "bindEtfShareNav"):
+        body = _extract_fn(src, name)
+        if body is None:
+            check(False, f"⑯ 抽不到真函数 {name}")
+            return
+        bodies.append(body)
+    for name in ("switchEtfShareIndex", "switchEtfShareFund"):
+        body = _extract_fn(src, name)
+        if body is None:
+            check(False, f"⑯ 抽不到真函数 {name}")
+            return
+        bodies.append(body)
+    code = (NAV_HARNESS
+            .replace("%GROUPS%", groups_src + "\n" + "\n".join(vars_src))
+            .replace("%FUNCS%", "\n".join(bodies)))
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_nav_")
+    jf = os.path.join(tmpdir, "nav.js")
+    try:
+        with open(jf, "w", encoding="utf-8") as f:
+            f.write(code)
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            check(False, "⑯ node nav harness 执行失败",
+                  (proc.stderr or proc.stdout)[:300])
+            return
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    d = out["default"]
+    onclick_str = "onclick"
+    want_labels = ["300", "500", "1000", "科创50", "创业板"]
+    radios = re.findall(r'<input[^>]*type="radio"[^>]*>', d["indicesHtml"])
+    vals = [re.search(r'value="([^"]+)"', r).group(1) for r in radios]
+    labels = re.findall(r"<span>([^<]+)</span>", d["indicesHtml"])
+    checked = [r for r in radios if " checked" in r]
+    check(len(radios) == 5 and vals == ["300", "500", "1000", "kc50", "cyb"]
+          and labels == want_labels
+          and all('name="etf-share-index"' in r for r in radios)
+          and all("onchange" not in r and onclick_str not in r for r in radios)
+          and len(checked) == 1 and 'value="300"' in checked[0],
+          "⑯ 标题栏指数单选：5 个原生 radio（300/500/1000/科创50/创业板），"
+          "默认选中 300，无内联 onchange",
+          f"{vals} {labels} checked={checked}")
+
+    def tab_codes(html):
+        return re.findall(r'data-code="(\d{6})"', html)
+
+    check(d["idx"] == "300" and d["code"] == "510300"
+          and tab_codes(d["tabsHtml"]) == ["510300", "510330", "510310", "159919"]
+          and d["tabsHtml"].count(" active") == 1
+          and re.search(r'class="etf-tab active"\s+data-code="510300"', d["tabsHtml"])
+          and "onclick" not in d["tabsHtml"],
+          "⑯ 默认 300：页签为沪深300 四只 ETF，510300 高亮，无内联 onclick",
+          d["tabsHtml"][:200])
+
+    want = {
+        "s_500": ("500", "510500", ["510500", "512500", "159922"]),
+        "s_1000": ("1000", "512100", ["512100", "560010", "159845", "159629"]),
+        "s_kc50": ("kc50", "588000", ["588000", "588080"]),
+        "s_cyb": ("cyb", "159915", ["159915"]),
+    }
+    for key, (idx, code, codes) in want.items():
+        s = out[key]
+        ck = [r for r in re.findall(r'<input[^>]*type="radio"[^>]*>',
+                                    s["indicesHtml"]) if " checked" in r]
+        ok = (s["idx"] == idx and s["code"] == code
+              and tab_codes(s["tabsHtml"]) == codes
+              and len(ck) == 1 and f'value="{idx}"' in ck[0]
+              and s["tabsHtml"].count(" active") == 1
+              and f'data-code="{code}"' in s["tabsHtml"])
+        check(ok, f"⑯ 选 {idx}：默认选中 {code}，页签={codes}，单选高亮切到 {idx}",
+              f"idx={s['idx']} code={s['code']} tabs={tab_codes(s['tabsHtml'])}")
+    check(out["s_300"]["code"] == "510300"
+          and tab_codes(out["s_300"]["tabsHtml"])
+          == ["510300", "510330", "510310", "159919"],
+          "⑯ 切回 300 恢复四只页签与默认 510300")
+    f = out["f159919"]
+    check(f["code"] == "159919"
+          and re.search(r'class="etf-tab active"\s+data-code="159919"', f["tabsHtml"])
+          and not re.search(r'class="etf-tab active"\s+data-code="510300"',
+                            f["tabsHtml"]),
+          "⑯ 同组切基金（300 → 159919）：仅高亮切到 159919", f["tabsHtml"][:220])
+    check(out["loads"] == ["500:510500", "1000:512100", "kc50:588000",
+                           "cyb:159915", "300:510300", "300:159919"],
+          "⑯ 每次切指数/切基金都带当前 code 重取（面板开着时）", str(out["loads"]))
 
 
 def main():
@@ -1169,6 +1380,7 @@ def main():
     test_szse_and_multifund()
     test_real_render()
     test_availability()
+    test_nav_render()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:
         for f in _FAILURES:
