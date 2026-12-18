@@ -6,21 +6,26 @@
 Wind「沪深300ETF 区间基金流通份额变动趋势」截图样式显示内容（窗口是滚动
 近 5 年 → 面板副标题写「近5年ETF流通份额变动趋势」）；数据源优先
 akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线。
+追加需求：把 510330（华夏）、510310（易方达）、159919（嘉实）也统计进来
+（四只沪深300ETF = 国资托底常买的一组）。上交所三只共用同一份每日披露
+（一次请求回填三只）；159919 在深交所，走深交所「基金规模」历史接口分窗回补。
 
 分层护栏（全部零网络）：
   静态层：
-    ① 按钮位置 / 文案 / 内联事件 / 面板骨架 / CSS 白底版式
-    ② 前端组件区块 + 取数接口 + 四面板互斥 + 视口重取钩子
-    ③ 后端：akshare fund_etf_scale_sse / 路由 / AppOrch re-export / 路由基线
-    ④ phase6 window API 面登记（toggleEtfSharePanel / closeEtfSharePanel）
-  后端真行为（AppETFShare，mock _fetch_one + 临时目录缓存）：
-    ⑤ 后台回补：building/progress → 补齐后 dates/shares/stats 口径正确
+    ① 按钮位置 / 文案 / 内联事件 / 面板骨架 / 四只基金页签 / CSS 白底版式
+    ② 前端组件区块 + 取数接口（带 code）+ 四面板互斥 + 页签切换 + 视口重取钩子
+    ③ 后端：akshare fund_etf_scale_sse + 深交所 scsj_fund_jjgm / 路由 / re-export
+    ④ phase6 window API 面登记（toggle/close/switch 三个内联事件桥）
+  后端真行为（AppETFShare，mock 拉取函数 + 临时目录缓存）：
+    ⑤ 后台回补：building/progress → 补齐后 dates/shares/stats 口径正确，
+       且上交所一次请求同时回填 510300/510330/510310
     ⑥ 缓存落盘 + 二次调用零重复请求（老日期不再打网络）
     ⑦ 近 7 天 no_data 120s 内不重查；超时后自动重查（当日披露补齐路径）
     ⑧ 全失败路径：不进 no_data、series 为空时抛 DataFetchError + 冷却不重打
-    ⑨ 参数校验：非法代码 / 深市代码 / years 越界 → BadRequestError
+    ⑨ 参数校验：非法代码 / 非沪深 ETF 代码 / years 越界 → BadRequestError
     ⑩ akshare 返回解析：命中 / 未命中 / 空表 / KeyError 空 result / 网络异常
-    ⑪ 缓存配置：AppConfig.etf_share_cache_file 落在 app_data_dir
+    ⑪ 缓存配置、滚动窗口口径、交易所判定
+    ⑮ 多基金：v1 缓存迁移、上交所三只共享请求、深交所 159919 分窗/分页/刷新/失败
   前端真渲染（node 抽真函数 + canvas/DOM 桩）：
     ⑫ 统计栏 + 左右「百万份」刻度 + 日期轴 + 图例 + 脏字段不上屏
     ⑬ 空态 / 回补中态 / 状态行进度文案
@@ -130,6 +135,13 @@ def test_static():
           "① 面板关闭键绑定 closeEtfSharePanel()")
     check('<span class="etf-sub">近5年ETF流通份额变动趋势</span>' in html,
           "① 副标题为「近5年ETF流通份额变动趋势」（窗口是滚动近5年，不是固定起点）")
+    check('id="etf-share-tabs"' in html
+          and all(f'data-code="{c}"' in html
+                  and f"switchEtfShareFund('{c}')" in html
+                  for c in ("510300", "510330", "510310", "159919")),
+          "① 四只沪深300ETF页签在位（510300/510330/510310/159919）且内联切换掉")
+    check(".etf-tabs" in css and ".etf-tab.active" in css,
+          "① CSS：页签行样式 + 选中态")
     check(".etf-panel" in css and "#etf-share-chart" in css
           and ".etf-panel .etf-name" in css,
           "① CSS：白底 ETF 面板 + 300px 画布 + 红色基金名")
@@ -138,8 +150,15 @@ def test_static():
     for fn in ("loadEtfShareData", "renderEtfShareChart", "fmtEtfYi",
                "fmtEtfMillions", "fmtEtfAxisDate"):
         check(f"function {fn}(" in js, f"② 函数 {fn} 在位")
-    check('fetch("/api/etf-share/read")' in js,
-          "② 取数走 /api/etf-share/read")
+    check('fetch("/api/etf-share/read?code="' in js
+          and "encodeURIComponent(reqCode)" in js
+          and "reqCode !== _etfShareCode" in js,
+          "② 取数走 /api/etf-share/read?code=<当前基金>，切基金后丢弃旧响应")
+    switch_fn = _extract_win_fn(js, "switchEtfShareFund") or ""
+    check("_etfShareCode" in switch_fn
+          and 'classList.toggle("active"' in switch_fn
+          and "loadEtfShareData()" in switch_fn,
+          "② switchEtfShareFund：切当前基金 + 页签高亮 + 面板开着时重取")
     toggle = _extract_win_fn(js, "toggleEtfSharePanel") or ""
     check("btn.disabled" in toggle, "② toggleEtfSharePanel 带灰化守卫")
     check(all(w in toggle for w in ("closeAmoPanel()", "closeMarginPanel()",
@@ -172,41 +191,54 @@ def test_static():
     check("from App.AppETFShare import call_etf_share" in orch
           and '"call_etf_share"' in orch,
           "③ AppOrch re-export call_etf_share")
-    check("fund_etf_scale_sse" in core,
-          "③ 数据源走上交所每日披露（akshare fund_etf_scale_sse）")
+    check("fund_etf_scale_sse" in core and "_fetch_sse_day" in core,
+          "③ 上交所数据源走上交所每日披露（akshare fund_etf_scale_sse，单次回填全部上交所基金）")
+    check("scsj_fund_jjgm" in core and "www.szse.cn" in core
+          and "_fetch_sz_window" in core,
+          "③ 深交所数据源走深交所基金规模历史接口（159919 分窗回补）")
     check("os.replace" in core and "_CACHE_VERSION" in core,
           "③ 日频缓存版本号 + 原子落盘")
     check("/api/etf-share/read" in snap,
           "③ 路由基线快照（phase3_routes.json）已登记新路由")
-    check('"toggleEtfSharePanel"' in guards and '"closeEtfSharePanel"' in guards,
-          "④ phase6 window API 面已登记两个内联事件桥")
+    check('"toggleEtfSharePanel"' in guards and '"closeEtfSharePanel"' in guards
+          and '"switchEtfShareFund"' in guards,
+          "④ phase6 window API 面已登记三个内联事件桥（开/关/切基金）")
 
 
 # ── 后端真行为（零网络：mock _fetch_one + 临时目录缓存）───────────────
 
 _ORIG_FETCH_ONE = None
+_ORIG_FETCH_SSE_DAY = None
+_ORIG_FETCH_SZ_WINDOW = None
 
 
 def _fresh_backend(cache_path):
     from App import AppETFShare as E
-    global _ORIG_FETCH_ONE
+    global _ORIG_FETCH_ONE, _ORIG_FETCH_SSE_DAY, _ORIG_FETCH_SZ_WINDOW
     if _ORIG_FETCH_ONE is None:
         _ORIG_FETCH_ONE = E._fetch_one
+    if _ORIG_FETCH_SSE_DAY is None:
+        _ORIG_FETCH_SSE_DAY = E._fetch_sse_day
+    if _ORIG_FETCH_SZ_WINDOW is None:
+        _ORIG_FETCH_SZ_WINDOW = E._fetch_sz_window
     E._CACHE = None
     E._fetch_one = _ORIG_FETCH_ONE
-    E._STATE.update({
-        "building": False, "code": None, "done": 0, "total": 0,
-        "last_error": None, "last_fail_ts": 0.0, "started_ts": 0.0,
-    })
+    E._fetch_sse_day = _ORIG_FETCH_SSE_DAY
+    E._fetch_sz_window = _ORIG_FETCH_SZ_WINDOW
+    E._STATE["sh"] = E._new_state()
+    E._STATE["sz"] = E._new_state()
     E._cache_file = lambda: cache_path
     return E
 
 
-def _wait_idle(E, timeout=10.0):
+def _wait_idle(E, timeout=10.0, ex=None):
     t0 = time.time()
     while time.time() - t0 < timeout:
         with E._LOCK:
-            if not E._STATE["building"]:
+            if ex is None:
+                if not E._STATE["sh"]["building"] and not E._STATE["sz"]["building"]:
+                    return True
+            elif not E._STATE[ex]["building"]:
                 return True
         time.sleep(0.01)
     return False
@@ -231,15 +263,15 @@ def test_backend_build_and_cache():
         gate = threading.Event()
         calls = []
 
-        def fake_fetch(code, ymd):
+        def fake_day(ymd, codes):
             calls.append(ymd)
             gate.wait(10)
             if ymd == holiday_iso:
-                return ymd, None, ""
+                return ymd, {}
             val = 100.0 + (date.fromisoformat(ymd).toordinal() % 500) / 10.0
-            return ymd, round(val, 4), "沪深300ETF"
+            return ymd, {c: (round(val, 4), "沪深300ETF") for c in codes}
 
-        E._fetch_one = fake_fetch
+        E._fetch_sse_day = fake_day
         first = E.call_etf_share("510300", 5)
         check(first["building"] is True
               and first["progress"]["total"] == len(weekdays),
@@ -284,16 +316,26 @@ def test_backend_build_and_cache():
         check(os.path.exists(cache_path), "⑥ 日频缓存文件已落盘")
         with open(cache_path, encoding="utf-8") as f:
             cached = json.load(f)
-        check(cached.get("version") == 1
+        check(cached.get("version") == 2
               and set(cached["funds"]["510300"]["series"]) == set(expected_iso)
               and set(cached["funds"]["510300"]["no_data"]) == {holiday_iso},
-              "⑥ 缓存内容：series=披露日 / no_data=无披露日（版本号 1）")
+              "⑥ 缓存内容：series=披露日 / no_data=无披露日（版本号 2）")
+        check(set(cached["funds"]) >= {"510300", "510330", "510310"}
+              and set(cached["funds"]["510330"]["series"]) == set(expected_iso)
+              and set(cached["funds"]["510310"]["series"]) == set(expected_iso),
+              "⑥ 上交所一次请求同时回填 510300/510330/510310（同一份每日披露）",
+              str(sorted(cached["funds"].keys())))
         n_calls = len(calls)
         third = E.call_etf_share("510300", 5)
         check(len(calls) == n_calls,
               "⑥ 二次调用不再请求任何老日期（零网络）", f"delta={len(calls) - n_calls}")
         check(third["dates"] == want_dates and third["building"] is False,
               "⑥ 二次调用直接命中缓存返回同一序列")
+        r330 = E.call_etf_share("510330", 5)
+        check(r330["building"] is False and len(calls) == n_calls
+              and r330["dates"] == want_dates and r330["code"] == "510330",
+              "⑥ 同属上交所的 510330 直接命中上一步共享回填的缓存（零新增请求）",
+              f"delta={len(calls) - n_calls} dates={len(r330['dates'])}")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -305,11 +347,11 @@ def test_recent_recheck():
         E = _fresh_backend(cache_path)
         calls = []
 
-        def fake_none(code, ymd):
+        def fake_none(ymd, codes):
             calls.append(ymd)
-            return ymd, None, ""
+            return ymd, {}
 
-        E._fetch_one = fake_none
+        E._fetch_sse_day = fake_none
         r1 = E.call_etf_share("510300", 1)
         check(r1["building"] is True and r1["progress"]["total"] > 0,
               "⑦ 首次调用进入后台回补（全无披露场景）", str(r1["progress"]))
@@ -351,11 +393,11 @@ def test_failure_path():
         E = _fresh_backend(cache_path)
         calls = []
 
-        def boom(code, ymd):
+        def boom(ymd, codes):
             calls.append(ymd)
             raise DataFetchError("模拟上游失败")
 
-        E._fetch_one = boom
+        E._fetch_sse_day = boom
         r1 = E.call_etf_share("510300", 1)
         check(r1["building"] is True, "⑧ 首次调用仍进入后台回补")
         check(_wait_idle(E), "⑧ 回补结束（全部失败）")
@@ -384,13 +426,18 @@ def test_bad_args():
     cache_path = os.path.join(tmpdir, "etf_share_cache.json")
     try:
         E = _fresh_backend(cache_path)
-        orig_fetch = E._fetch_one
+        orig_day = E._fetch_sse_day
+        orig_sz = E._fetch_sz_window
 
-        def no_fetch(code, ymd):
+        def no_fetch(ymd, codes):
             raise AssertionError("不应发起请求")
 
-        E._fetch_one = no_fetch
-        cases = [("159915", 5, "深市代码"), ("51030", 5, "非 6 位"),
+        def no_sz(code, ws, we):
+            raise AssertionError("不应发起请求")
+
+        E._fetch_sse_day = no_fetch
+        E._fetch_sz_window = no_sz
+        cases = [("600000", 5, "非 ETF 代码（6 开头）"), ("51030", 5, "非 6 位"),
                  ("abcdef", 5, "非数字"), ("510300", 0, "years=0"),
                  ("510300", 11, "years=11")]
         for code, years, tag in cases:
@@ -402,7 +449,8 @@ def test_bad_args():
             check(raised is not None, f"⑨ 参数校验：{tag} → BadRequestError", str(raised))
     finally:
         if "E" in locals():
-            E._fetch_one = orig_fetch
+            E._fetch_sse_day = orig_day
+            E._fetch_sz_window = orig_sz
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -507,6 +555,184 @@ def test_cache_config():
           and "end_iso = today.isoformat()" in esrc,
           "⑪ 窗口为滚动近 N 年（终点=今天、起点=今天往前推 N 年），"
           "与副标题「近5年ETF流通份额变动趋势」一致")
+    check(E._exchange_of("510300") == "sh" and E._exchange_of("159919") == "sz"
+          and E._exchange_of("600000") is None,
+          "⑪ 交易所判定：5 开头=上交所，1 开头=深交所，其它不支持")
+    check(tuple(E._SSE_CODES) == ("510300", "510330", "510310")
+          and E._FUND_NAMES.get("159919") == "沪深300ETF嘉实",
+          "⑪ 四只沪深300ETF登记表（SSE 三只 + 深市 159919）",
+          str(E._FUND_NAMES))
+
+
+def test_cache_v1_migration():
+    """v1 缓存（单基金、无 covered）升级读入：510300 序列与 no_data 不丢。"""
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        v1 = {"version": 1, "funds": {"510300": {
+            "name": "沪深300ETF",
+            "series": {"2026-12-17": 607.22, "2026-12-16": 612.5},
+            "no_data": {"2026-12-14": "2026-12-14 10:00:00"},
+        }}}
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(v1, f)
+        E = _fresh_backend(cache_path)
+        with E._LOCK:
+            fund = E._fund_locked("510300")
+            ok = (fund["series"] == {"2026-12-17": 607.22, "2026-12-16": 612.5}
+                  and fund["no_data"] == {"2026-12-14": "2026-12-14 10:00:00"}
+                  and fund["covered"] == [] and fund["last_refresh_ts"] == 0.0
+                  and E._CACHE["version"] == 2)
+        check(ok, "⑮ v1 缓存迁移：510300 序列/no_data 保留，covered 默认空，版本升 2",
+              str(fund)[:160])
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_szse_and_multifund():
+    """深交所 159919：窗口解析/翻页、分窗回补、covered 幂等、尾部刷新、失败路径。"""
+    from App.AppErrors import DataFetchError
+    from App import AppETFShare as E
+
+    # A. 解析 + 翻页（mock 网络层 _sz_request）
+    pages = {
+        "1": {"metadata": {"pagecount": "2"},
+              "data": [
+                  {"size_date": "2026-06-18", "fund_code": "159919",
+                   "security_short_name": "沪深300ETF嘉实",
+                   "current_size": "2,133,831.66"},
+                  {"size_date": "2026-06-17", "fund_code": "510300",
+                   "security_short_name": "别的基金", "current_size": "999"},
+              ]},
+        "2": {"metadata": {"pagecount": "2"},
+              "data": [
+                  {"size_date": "2026-06-16", "fund_code": "159919",
+                   "security_short_name": "沪深300ETF嘉实",
+                   "current_size": "2,100,000.00"},
+              ]},
+    }
+    seen_params = []
+    orig_req = E._sz_request
+
+    def fake_req(params):
+        seen_params.append(dict(params))
+        return pages[params["PAGENO"]]
+
+    E._sz_request = fake_req
+    try:
+        rows = E._fetch_sz_window("159919", "2026-06-01", "2026-06-30")
+    finally:
+        E._sz_request = orig_req
+    check(rows == [("2026-06-16", 210.0, "沪深300ETF嘉实"),
+                   ("2026-06-18", 213.3832, "沪深300ETF嘉实")],
+          "⑮ 深交所窗口解析：万份→亿份、升序、过滤非本基金、按 pagecount 翻页",
+          str(rows))
+    check(len(seen_params) == 2
+          and all(p["CATALOGID"] == "scsj_fund_jjgm" and p["jjlb"] == "ETF"
+                  and p["txtDm"] == "159919" and p["txtStart"] == "2026-06-01"
+                  and p["txtEnd"] == "2026-06-30" for p in seen_params)
+          and [p["PAGENO"] for p in seen_params] == ["1", "2"],
+          "⑮ 深交所请求参数：CATALOGID=scsj_fund_jjgm / jjlb=ETF / txtDm / 区间 / PAGENO",
+          str(seen_params))
+
+    # B. 分窗回补 + covered 幂等 + 尾部刷新（mock _fetch_sz_window）
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_sz_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        E2 = _fresh_backend(cache_path)
+        today = date.today()
+        start = E2._shift_years(today, 1).isoformat()
+        end = today.isoformat()
+        calls = []
+
+        def fake_sz(code, ws, we):
+            calls.append((code, ws, we))
+            out = []
+            for d in E2._weekdays(ws, we):
+                if d == end:      # 模拟今天尚未披露
+                    continue
+                out.append((d, round(200.0 + date.fromisoformat(d).toordinal() % 100 + 0.5, 4),
+                            "141592"))
+            return out
+
+        E2._fetch_sz_window = fake_sz
+        r1 = E2.call_etf_share("159919", 1)
+        check(r1["building"] is True and r1["progress"]["total"] >= 2
+              and r1["code"] == "159919",
+              "⑮ 深交所首次调用进入后台分窗回补（不阻塞请求）", str(r1["progress"]))
+        check(_wait_idle(E2, ex="sz"), "⑮ 深交所回补结束")
+        spans = [(date.fromisoformat(we) - date.fromisoformat(ws)).days + 1
+                 for _, ws, we in calls]
+        check(all(s <= E2._SZ_WINDOW_DAYS for s in spans)
+              and spans[0] == E2._SZ_WINDOW_DAYS,
+              "⑮ 深交所按 ≤180 天切窗（单次跨度上限约 6 个月）", str(spans))
+
+        exp = sorted({d for _, ws, we in calls
+                      for d in E2._weekdays(ws, we) if d != end})
+        n_calls = len(calls)
+        r2 = E2.call_etf_share("159919", 1)
+        check(r2["building"] is False and r2["pending"] == 0
+              and r2["dates"] == [d.replace("-", "/") for d in exp]
+              and r2["code"] == "159919" and r2["name"] == "沪深300ETF嘉实",
+              "⑮ 深交所回补完成：dates 升序全量、pending=0、展示名走登记表",
+              f"dates={len(r2['dates'])}/{len(exp)} name={r2['name']}")
+        check(len(calls) == n_calls,
+              "⑮ 回补后二次调用零请求（covered 覆盖整窗，刷新未到期）",
+              f"delta={len(calls) - n_calls}")
+        with E2._LOCK:
+            fund = E2._CACHE["funds"]["159919"]
+            covered = [list(x) for x in fund["covered"]]
+            refresh_ok = float(fund["last_refresh_ts"]) > 0
+        check(covered == [[start, end]] and refresh_ok,
+              "⑮ covered 合并为整段 [start, end]，尾部刷新时间戳已记", str(covered))
+
+        with E2._LOCK:
+            E2._CACHE["funds"]["159919"]["last_refresh_ts"] = 0.0
+        r3 = E2.call_etf_share("159919", 1)
+        check(r3["building"] is True and r3["progress"]["total"] == 1
+              and _wait_idle(E2, ex="sz"),
+              "⑮ 尾部刷新到期：只补 1 个近端窗口", str(r3["progress"]))
+        ws, we = calls[-1][1], calls[-1][2]
+        span = (date.fromisoformat(we) - date.fromisoformat(ws)).days + 1
+        check(span == E2._SZ_REFRESH_DAYS and we == end,
+              "⑮ 尾部刷新窗口 = 近 14 天", f"{ws}~{we} span={span}")
+        r4 = E2.call_etf_share("159919", 1)
+        check(r4["building"] is False and len(calls) == n_calls + 1,
+              "⑮ 刷新完成后立即再查不再请求", f"delta={len(calls) - n_calls}")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # C. 全失败路径：不写 covered / series、透传 DataFetchError、冷却不重打
+    tmpdir2 = tempfile.mkdtemp(prefix="etf_share_sz_")
+    try:
+        E3 = _fresh_backend(os.path.join(tmpdir2, "etf_share_cache.json"))
+        boom_calls = []
+
+        def boom_sz(code, ws, we):
+            boom_calls.append((ws, we))
+            raise DataFetchError("模拟深交所失败")
+
+        E3._fetch_sz_window = boom_sz
+        r = E3.call_etf_share("159919", 1)
+        check(r["building"] is True, "⑮ 深交所失败首调仍进入后台回补")
+        check(_wait_idle(E3, ex="sz"), "⑮ 深交所失败回补结束")
+        n_boom = len(boom_calls)
+        raised = None
+        try:
+            E3.call_etf_share("159919", 1)
+        except DataFetchError as exc:
+            raised = str(exc)
+        check(raised is not None and "模拟深交所失败" in raised,
+              "⑮ 深交所全失败且无缓存 → DataFetchError（透传原因）", str(raised))
+        check(len(boom_calls) == n_boom, "⑮ 深交所冷却期内不重打")
+        with E3._LOCK:
+            fund = E3._CACHE["funds"]["159919"]
+            ok = (fund["covered"] == [] and fund["series"] == {}
+                  and fund["last_refresh_ts"] == 0.0)
+        check(ok, "⑮ 深交所失败窗口不写入 covered / series（下次仍会重试）",
+              str(fund)[:120])
+    finally:
+        shutil.rmtree(tmpdir2, ignore_errors=True)
 
 
 # ── 前端真渲染（node）───────────────────────────────────────────────
@@ -802,6 +1028,8 @@ def main():
     test_bad_args()
     test_fetch_one_parsing()
     test_cache_config()
+    test_cache_v1_migration()
+    test_szse_and_multifund()
     test_real_render()
     test_availability()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")

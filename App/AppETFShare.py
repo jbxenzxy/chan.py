@@ -6,28 +6,36 @@ App/AppETFShare.py —— ETF 份额功能域（基金流通份额日频曲线�
 按滚动窗口「近 N 年」（默认 5 年：终点 = date.today()，起点 = 今天往前推
 N 年，对应面板副标题「近5年ETF流通份额变动趋势」）的日频序列绘制曲线。
 
+支持的标的（四只沪深300ETF，国资/汇金托底常买的那一组）：
+  - 上交所：510300（华泰柏瑞）、510330（华夏）、510310（易方达）
+  - 深交所：159919（嘉实）
+
 数据源（在线 + 本地日频缓存，无其它兜底）：
-  - akshare `fund_etf_scale_sse(date="YYYYMMDD")`：上交所每日披露的 ETF
-    基金份额（`query.sse.com.cn` 的 COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L，
+  - 上交所：akshare `fund_etf_scale_sse(date="YYYYMMDD")` —— 上交所每日披露的
+    全市场 ETF 基金份额（`query.sse.com.cn` 的 COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L，
     列：基金代码 / 基金简称 / 统计日期 / 基金份额，单位「份」）。
-  - 每次调用只返回**一个统计日**的全市场 ETF 份额；要复刻五年日频只能按
-    交易日逐日查询（约 1200+ 个工作日）。实测单请求约 1.7s（akshare 每次
-    新建连接），16 线程并发实测约 0.15s/日 ⇒ 首次全量回补约 2~3 分钟。
-  - 故本模块落 {app_data_dir}/etf_share_cache.json 日频缓存：
-      首次打开按「工作日」全量回补（非交易日 / 未披露当日返回空 → 记入
-      no_data，不再重复请求）；之后每次只补最近若干工作日以及缺失日。
-      首次回补在后台守护线程里跑，call_etf_share 立即返回已缓存部分并带
-      building / progress / pending，前端轮询直至补齐。
-  - 非交易日 akshare 内部对空 result 取列会抛 KeyError（"are in the [columns]"），
+    每次调用返回**一个统计日的全市场列表**，所以 510300/510330/510310 共用
+    同一次请求：回补某一只时同一天的三只一起落缓存。
+    单请求约 1.7s（akshare 每次新建连接），16 线程并发约 0.15s/日 ⇒ 首次全量
+    回补约 2~3 分钟；非交易日 / 未披露当日返回空 → 记入 no_data 不再重复请求。
+  - 深交所：深交所基金规模历史接口
+    `https://www.szse.cn/api/report/ShowReport/data`（CATALOGID=scsj_fund_jjgm，
+    jjlb=ETF，txtDm=基金代码，txtStart/txtEnd=日期区间，PAGENO=页码，列：
+    日期 size_date / 基金代码 fund_code / 基金简称 security_short_name /
+    基金规模 current_size，单位「万份」）。akshare 的 `fund_etf_scale_szse()`
+    只给当日快照、没有历史，所以这里直接走该接口：
+      · 单次查询日期跨度上限约 6 个月（实测 183 天可查、351 天返回空）⇒ 按
+        `_SZ_WINDOW_DAYS` 天切窗回补，每窗按 metadata.pagecount 翻页（每页 20 条）；
+      · 缓存记 covered 已覆盖区间，增量只补新露出的区间 + 近 `_SZ_REFRESH_DAYS`
+        天的滚动刷新（防「当日披露晚一天」漏补）。
+  - 上交所非交易日 akshare 内部对空 result 取列会抛 KeyError（"are in the [columns]"），
     本模块把它归为「该日无披露」而不是数据源故障；其它异常（断网 / 超时 /
-    接口变更）保留为失败，不写入 no_data，冷却后重试。
-  - 份额单位：接口为「份」，缓存与对外返回统一换算为「亿份」（落盘保留 4 位、
-    对外 2 位）。1 亿份 = 100 百万份，前端纵轴按 Wind 口径以「百万份」标注。
+    接口变更）保留为失败，不写入 no_data / covered，冷却后重试。
+  - 份额单位：接口为「份」（深交所「万份」），缓存与对外返回统一换算为「亿份」
+    （落盘保留 4 位、对外 2 位）。1 亿份 = 100 百万份，前端纵轴按 Wind 口径以
+    「百万份」标注。
 
-标的：默认 510300（沪深300ETF）。当前只支持上交所 ETF（代码 5 开头）；
-深市 ETF 不在本模块范围，传入返回 BadRequestError。
-
-锁：模块级 `_LOCK`（RLock）保护缓存字典、构建状态与 no_data 集合；
+锁：模块级 `_LOCK`（RLock）保护缓存字典、构建状态与 no_data / covered；
 落盘走 `_SAVE_LOCK` + 临时文件 os.replace 原子替换（`App/*.json` 属运行时
 缓存，不入库）。构建线程为 daemon（服务退出不被首次回补拖住）。
 """
@@ -51,11 +59,19 @@ log = get_logger(__name__)
 # ═══════════════════════════════════════════════════════════════════════
 
 _FUND_CODE = "510300"
-_FUND_NAMES = {"510300": "沪深300ETF"}
+# 展示名（SSOT）：四只沪深300ETF；SSE 官方简称是 300ETF / 华夏300 / HS300ETF，
+# 这里统一成 Wind 口径的中文名，避免同一面板里出现三种叫法。
+_FUND_NAMES = {
+    "510300": "沪深300ETF",
+    "510330": "沪深300ETF华夏",
+    "510310": "沪深300ETF易方达",
+    "159919": "沪深300ETF嘉实",
+}
+_SSE_CODES = tuple(c for c in _FUND_NAMES if c.startswith("5"))
 _DEFAULT_YEARS = 5
 _MIN_YEARS = 1
 _MAX_YEARS = 10
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 _FETCH_WORKERS = 16
 _SAVE_EVERY = 25
 # 最近 7 天内的「无披露」日（可能是尚未披露的当日 / 节假日）：最短重查间隔（秒）
@@ -63,24 +79,51 @@ _RECENT_DAYS = 7
 _RECHECK_SEC = 120.0
 # 出现过抓取失败后的重试冷却（秒）：避免断网时每次轮询都重打全量日期
 _RETRY_COOLDOWN_SEC = 30.0
+# 深交所历史规模接口：地址 / 单窗跨度（天）/ 尾部刷新天数 / 刷新最短间隔（秒）
+_SZ_URL = "https://www.szse.cn/api/report/ShowReport/data"
+_SZ_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/120.0 Safari/537.36"),
+    "Referer": "https://www.szse.cn/market/fund/volume/etf/index.html",
+}
+_SZ_TIMEOUT = 15.0
+_SZ_WINDOW_DAYS = 180
+_SZ_REFRESH_DAYS = 14
+_SZ_REFRESH_SEC = 300.0
+_SZ_MAX_PAGES = 50
+# 深交所分窗并发度：单窗 7 页 × ~2.5s ⇒ 串行 11 窗约 2.5 分钟，6 线程约 40s
+_SZ_WORKERS = 6
 
 
 # ═══════════════════════════════════════════════════════════════════════
 # 模块状态（均由 _LOCK 保护）
 # ═══════════════════════════════════════════════════════════════════════
 
-# {"version": 1, "funds": {code: {"name": str, "series": {YYYY-MM-DD: 亿份},
-#                                 "no_data": {YYYY-MM-DD: "YYYY-MM-DD HH:MM:SS"}}}}
+# {"version": 2, "funds": {code: {
+#     "name": str,
+#     "series": {YYYY-MM-DD: 亿份},
+#     "no_data": {YYYY-MM-DD: "YYYY-MM-DD HH:MM:SS"},   # 上交所无披露日
+#     "covered": [[start, end], ...],                   # 深交所已覆盖区间
+#     "last_refresh_ts": float,                         # 深交所尾部刷新时间戳
+# }}}
 _CACHE = None
-_STATE = {
-    "building": False,
-    "code": None,
-    "done": 0,
-    "total": 0,
-    "last_error": None,
-    "last_fail_ts": 0.0,
-    "started_ts": 0.0,
-}
+
+
+def _new_state() -> dict:
+    return {
+        "building": False,
+        "code": None,
+        "done": 0,
+        "total": 0,
+        "last_error": None,
+        "last_fail_ts": 0.0,
+        "started_ts": 0.0,
+    }
+
+
+# 按交易所分状态：上交所是逐日并发池、深交所是分窗回补，互不阻塞
+_STATE = {"sh": _new_state(), "sz": _new_state()}
 _LOCK = threading.RLock()
 _SAVE_LOCK = threading.Lock()
 
@@ -98,6 +141,38 @@ def _cache_file() -> str:
     return app_config.etf_share_cache_file
 
 
+def _exchange_of(code: str):
+    """代码 → 交易所（'sh' / 'sz'）；非沪深 ETF 代码返回 None。"""
+    if len(code) == 6 and code.isdigit():
+        if code.startswith("5"):
+            return "sh"
+        if code.startswith("1"):
+            return "sz"
+    return None
+
+
+def _merge_covered(ranges) -> list:
+    """合并覆盖区间 [[s, e], ...]（升序、相邻/重叠合并）。非法项直接丢弃。"""
+    cleaned = []
+    for it in ranges or []:
+        if isinstance(it, (list, tuple)) and len(it) == 2:
+            s, e = str(it[0])[:10], str(it[1])[:10]
+            if len(s) == 10 and len(e) == 10 and s <= e:
+                cleaned.append([s, e])
+    cleaned.sort(key=lambda r: r[0])
+    out = []
+    for s, e in cleaned:
+        if out:
+            ps, pe = out[-1]
+            nxt = (date.fromisoformat(pe) + timedelta(days=1)).isoformat()
+            if s <= nxt:
+                if e > pe:
+                    out[-1][1] = e
+                continue
+        out.append([s, e])
+    return out
+
+
 def _load_disk_raw():
     path = _cache_file()
     if not os.path.exists(path):
@@ -108,8 +183,9 @@ def _load_disk_raw():
     except (OSError, ValueError) as exc:
         log.warning(f"[ETF份额] 缓存读取失败，将重建: {path} ({exc})")
         return None
+    # version 1（单基金、无 covered）按迁移口径读入，不丢已回补的 510300 序列
     if (not isinstance(data, dict)
-            or data.get("version") != _CACHE_VERSION
+            or data.get("version") not in (1, _CACHE_VERSION)
             or not isinstance(data.get("funds"), dict)):
         log.info("[ETF份额] 缓存结构过期，将重建")
         return None
@@ -127,6 +203,7 @@ def _ensure_cache_locked() -> dict:
         for code, item in raw.get("funds", {}).items():
             if not isinstance(item, dict):
                 continue
+            code = str(code)
             series = {}
             for d, v in (item.get("series") or {}).items():
                 if isinstance(v, (int, float)) and math.isfinite(v) and v > 0:
@@ -137,10 +214,16 @@ def _ensure_cache_locked() -> dict:
                 nd = {str(k)[:10]: str(v) for k, v in raw_nd.items()}
             elif isinstance(raw_nd, list):      # 兼容万一的旧形（纯日期列表）
                 nd = {str(k)[:10]: "" for k in raw_nd}
-            funds[str(code)] = {
+            try:
+                last_refresh = float(item.get("last_refresh_ts") or 0.0)
+            except (TypeError, ValueError):
+                last_refresh = 0.0
+            funds[code] = {
                 "name": str(item.get("name") or ""),
                 "series": series,
                 "no_data": nd,
+                "covered": _merge_covered(item.get("covered")),
+                "last_refresh_ts": last_refresh,
             }
     _CACHE = {"version": _CACHE_VERSION, "funds": funds}
     return _CACHE
@@ -150,7 +233,8 @@ def _fund_locked(code: str) -> dict:
     cache = _ensure_cache_locked()
     fund = cache["funds"].get(code)
     if fund is None:
-        fund = {"name": _FUND_NAMES.get(code, ""), "series": {}, "no_data": {}}
+        fund = {"name": _FUND_NAMES.get(code, ""), "series": {}, "no_data": {},
+                "covered": [], "last_refresh_ts": 0.0}
         cache["funds"][code] = fund
     elif not fund.get("name"):
         fund["name"] = _FUND_NAMES.get(code, "")
@@ -165,6 +249,8 @@ def _snapshot_locked() -> dict:
             "name": fund.get("name") or _FUND_NAMES.get(code, ""),
             "series": dict(fund["series"]),
             "no_data": dict(fund["no_data"]),
+            "covered": [list(r) for r in (fund.get("covered") or [])],
+            "last_refresh_ts": float(fund.get("last_refresh_ts") or 0.0),
         }
     return {"version": _CACHE_VERSION, "funds": out_funds}
 
@@ -184,15 +270,15 @@ def _save_disk(snapshot: dict) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# 数据源：akshare 上交所每日 ETF 份额
+# 数据源：上交所每日 ETF 份额（akshare fund_etf_scale_sse）
 # ═══════════════════════════════════════════════════════════════════════
 
-def _fetch_one(code: str, ymd: str):
-    """拉单个统计日该 ETF 的份额。
+def _fetch_sse_day(ymd: str, codes):
+    """拉上交所单个统计日的全市场 ETF 份额，抽出 codes 里的基金。
 
-    返回 (ymd, shares_yi | None, fund_name)：
-      - shares_yi 为 None：当日无该基金披露（非交易日 / 尚未披露 / 代码不在列表），
-        由调用方记入 no_data；不视为失败。
+    返回 (ymd, {code: (shares_yi, fund_name)})：
+      - 当日无披露（非交易日 / 尚未披露）或 codes 都未命中 → {}，由调用方记
+        no_data；不视为失败。
       - 请求失败 / 依赖缺失 / 返回结构异常：抛 DataFetchError（不写入 no_data）。
     """
     try:
@@ -209,30 +295,119 @@ def _fetch_one(code: str, ymd: str):
         # akshare 对空 result 建 DataFrame 后取列会抛 KeyError("None of [...] are in
         # the [columns]")：非交易日 / 当日尚未披露都是这条路径。
         if "are in the [columns]" in str(exc):
-            return ymd, None, ""
+            return ymd, {}
         raise DataFetchError(f"上交所 ETF 份额返回异常 {ymd}: {exc}") from exc
     except DataFetchError:
         raise
     except Exception as exc:
         raise DataFetchError(f"上交所 ETF 份额请求失败 {ymd}: {exc}") from exc
     if df is None or len(df) == 0:
-        return ymd, None, ""
+        return ymd, {}
+    want = set(codes)
+    vals = {}
     try:
-        codes = df["基金代码"].astype(str).str.zfill(6)
-        hit = df[codes == code]
+        raw_codes = df["基金代码"].astype(str).str.strip()
+        for idx in range(len(df)):
+            row = df.iloc[idx]
+            c = str(raw_codes.iloc[idx]).zfill(6)
+            if c not in want:
+                continue
+            try:
+                fv = float(row["基金份额"])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fv) or fv <= 0:
+                continue
+            name = _FUND_NAMES.get(c) or str(row.get("基金简称") or "")
+            vals[c] = (round(fv / 1e8, 4), name)
     except Exception as exc:
         raise DataFetchError(f"上交所 ETF 份额返回结构异常 {ymd}: {exc}") from exc
-    if hit.empty:
+    return ymd, vals
+
+
+def _fetch_one(code: str, ymd: str):
+    """单只基金、单个统计日的上交所份额（`_fetch_sse_day` 的单基金便捷封装）。
+
+    返回 (ymd, shares_yi | None, fund_name)；无披露返回 (ymd, None, "")。
+    """
+    ymd, vals = _fetch_sse_day(ymd, (code,))
+    if code not in vals:
         return ymd, None, ""
-    row = hit.iloc[0]
+    v, name = vals[code]
+    return ymd, v, name
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 数据源：深交所每日 ETF 份额（深交所「基金规模」历史接口）
+# ═══════════════════════════════════════════════════════════════════════
+
+def _sz_request(params: dict) -> dict:
+    """单次请求深交所基金规模 JSON，返回第一张表（metadata/data）。"""
     try:
-        fv = float(row["基金份额"])
-    except (TypeError, ValueError):
-        return ymd, None, ""
-    if not math.isfinite(fv) or fv <= 0:
-        return ymd, None, ""
-    name = _FUND_NAMES.get(code) or str(row.get("基金简称") or "")
-    return ymd, round(fv / 1e8, 4), name
+        import requests
+    except Exception as exc:
+        raise DataFetchError(f"深交所 ETF 份额数据源依赖缺失（requests）: {exc}") from exc
+    try:
+        r = requests.get(_SZ_URL, params=params, headers=_SZ_HEADERS,
+                         timeout=_SZ_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as exc:
+        raise DataFetchError(f"深交所 ETF 份额请求失败: {exc}") from exc
+    if not (isinstance(data, list) and data and isinstance(data[0], dict)):
+        raise DataFetchError("深交所 ETF 份额返回结构异常")
+    return data[0]
+
+
+def _fetch_sz_window(code: str, start_iso: str, end_iso: str):
+    """拉深交所某只 ETF 在 [start_iso, end_iso] 的每日份额（万份 → 亿份）。
+
+    返回 [(ymd, shares_yi, name), ...] 升序；空区间返回 []；
+    网络 / 返回结构异常抛 DataFetchError（调用方据此不更新 covered）。
+    """
+    seen = {}
+    page = 0
+    pages = 1
+    while page < pages and page < _SZ_MAX_PAGES:
+        page += 1
+        params = {
+            "SHOWTYPE": "JSON",
+            "CATALOGID": "scsj_fund_jjgm",
+            "jjlb": "ETF",
+            "txtDm": code,
+            "txtStart": start_iso,
+            "txtEnd": end_iso,
+            "PAGENO": str(page),
+        }
+        table = _sz_request(params)
+        md = table.get("metadata") or {}
+        try:
+            pages = max(1, int(md.get("pagecount") or 1))
+        except (TypeError, ValueError):
+            pages = 1
+        rows = table.get("data") or []
+        if not rows:
+            break
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rc = str(row.get("fund_code") or "").strip().zfill(6)
+            if rc != code:
+                continue
+            ymd = str(row.get("size_date") or "")[:10]
+            if len(ymd) != 10:
+                continue
+            raw = str(row.get("current_size") or "").replace(",", "").strip()
+            try:
+                fv = float(raw)
+            except (TypeError, ValueError):
+                continue
+            # 接口单位「万份」；1 亿份 = 10000 万份
+            if not math.isfinite(fv) or fv <= 0:
+                continue
+            name = _FUND_NAMES.get(code) or str(row.get("security_short_name") or "")
+            seen[ymd] = (round(fv / 1e4, 4), name)
+    return [(d, seen[d][0], seen[d][1]) for d in sorted(seen)]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -259,7 +434,7 @@ def _shift_years(d: date, years: int) -> date:
 
 
 def _needs_prefetch(ymd: str, no_data: dict, today_iso: str) -> bool:
-    """该工作日是否需要（重新）请求。
+    """该工作日是否需要（重新）请求（上交所口径）。
 
     - 从没查过 → 需要；
     - 查过且无披露（no_data）：
@@ -280,75 +455,225 @@ def _needs_prefetch(ymd: str, no_data: dict, today_iso: str) -> bool:
     return (datetime.now() - t).total_seconds() >= _RECHECK_SEC
 
 
+def _uncovered_ranges(start_iso: str, end_iso: str, covered) -> list:
+    """[start_iso, end_iso] 中不在 covered 里的区间（升序、闭区间）。"""
+    cur = date.fromisoformat(start_iso)
+    end = date.fromisoformat(end_iso)
+    out = []
+    for s, e in _merge_covered(covered):
+        if e < start_iso or s > end_iso:
+            continue
+        s2 = max(s, start_iso)
+        e2 = min(e, end_iso)
+        if cur.isoformat() < s2:
+            out.append([cur.isoformat(),
+                        (date.fromisoformat(s2) - timedelta(days=1)).isoformat()])
+        nxt = date.fromisoformat(e2) + timedelta(days=1)
+        if nxt > cur:
+            cur = nxt
+    if cur <= end:
+        out.append([cur.isoformat(), end.isoformat()])
+    return out
+
+
+def _chunk_range(start_iso: str, end_iso: str, max_days: int = _SZ_WINDOW_DAYS):
+    """把闭区间切成跨度不超过 max_days 个自然日的小窗。"""
+    cur = date.fromisoformat(start_iso)
+    end = date.fromisoformat(end_iso)
+    out = []
+    while cur <= end:
+        nxt = min(end, cur + timedelta(days=max_days - 1))
+        out.append((cur.isoformat(), nxt.isoformat()))
+        cur = nxt + timedelta(days=1)
+    return out
+
+
+def _merge_windows(windows):
+    """合并重叠 / 相邻且合并后不超 _SZ_WINDOW_DAYS 的窗口；保留 is_refresh 或。"""
+    items = sorted(windows, key=lambda w: w[0])
+    out = []
+    for ws, we, ir in items:
+        if out:
+            ps, pe, pir = out[-1]
+            span = (date.fromisoformat(we) - date.fromisoformat(ps)).days + 1
+            nxt = (date.fromisoformat(pe) + timedelta(days=1)).isoformat()
+            if ws <= nxt and span <= _SZ_WINDOW_DAYS:
+                if we > pe:
+                    out[-1] = (ps, we, pir or ir)
+                else:
+                    out[-1] = (ps, pe, pir or ir)
+                continue
+        out.append((ws, we, ir))
+    return out
+
+
+def _sz_plan_windows(start_iso: str, end_iso: str, fund: dict, now: float):
+    """深交所回补计划：未覆盖区间切窗 + 到期的尾部刷新窗口；返回 [(ws,we,is_refresh)]。"""
+    todo = []
+    for s, e in _uncovered_ranges(start_iso, end_iso, fund.get("covered") or []):
+        for ws, we in _chunk_range(s, e):
+            todo.append((ws, we, False))
+    due = (now - float(fund.get("last_refresh_ts") or 0.0)) >= _SZ_REFRESH_SEC
+    if due:
+        rs = max(start_iso,
+                 (date.fromisoformat(end_iso) - timedelta(days=_SZ_REFRESH_DAYS - 1)).isoformat())
+        re_ = end_iso
+        hit = False
+        marked = []
+        for ws, we, ir in todo:
+            if ws <= rs and we >= re_:
+                marked.append((ws, we, True))
+                hit = True
+            else:
+                marked.append((ws, we, ir))
+        todo = marked
+        if not hit:
+            todo.append((rs, re_, True))
+    return _merge_windows(todo)
+
+
 # ═══════════════════════════════════════════════════════════════════════
-# 后台回补（daemon 线程池）
+# 后台回补（daemon 线程；上交所线程池，深交所单线程分窗）
 # ═══════════════════════════════════════════════════════════════════════
 
-def _build_worker(code: str, todo_q: queue.Queue) -> None:
-    """从队列逐日取数并写回内存缓存；每 _SAVE_EVERY 条 / 最后一条落盘一次。"""
+def _build_sse_worker(codes, todo_q: queue.Queue) -> None:
+    """上交所：从队列逐日取数，一次请求回填 codes 里全部基金。"""
+    st = _STATE["sh"]
     while True:
         try:
             ymd = todo_q.get_nowait()
         except queue.Empty:
             return
         failed = None
-        name = ""
-        val = None
+        vals = {}
         try:
-            _, val, name = _fetch_one(code, ymd)
+            _, vals = _fetch_sse_day(ymd, codes)
         except Exception as exc:        # noqa: BLE001 —— 单日失败不拖垮整批
             failed = str(exc)
         now = _now_str()
         finished = False
         with _LOCK:
-            fund = _fund_locked(code)
             if failed is None:
-                if name and not fund.get("name"):
-                    fund["name"] = name
-                if val is None:
-                    fund["no_data"][ymd] = now
-                else:
-                    fund["series"][ymd] = val
-                    fund["no_data"].pop(ymd, None)
-                    _STATE["last_error"] = None
+                for c in codes:
+                    fund = _fund_locked(c)
+                    if c in vals:
+                        v, nm = vals[c]
+                        if nm and not fund.get("name"):
+                            fund["name"] = nm
+                        fund["series"][ymd] = v
+                        fund["no_data"].pop(ymd, None)
+                    else:
+                        fund["no_data"][ymd] = now
+                st["last_error"] = None
             else:
-                _STATE["last_error"] = failed
-                _STATE["last_fail_ts"] = time.time()
-            _STATE["done"] += 1
-            remaining = _STATE["total"] - _STATE["done"]
+                st["last_error"] = failed
+                st["last_fail_ts"] = time.time()
+            st["done"] += 1
+            remaining = st["total"] - st["done"]
             if remaining <= 0:
-                _STATE["building"] = False
+                st["building"] = False
                 finished = True
             # 在 _LOCK 内落盘：保证写盘顺序与 done 顺序一致（否则先取快照的线程
             # 可能后抢到文件锁，把更旧的快照盖到最终快照上），同时让外部观察到
             # building=False 时缓存文件已是最新。
-            if _STATE["done"] % _SAVE_EVERY == 0 or remaining <= 0:
+            if st["done"] % _SAVE_EVERY == 0 or remaining <= 0:
                 _save_disk(_snapshot_locked())
-            elapsed = time.time() - float(_STATE.get("started_ts") or time.time())
-            done_now = _STATE["done"]
-            total_now = _STATE["total"]
-            items = len(fund["series"])
+            elapsed = time.time() - float(st.get("started_ts") or time.time())
+            done_now = st["done"]
+            total_now = st["total"]
+            code_log = st.get("code")
+            items = sum(len(_fund_locked(c)["series"]) for c in codes)
         if finished:
-            log.info(f"[ETF份额] 回补结束: code={code} 本次 {done_now}/{total_now} 日，"
-                     f"累计 {items} 个交易日，耗时 {elapsed:.1f}s"
+            log.info(f"[ETF份额] 上交所回补结束: code={code_log} 本次 "
+                     f"{done_now}/{total_now} 日，覆盖 {len(codes)} 只基金，"
+                     f"各基金累计最多 {items} 个交易日，耗时 {elapsed:.1f}s"
                      + (f"，末次错误: {failed}" if failed else ""))
 
 
-def _start_build_locked(code: str, todo) -> None:
-    """启动一次后台回补（调用方必须持 _LOCK 且确认当前无构建在跑）。"""
-    _STATE["building"] = True
-    _STATE["code"] = code
-    _STATE["done"] = 0
-    _STATE["total"] = len(todo)
-    _STATE["last_error"] = None
-    _STATE["started_ts"] = time.time()
+def _start_sse_build_locked(code: str, missing) -> None:
+    """启动上交所后台回补（调用方必须持 _LOCK 且确认当前无构建在跑）。"""
+    st = _STATE["sh"]
+    st["building"] = True
+    st["code"] = code
+    st["done"] = 0
+    st["total"] = len(missing)
+    st["last_error"] = None
+    st["started_ts"] = time.time()
+    # 一次请求能拿到全市场清单：把登记的上交所代码全带上，一次回补三只一起填
+    codes = tuple(sorted(set(_SSE_CODES) | {code}))
     q = queue.Queue()
-    for d in todo:
+    for d in missing:
         q.put(d)
-    n = max(1, min(_FETCH_WORKERS, len(todo)))
+    n = max(1, min(_FETCH_WORKERS, len(missing)))
     for i in range(n):
-        t = threading.Thread(target=_build_worker, args=(code, q),
-                             name=f"etf-share-{code}-{i}", daemon=True)
+        t = threading.Thread(target=_build_sse_worker, args=(codes, q),
+                             name=f"etf-share-sh-{i}", daemon=True)
+        t.start()
+
+
+def _build_sz_worker(code: str, todo_q: queue.Queue) -> None:
+    """深交所：从队列逐窗取数并写回缓存；每完成一窗落盘一次。"""
+    st = _STATE["sz"]
+    while True:
+        try:
+            ws, we, is_refresh = todo_q.get_nowait()
+        except queue.Empty:
+            return
+        failed = None
+        rows = []
+        try:
+            rows = _fetch_sz_window(code, ws, we)
+        except Exception as exc:        # noqa: BLE001 —— 单窗失败不拖垮其余
+            failed = str(exc)
+        finished = False
+        with _LOCK:
+            fund = _fund_locked(code)
+            if failed is None:
+                for ymd, val, nm in rows:
+                    if nm and not fund.get("name"):
+                        fund["name"] = nm
+                    fund["series"][ymd] = val
+                fund["covered"] = _merge_covered(
+                    list(fund.get("covered") or []) + [[ws, we]])
+                if is_refresh:
+                    fund["last_refresh_ts"] = time.time()
+                st["last_error"] = None
+            else:
+                st["last_error"] = failed
+                st["last_fail_ts"] = time.time()
+            st["done"] += 1
+            remaining = st["total"] - st["done"]
+            if remaining <= 0:
+                st["building"] = False
+                finished = True
+            _save_disk(_snapshot_locked())
+            elapsed = time.time() - float(st.get("started_ts") or time.time())
+            done_now = st["done"]
+            total_now = st["total"]
+            items = len(fund["series"])
+        if finished:
+            log.info(f"[ETF份额] 深交所回补结束: code={code} 本次 "
+                     f"{done_now}/{total_now} 窗，累计 {items} 个交易日，"
+                     f"耗时 {elapsed:.1f}s"
+                     + (f"，末次错误: {failed}" if failed else ""))
+
+
+def _start_sz_build_locked(code: str, windows) -> None:
+    """启动深交所后台回补（调用方必须持 _LOCK 且确认当前无构建在跑）。"""
+    st = _STATE["sz"]
+    st["building"] = True
+    st["code"] = code
+    st["done"] = 0
+    st["total"] = len(windows)
+    st["last_error"] = None
+    st["started_ts"] = time.time()
+    q = queue.Queue()
+    for w in windows:
+        q.put(w)
+    n = max(1, min(_SZ_WORKERS, len(windows)))
+    for i in range(n):
+        t = threading.Thread(target=_build_sz_worker, args=(code, q),
+                             name=f"etf-share-sz-{i}", daemon=True)
         t.start()
 
 
@@ -359,7 +684,8 @@ def _start_build_locked(code: str, todo) -> None:
 def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
     """ETF 基金流通份额日频数据（最近 years 年，默认 5 年）。
 
-    - 入参：code 默认 "510300"（仅支持上交所 5 开头代码）；years 1~10。
+    - 入参：code 默认 "510300"（上交所 5 开头 / 深交所 1 开头的 6 位 ETF 代码，
+      面板预置 510300 / 510330 / 510310 / 159919）；years 1~10。
     - 返回 {code, name, dates(斜杠 %Y/%m/%d), shares(亿份, 2 位小数),
       stats:{peak, peak_date, current, current_date, peak_ratio},
       building, progress:{done, total}, pending}；数据源失败抛 DataFetchError，
@@ -370,8 +696,10 @@ def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
     code = (code or _FUND_CODE).strip()
     if not (len(code) == 6 and code.isdigit()):
         raise BadRequestError(f"ETF 代码非法: {code!r}（应为 6 位数字）")
-    if not code.startswith("5"):
-        raise BadRequestError(f"ETF份额目前仅支持上交所 ETF（代码 5 开头）: {code}")
+    ex = _exchange_of(code)
+    if ex is None:
+        raise BadRequestError(
+            f"ETF份额仅支持上交所（5 开头）/深交所（1 开头）ETF: {code}")
     try:
         years = int(years)
     except (TypeError, ValueError):
@@ -391,28 +719,39 @@ def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
     with _LOCK:
         fund = _fund_locked(code)
         weekdays = _weekdays(start_iso, end_iso)
-        missing = [d for d in weekdays
-                   if d not in fund["series"]
-                   and _needs_prefetch(d, fund["no_data"], end_iso)]
+        st = _STATE[ex]
         now = time.time()
-        can_start = (not _STATE["building"]
-                     and now - float(_STATE["last_fail_ts"] or 0.0) >= _RETRY_COOLDOWN_SEC)
-        if missing and can_start:
-            log.info(f"[ETF份额] 启动回补: code={code} 待补 {len(missing)} 个工作日 "
-                     f"（{missing[0]} ~ {missing[-1]}）")
-            _start_build_locked(code, missing)
-        building = bool(_STATE["building"])
-        done = int(_STATE["done"])
-        total = int(_STATE["total"])
-        last_error = _STATE["last_error"]
+        can_start = (not st["building"]
+                     and now - float(st["last_fail_ts"] or 0.0) >= _RETRY_COOLDOWN_SEC)
+        if ex == "sh":
+            missing = [d for d in weekdays
+                       if d not in fund["series"]
+                       and _needs_prefetch(d, fund["no_data"], end_iso)]
+            if missing and can_start:
+                log.info(f"[ETF份额] 启动上交所回补: code={code} 待补 {len(missing)} "
+                         f"个工作日（{missing[0]} ~ {missing[-1]}）")
+                _start_sse_build_locked(code, missing)
+        else:
+            windows = _sz_plan_windows(start_iso, end_iso, fund, now)
+            if windows and can_start:
+                log.info(f"[ETF份额] 启动深交所回补: code={code} 待补 "
+                         f"{len(windows)} 窗（{windows[0][0]} ~ {windows[-1][1]}）")
+                _start_sz_build_locked(code, windows)
+        building = bool(st["building"])
+        done = int(st["done"])
+        total = int(st["total"])
+        last_error = st["last_error"]
         series = dict(fund["series"])
         no_data = dict(fund["no_data"])
         name = fund.get("name") or _FUND_NAMES.get(code, "") or code
         if building:
             pending = 0
-        else:
+        elif ex == "sh":
             pending = sum(1 for d in weekdays
                           if d not in series and _needs_prefetch(d, no_data, end_iso))
+        else:
+            pending = sum(len(_weekdays(s, e)) for s, e in
+                          _uncovered_ranges(start_iso, end_iso, fund.get("covered") or []))
 
     if not series and not building and last_error:
         raise DataFetchError(last_error)

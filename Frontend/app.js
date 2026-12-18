@@ -11873,18 +11873,36 @@
 
 // ══════════════════════════════════════════════════════════════════
         // [COMPONENT] EtfSharePanel —— ETF份额面板（右上角「ETF份额」按钮）
-        // 数据源：上交所每日披露的 ETF 基金份额（akshare fund_etf_scale_sse；
-        // 后端 App/AppETFShare.py 逐交易日查询并落本地日频缓存）。默认展示
-        // 510300 沪深300ETF 近 5 年日频流通份额，版式照 Wind「区间基金流通份额
-        // 变动趋势」：白底、蓝色折线 + 浅蓝面积、左右纵轴「百万份」、
-        // 底部日期轴与图例、头部红色基金名 + 趋势说明。
+        // 数据源：上交所每日披露的 ETF 基金份额（akshare fund_etf_scale_sse）+
+        // 深交所「基金规模」历史接口（159919）；后端 App/AppETFShare.py 分别按
+        // 交易日 / 日期窗口回补并落本地日频缓存。面板顶部四个页签对应四只
+        // 沪深300ETF（510300 华泰柏瑞 / 510330 华夏 / 510310 易方达 / 159919 嘉实），
+        // 切换只改 _etfShareCode 并带 code 重取；默认 510300。版式照 Wind
+        // 「区间基金流通份额变动趋势」：白底、蓝色折线 + 浅蓝面积、左右纵轴
+        // 「百万份」、底部日期轴与图例、头部红色基金名 + 趋势说明 + 峰值标注。
         // 与两融余额 / 盘后量能 / PE-BAND 互斥（同一浮层位置）；按钮能否点由
         // syncDataBtnState() 按 av.panels（股票日K）决定。
-        // 首次全量回补约 2~3 分钟：后端立即返回已缓存部分 + building/progress，
-        // 本面板轮询直到补齐（building=false 且 pending=0 才停）。
+        // 首次全量回补约 2~3 分钟（上交所逐日并发；深交所分窗并发约 1 分钟）：
+        // 后端立即返回已缓存部分 + building/progress，本面板轮询直到补齐
+        // （building=false 且 pending=0 才停）。
 // ══════════════════════════════════════════════════════════════════
 
         var _etfShareTimer = null;
+        // 当前选中的 ETF（四只沪深300ETF：510300 华泰柏瑞 / 510330 华夏 /
+        // 510310 易方达 / 159919 嘉实）；页签切换只改这个值再重取
+        var _etfShareCode = "510300";
+
+        window.switchEtfShareFund = function(code) {
+            if (!code) return;
+            _etfShareCode = code;
+            var tabs = document.querySelectorAll("#etf-share-tabs .etf-tab");
+            for (var i = 0; i < tabs.length; i++) {
+                var c = tabs[i].getAttribute("data-code");
+                tabs[i].classList.toggle("active", c === _etfShareCode);
+            }
+            var panel = document.getElementById("etf-share-panel");
+            if (panel && panel.classList.contains("show")) loadEtfShareData();
+        };
 
         window.toggleEtfSharePanel = function() {
             var btn = document.getElementById("btn-etf-share");
@@ -11922,12 +11940,14 @@
 
         function loadEtfShareData() {
             if (_etfShareTimer) { clearTimeout(_etfShareTimer); _etfShareTimer = null; }
-            fetch("/api/etf-share/read")
+            var reqCode = _etfShareCode;   // 记下发请求时选中的基金，防切换后旧响应覆盖新面板
+            fetch("/api/etf-share/read?code=" + encodeURIComponent(reqCode))
                 .then(function(resp) {
                     if (!resp.ok) return resp.json().then(function(e) { throw new Error(e.detail || e.error || "查询失败"); });
                     return resp.json();
                 })
                 .then(function(data) {
+                    if (reqCode !== _etfShareCode) return;   // 已切到别的基金：丢弃旧响应
                     renderEtfShareChart(data);
                     var panel = document.getElementById("etf-share-panel");
                     if (!panel || !panel.classList.contains("show")) return;
@@ -11940,6 +11960,7 @@
                     }
                 })
                 .catch(function(err) {
+                    if (reqCode !== _etfShareCode) return;
                     var empty = document.getElementById("etf-share-empty");
                     var canvas = document.getElementById("etf-share-chart");
                     var status = document.getElementById("etf-share-status");

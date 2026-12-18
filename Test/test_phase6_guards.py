@@ -129,8 +129,8 @@ WINDOW_INLINE_BRIDGES = {
     "closeBacktestPanel",
     # 两融余额面板（app.html 内联 onclick）
     "toggleMarginPanel", "closeMarginPanel",
-    # ETF份额面板（app.html 顶栏按钮 + 面板关闭键内联 onclick）
-    "toggleEtfSharePanel", "closeEtfSharePanel",
+    # ETF份额面板（app.html 顶栏按钮 + 面板关闭键 + 四只基金页签内联 onclick）
+    "toggleEtfSharePanel", "closeEtfSharePanel", "switchEtfShareFund",
     #   toggleEnergyPanel <- app.html  onclick="toggleEnergyPanel()"（顶栏「盘中量能」）
     #     2026-11-26：与 amo/margin 同一范式，业务函数在 IIFE 闭包内故必须挂 window。
     #     注意它**不进** syncDataBtnState() 的灰化名单（期货页/任意周期都可点）。

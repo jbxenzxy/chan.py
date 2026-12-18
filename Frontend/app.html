@@ -315,6 +315,14 @@
             <span class="amo-close" onclick="closeEtfSharePanel()" title="关闭面板">×</span>
         </div>
         <div class="amo-body">
+            <!-- 四只沪深300ETF页签（国资托底常买的一组：510300 华泰柏瑞 / 510330 华夏 /
+                 510310 易方达 / 159919 嘉实）：点击只切换当前基金，数据走同一接口的 code 参数 -->
+            <div class="etf-tabs" id="etf-share-tabs">
+                <button class="etf-tab active" data-code="510300" onclick="switchEtfShareFund('510300')" title="华泰柏瑞沪深300ETF（510300）">510300 华泰柏瑞</button>
+                <button class="etf-tab" data-code="510330" onclick="switchEtfShareFund('510330')" title="华夏沪深300ETF（510330）">510330 华夏</button>
+                <button class="etf-tab" data-code="510310" onclick="switchEtfShareFund('510310')" title="易方达沪深300ETF（510310）">510310 易方达</button>
+                <button class="etf-tab" data-code="159919" onclick="switchEtfShareFund('159919')" title="嘉实沪深300ETF（159919）">159919 嘉实</button>
+            </div>
             <canvas id="etf-share-chart" width="660" height="300"></canvas>
             <div class="amo-stats" id="etf-share-stats">
                 <div class="amo-stat"><span class="amo-label">峰值份额</span><span class="amo-value" id="etf-share-peak">--</span></div>
