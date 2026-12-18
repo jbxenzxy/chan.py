@@ -868,7 +868,6 @@
         .etf-panel { width: 600px; background: #ffffff; border-color: #d0d0d0; }
         .etf-panel .amo-header { background: #ffffff; border-bottom: 1px solid #eeeeee; }
         .etf-panel .amo-title { color: #333333; }
-        .etf-panel .etf-name { color: #e02020; font-size: 14px; font-weight: 700; margin-right: 8px; white-space: nowrap; }
         .etf-panel .etf-sub { color: #333333; font-size: 13px; font-weight: 600; }
         /* 标题栏指数单选（300 / 500 / 1000 / 科创50 / 创业板）：原生 radio +
            面板强调红 accent-color，与股票扫描的「扫描周期」单选同款。 */

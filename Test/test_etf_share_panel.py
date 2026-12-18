@@ -134,8 +134,11 @@ def test_static():
           "① 按钮文案与内联事件", html[i_etf:i_etf + 220])
     check('id="etf-share-panel"' in html and 'id="etf-share-chart"' in html
           and all(f'id="etf-share-{k}"' in html
-                  for k in ("name", "peak", "current", "shrink", "empty", "status", "stats")),
-          "① 面板骨架：canvas + 基金名 + 三格统计 + 空态 + 进度行齐全")
+                  for k in ("peak", "current", "shrink", "empty", "status", "stats")),
+          "① 面板骨架：canvas + 三格统计 + 空态 + 进度行齐全")
+    check('id="etf-share-name"' not in html and "etf-share-name" not in js
+          and ".etf-name" not in css and "etf-name" not in html,
+          "① 红字基金名已移除（正文只留 ETF 页签，展示代码 + 管理人）")
     check('onclick="closeEtfSharePanel()"' in html,
           "① 面板关闭键绑定 closeEtfSharePanel()")
     check('<span class="etf-sub">近5年ETF流通份额：</span>' in html
@@ -175,12 +178,12 @@ def test_static():
     check(".etf-tabs" in css and ".etf-tab.active" in css,
           "① CSS：页签行样式 + 选中态")
     check(".etf-panel" in css and "#etf-share-chart" in css
-          and ".etf-panel .etf-name" in css,
-          "① CSS：白底 ETF 面板 + 300px 画布 + 红色基金名")
+          and ".etf-panel .etf-name" not in css,
+          "① CSS：白底 ETF 面板 + 300px 画布，无红字基金名")
     check(".etf-indices" in css and ".etf-radio" in css
           and '.etf-radio input[type="radio"]' in css
           and ".etf-navrow" in css,
-          "① CSS：标题栏指数单选（accent 红色）+ 基金名与页签同行")
+          "① CSS：标题栏指数单选（accent 红色）+ 页签行")
 
     check("[COMPONENT] EtfSharePanel" in js, "② 组件区块 EtfSharePanel 在位")
     for fn in ("loadEtfShareData", "renderEtfShareChart", "fmtEtfYi",
@@ -355,8 +358,8 @@ def test_backend_build_and_cache():
               and stats["current_date"] == want_dates[-1]
               and stats["peak_ratio"] == round(shares[-1] / shares[peak_i] * 100.0, 2),
               "⑤ stats 峰值/当前/缩至峰值 与序列同源同口径", str(stats))
-        check(second["name"] == "沪深300" and second["code"] == "510300",
-              "⑤ 返回基金名与代码")
+        check(second["name"] == "华泰柏瑞" and second["code"] == "510300",
+              "⑤ 返回展示名（基金管理人）与代码")
         check(len(second["dates"]) == len(expected_iso)
               and len(calls) == len(weekdays),
               "⑤ 每个工作日恰好请求一次（含被判定无披露的节假日）",
@@ -529,8 +532,8 @@ def test_fetch_one_parsing():
               "⑩ akshare 入参为紧凑格式 YYYYMMDD（ISO 日期必须转换，否则 STAT_DATE 非法返回空表）",
               str(seen_dates))
         check(got[0] == "2025-12-31" and abs(got[1] - 888.2959) < 1e-4
-              and got[2] == "沪深300",
-              "⑩ 命中：份→亿份换算（8882958.77 万份 → 888.2959 亿份）+ 名称",
+              and got[2] == "华泰柏瑞",
+              "⑩ 命中：份→亿份换算（8882958.77 万份 → 888.2959 亿份）+ 展示名（管理人）",
               str(got))
         check(E._fetch_one("510999", "20251231")[1] is None,
               "⑩ 未命中该基金 → None（记 no_data）")
@@ -611,12 +614,13 @@ def test_cache_config():
     check(tuple(E._SSE_CODES) == ("510300", "510330", "510310", "510500",
                                   "512500", "512100", "560010", "588000",
                                   "588080")
-          and E._FUND_NAMES.get("159919") == "沪深300"
-          and E._FUND_NAMES.get("510330") == "沪深300"
-          and E._FUND_NAMES.get("159915") == "创业板"
-          and E._FUND_NAMES.get("588000") == "科创50"
+          and E._FUND_NAMES.get("159919") == "嘉实"
+          and E._FUND_NAMES.get("510330") == "华夏"
+          and E._FUND_NAMES.get("159915") == "易方达"
+          and E._FUND_NAMES.get("588000") == "华夏"
           and len(E._FUND_NAMES) == 14,
-          "⑪ 红字展示名为指数名（沪深300/中证500/中证1000/科创50/创业板）"
+          "⑪ API 展示名为基金管理人（华泰柏瑞/华夏/易方达/嘉实/南方/广发/富国，"
+          "面板不展示红字、只留页签）"
           "⑪ 五组 14 只 ETF 登记表（上交所 9 只 + 深交所 5 只）",
           str(E._FUND_NAMES))
 
@@ -680,8 +684,8 @@ def test_szse_and_multifund():
         rows = E._fetch_sz_window("159919", "2026-06-01", "2026-06-30")
     finally:
         E._sz_request = orig_req
-    check(rows == [("2026-06-16", 210.0, "沪深300"),
-                   ("2026-06-18", 213.3832, "沪深300")],
+    check(rows == [("2026-06-16", 210.0, "嘉实"),
+                   ("2026-06-18", 213.3832, "嘉实")],
           "⑮ 深交所窗口解析：万份→亿份、升序、过滤非本基金、按 pagecount 翻页",
           str(rows))
     check(len(seen_params) == 2
@@ -792,8 +796,8 @@ def test_szse_and_multifund():
         r2 = E2.call_etf_share("159919", 1)
         check(r2["building"] is False and r2["pending"] == 0
               and r2["dates"] == [d.replace("-", "/") for d in exp]
-              and r2["code"] == "159919" and r2["name"] == "沪深300",
-              "⑮ 深交所回补完成：dates 升序全量、pending=0、展示名走登记表",
+              and r2["code"] == "159919" and r2["name"] == "嘉实",
+              "⑮ 深交所回补完成：dates 升序全量、pending=0、展示名走登记表（管理人）",
               f"dates={len(r2['dates'])}/{len(exp)} name={r2['name']}")
         check(len(calls) == n_calls,
               "⑮ 回补后二次调用零请求（covered 覆盖整窗，刷新未到期）",
@@ -936,7 +940,7 @@ function mk(id){
             contains: function(k){ return !!this._s[k]; } },
         getContext: function(){ return ctx; } };
 }
-var ids = ["etf-share-chart", "etf-share-name", "etf-share-empty",
+var ids = ["etf-share-chart", "etf-share-empty",
            "etf-share-status", "etf-share-current", "etf-share-peak",
            "etf-share-shrink"];
 var els = {};
@@ -946,7 +950,6 @@ var document = { getElementById: function(id){ return els[id] || null; } };
 var DATA = %DATA%;
 renderEtfShareChart(DATA);
 var out = {
-    name: els["etf-share-name"].textContent,
     current: els["etf-share-current"].textContent,
     peak: els["etf-share-peak"].textContent,
     shrink: els["etf-share-shrink"].textContent,
@@ -967,7 +970,7 @@ renderEtfShareChart(EMPTY);
 out.empty2 = els["etf-share-empty"].textContent;
 out.empty2Display = els["etf-share-empty"].style.display;
 out.empty2Strokes = rec.strokes;
-var BUILDING0 = {code: "510300", name: "沪深300", dates: [], shares: [],
+var BUILDING0 = {code: "510300", name: "华泰柏瑞", dates: [], shares: [],
                  stats: {peak: null, current: null, peak_ratio: null},
                  building: true, progress: {done: 12, total: 1215}, pending: 0};
 rec.texts = []; els["etf-share-empty"].style.display = "none";
@@ -1038,7 +1041,7 @@ def test_real_render():
               850.0, 750.6, 607.22]
     ratio = round(607.22 / 888.3 * 100.0, 2)
     dirty = {
-        "code": "510300", "name": "沪深300",
+        "code": "510300", "name": "华泰柏瑞",
         "dates": dates, "shares": shares,
         "stats": {"peak": 888.3, "peak_date": "2024/12/26",
                   "current": 607.22, "current_date": "2026/12/17",
@@ -1054,7 +1057,6 @@ def test_real_render():
     if err:
         check(False, "⑫ node 真渲染 harness 执行失败", err)
         return
-    check(out["name"] == "沪深300", "⑫ 基金名上屏（指数名）", out["name"])
     check(out["peak"] == "888.30 亿份" and out["current"] == "607.22 亿份",
           "⑫ 峰值/当前份额按亿份显示", f"{out['peak']} / {out['current']}")
     check(out["shrink"] == f"{ratio}%", "⑫ 缩至峰值占比与 stats 同源", out["shrink"])
@@ -1095,12 +1097,13 @@ def test_real_render():
                        out["empty"], out["status"]] + texts)
     check(all(w not in joined for w in ("999999", "888888", "777777",
                                         "666666", "balances", "RZYE",
-                                        "amounts", "financing_balance")),
-          "⑫ 脏字段（其它面板数据）一个都不上屏", joined[:160])
+                                        "amounts", "financing_balance",
+                                        "华泰柏瑞")),
+          "⑫ 脏字段（其它面板数据）与展示名一个都不上屏", joined[:160])
     check(out["empty2"] == "暂无 ETF 份额数据"
           and out["empty2Display"] == "block" and out["empty2Strokes"] == 0,
           "⑬ 空序列 → 空态文案且不画曲线", str(out["empty2"]))
-    check("正在回补 沪深300" in out["building0"]
+    check("正在回补近 5 年日频流通份额" in out["building0"]
           and "12 / 1215" in out["building0"]
           and "12 / 1215" in out["building0Status"]
           and "回补历史日频份额" in out["building0Status"],

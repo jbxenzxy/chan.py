@@ -11881,7 +11881,7 @@
         // 清单同时驱动单选与页签）；切指数默认选该组第一只，切基金只改
         // _etfShareCode 并带 code 重取，默认 300 → 510300。版式照 Wind
         // 「区间基金流通份额变动趋势」：白底、蓝色折线 + 浅蓝面积、左右纵轴
-        // 「百万份」、底部日期轴与图例、红字基金名 + 峰值标注。
+        // 「百万份」、底部日期轴与图例、峰值标注。
         // 与两融余额 / 盘后量能 / PE-BAND 互斥（同一浮层位置）；按钮能否点由
         // syncDataBtnState() 按 av.panels（股票日K）决定。
         // 首次全量回补约 2~3 分钟（上交所逐日并发；深交所分窗并发约 1 分钟）：
@@ -12121,9 +12121,6 @@
             var ctx = canvas.getContext("2d");
             ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-            var nameEl = document.getElementById("etf-share-name");
-            if (nameEl && data.name) nameEl.textContent = data.name;
-
             var dates = data.dates || [];
             var shares = data.shares || [];
             var stats = data.stats || {};
@@ -12166,7 +12163,7 @@
                 if (empty) {
                     empty.style.display = "block";
                     empty.textContent = building
-                        ? "正在回补 " + (data.name || "ETF") + " 近 5 年日频流通份额 …（"
+                        ? "正在回补近 5 年日频流通份额 …（"
                           + (pr.done || 0) + " / " + (pr.total || 0) + "）"
                         : "暂无 ETF 份额数据";
                 }

@@ -304,7 +304,7 @@
     </div>
     <!-- ETF份额面板（右上角「ETF份额」按钮；版式照 Wind「区间基金流通份额变动趋势」：
          白底、蓝色折线 + 浅蓝面积、左右纵轴均为「百万份」刻度、底部日期轴与图例、
-         头部红色基金名 + 趋势说明）。窗口为「近 5 年」＝以今天为终点往前推 5 年
+         头部峰值标注 + 趋势说明）。窗口为「近 5 年」＝以今天为终点往前推 5 年
          （滚动窗口，AppETFShare 按 date.today() 现算），所以副标题写「近5年ETF
          流通份额变动趋势」而非固定起点的「2021年至今」。浮层位置与两融余额 /
          盘后量能 / PE-BAND 相撞 → 四者互斥（打开任意一个先关掉其余三个）。
@@ -319,9 +319,8 @@
                  ETF_SHARE_GROUPS 这一份清单驱动渲染：指数单选（300 / 500 /
                  1000 / 科创50 / 创业板，原生 radio 同扫描周期样式）渲染进
                  #etf-share-indices；所选指数对应的 ETF 页签渲染进
-                 #etf-share-tabs。红字基金名显示当前 ETF 的中文名。 -->
+                 #etf-share-tabs。页签显示 ETF 代码与管理人。 -->
             <div class="etf-navrow">
-                <span class="etf-name" id="etf-share-name">沪深300</span>
                 <div class="etf-tabs" id="etf-share-tabs"></div>
             </div>
             <canvas id="etf-share-chart" width="660" height="300"></canvas>
