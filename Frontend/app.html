@@ -304,12 +304,14 @@
     </div>
     <!-- ETF份额面板（右上角「ETF份额」按钮；版式照 Wind「区间基金流通份额变动趋势」：
          白底、蓝色折线 + 浅蓝面积、左右纵轴均为「百万份」刻度、底部日期轴与图例、
-         头部红色基金名 + 趋势说明）。浮层位置与两融余额 / 盘后量能 / PE-BAND 相撞 →
-         四者互斥（打开任意一个先关掉其余三个）。取数走 /api/etf-share/read，
-         首次回补在后台跑，status 行显示进度并轮询至补齐。 -->
+         头部红色基金名 + 趋势说明）。窗口为「近 5 年」＝以今天为终点往前推 5 年
+         （滚动窗口，AppETFShare 按 date.today() 现算），所以副标题写「近5年ETF
+         流通份额变动趋势」而非固定起点的「2021年至今」。浮层位置与两融余额 /
+         盘后量能 / PE-BAND 相撞 → 四者互斥（打开任意一个先关掉其余三个）。
+         取数走 /api/etf-share/read，首次回补在后台跑，status 行显示进度并轮询至补齐。 -->
     <div class="amo-panel etf-panel" id="etf-share-panel">
         <div class="amo-header">
-            <span class="amo-title etf-title"><span class="etf-name" id="etf-share-name">沪深300ETF</span><span class="etf-sub">区间基金流通份额变动趋势</span></span>
+            <span class="amo-title etf-title"><span class="etf-name" id="etf-share-name">沪深300ETF</span><span class="etf-sub">近5年ETF流通份额变动趋势</span></span>
             <span class="amo-close" onclick="closeEtfSharePanel()" title="关闭面板">×</span>
         </div>
         <div class="amo-body">

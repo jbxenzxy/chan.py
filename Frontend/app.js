@@ -12100,6 +12100,33 @@
             ctx.lineWidth = 1.5;
             ctx.stroke();
 
+            // 峰值标记（红色圆点 + 数值，与两融余额面板同款口径）：点在峰值日期上，
+            // 文字默认在点右侧，贴右边界时翻到左侧，避免被画布裁掉
+            var peakIdx = 0;
+            for (var p = 1; p < shares.length; p++) {
+                if (shares[p] > shares[peakIdx]) peakIdx = p;
+            }
+            var px = xOf(peakIdx), py = yOf(shares[peakIdx]);
+            ctx.beginPath();
+            ctx.arc(px, py, 4, 0, Math.PI * 2);
+            ctx.fillStyle = "#e02020";
+            ctx.fill();
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+            var peakTxt = "峰值 " + fmtEtfYi(shares[peakIdx]);
+            ctx.font = "12px sans-serif";
+            ctx.fillStyle = "#e02020";
+            var peakW = ctx.measureText(peakTxt).width;
+            if (px + 8 + peakW <= W - padR - 4) {
+                ctx.textAlign = "left";
+                ctx.fillText(peakTxt, px + 8, py - 6);
+            } else {
+                ctx.textAlign = "right";
+                ctx.fillText(peakTxt, px - 8, py - 6);
+            }
+            ctx.textAlign = "left";
+
             // 日期轴：约 8 个等距标签，首左对齐 / 尾右对齐避免被画布裁掉
             ctx.fillStyle = "#666666";
             ctx.font = "11px sans-serif";

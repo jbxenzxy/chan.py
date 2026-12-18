@@ -3,8 +3,8 @@
 App/AppETFShare.py —— ETF 份额功能域（基金流通份额日频曲线）
 =========================================================================
 点击顶栏「ETF份额」按钮后的操作：读取交易所每日披露的 ETF 基金份额，
-按最近 N 年（默认 5 年，与 Wind「区间基金流通份额变动趋势」同窗口）的
-日频序列绘制曲线。
+按滚动窗口「近 N 年」（默认 5 年：终点 = date.today()，起点 = 今天往前推
+N 年，对应面板副标题「近5年ETF流通份额变动趋势」）的日频序列绘制曲线。
 
 数据源（在线 + 本地日频缓存，无其它兜底）：
   - akshare `fund_etf_scale_sse(date="YYYYMMDD")`：上交所每日披露的 ETF
@@ -379,6 +379,8 @@ def call_etf_share(code: str = _FUND_CODE, years: int = _DEFAULT_YEARS):
     if years < _MIN_YEARS or years > _MAX_YEARS:
         raise BadRequestError(f"years 需在 {_MIN_YEARS}~{_MAX_YEARS} 之间: {years}")
 
+    # 滚动窗口「近 N 年」：终点 = 今天，起点 = 今天往前推 N 年
+    # （面板副标题「近5年ETF流通份额变动趋势」，起止日期随今天滚动）
     today = date.today()
     start_iso = _shift_years(today, years).isoformat()
     end_iso = today.isoformat()

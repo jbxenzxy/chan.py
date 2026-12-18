@@ -3,7 +3,8 @@
 「ETF份额」按钮 / 面板 / 后端（AppETFShare）契约护栏
 =====================================================================
 需求原文：在页面右上角「两融余额」按钮后增加「ETF份额」按钮，点击后按
-Wind「沪深300ETF 区间基金流通份额变动趋势」截图样式显示内容；数据源优先
+Wind「沪深300ETF 区间基金流通份额变动趋势」截图样式显示内容（窗口是滚动
+近 5 年 → 面板副标题写「近5年ETF流通份额变动趋势」）；数据源优先
 akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线。
 
 分层护栏（全部零网络）：
@@ -127,8 +128,8 @@ def test_static():
           "① 面板骨架：canvas + 基金名 + 三格统计 + 空态 + 进度行齐全")
     check('onclick="closeEtfSharePanel()"' in html,
           "① 面板关闭键绑定 closeEtfSharePanel()")
-    check("区间基金流通份额变动趋势" in html,
-          "① 面板标题含 Wind 趋势说明文案")
+    check('<span class="etf-sub">近5年ETF流通份额变动趋势</span>' in html,
+          "① 副标题为「近5年ETF流通份额变动趋势」（窗口是滚动近5年，不是固定起点）")
     check(".etf-panel" in css and "#etf-share-chart" in css
           and ".etf-panel .etf-name" in css,
           "① CSS：白底 ETF 面板 + 300px 画布 + 红色基金名")
@@ -500,19 +501,28 @@ def test_cache_config():
     check(E._shift_years(date(2024, 2, 29), 4) == date(2020, 2, 29)
           and E._shift_years(date(2024, 2, 29), 5) == date(2019, 2, 28),
           "⑪ 五年窗口日期回退：闰日 → 2 月 28 日")
+    esrc = read(os.path.join(REPO_ROOT, "App", "AppETFShare.py"))
+    check("today = date.today()" in esrc
+          and "start_iso = _shift_years(today, years).isoformat()" in esrc
+          and "end_iso = today.isoformat()" in esrc,
+          "⑪ 窗口为滚动近 N 年（终点=今天、起点=今天往前推 N 年），"
+          "与副标题「近5年ETF流通份额变动趋势」一致")
 
 
 # ── 前端真渲染（node）───────────────────────────────────────────────
 
 RENDER_HARNESS = r"""
-var rec = {texts: [], fills: 0, strokes: 0, arcs: 0, rects: 0};
+var rec = {texts: [], placed: [], fills: 0, strokes: 0, arcs: 0, rects: 0};
 var ctx = {
     clearRect: function(){}, fillRect: function(){rec.rects++;}, beginPath: function(){},
     moveTo: function(){}, lineTo: function(){}, closePath: function(){},
     arc: function(){rec.arcs++;}, stroke: function(){rec.strokes++;},
     fill: function(){rec.fills++;}, setLineDash: function(){},
     createLinearGradient: function(){return {addColorStop: function(){}};},
-    fillText: function(t, x, y){rec.texts.push(String(t));}
+    measureText: function(t){ return {width: String(t).length * 7}; },
+    fillText: function(t, x, y){ rec.texts.push(String(t));
+        rec.placed.push([String(t), Math.round(x * 100) / 100,
+                         Math.round(y * 100) / 100, String(this.textAlign || "")]); }
 };
 function mk(id){
     return { id: id, textContent: "", style: {}, width: 660, height: 300,
@@ -542,7 +552,8 @@ var out = {
     emptyDisplay: els["etf-share-empty"].style.display,
     status: els["etf-share-status"].textContent,
     statusDisplay: els["etf-share-status"].style.display,
-    texts: rec.texts.slice(), strokes: rec.strokes, fills: rec.fills,
+    texts: rec.texts.slice(), placed: rec.placed.slice(),
+    strokes: rec.strokes, fills: rec.fills,
     arcs: rec.arcs, rects: rec.rects
 };
 var EMPTY = {code: "510300", name: DATA.name, dates: [], shares: [],
@@ -567,6 +578,14 @@ rec.texts = []; rec.strokes = 0;
 renderEtfShareChart(BUILDING1);
 out.building1Status = els["etf-share-status"].textContent;
 out.building1Strokes = rec.strokes;
+// 峰值落在最后一点：标签应翻到点左侧（右对齐），避免被画布右边界裁掉
+rec.texts = []; rec.placed = []; rec.arcs = 0;
+var DATA2 = Object.assign({}, DATA, {shares: DATA.shares.slice()});
+DATA2.shares[DATA2.shares.length - 1] = 1500.0;
+renderEtfShareChart(DATA2);
+out.peak2Texts = rec.texts.slice();
+out.peak2Placed = rec.placed.filter(function(r){ return String(r[0]).indexOf("峰值") === 0; });
+out.peak2Arcs = rec.arcs;
 console.log(JSON.stringify(out));
 """
 
@@ -641,9 +660,26 @@ def test_real_render():
           "⑫ 日期轴 8 个等距标签、YY-MM-DD 格式",
           str(date_labels))
     check("流通份额" in texts, "⑫ 图例「流通份额」在位")
-    check(out["strokes"] >= 1 and out["fills"] >= 1 and out["arcs"] == 1,
-          "⑫ 画布画出面积 + 折线 + 图例圆点",
+    check(out["strokes"] >= 1 and out["fills"] >= 1 and out["arcs"] == 2,
+          "⑫ 画布画出面积 + 折线 + 图例圆点 + 峰值圆点",
           f"strokes={out['strokes']} fills={out['fills']} arcs={out['arcs']}")
+    # 峰值标记：与两融余额同款（圆点 + 「峰值 <值>」文字），点位在峰值日期上；
+    # 峰值在中段时文字在点右侧（左对齐）；落在最右点时翻到左侧（右对齐）不裁字。
+    peak_label = "峰值 888.30 亿份"
+    placed_peak = [r for r in out["placed"] if r[0] == peak_label]
+    check(peak_label in texts and len(placed_peak) == 1
+          and placed_peak[0][3] == "left"
+          and 420 <= placed_peak[0][1] <= 440
+          and 44 <= placed_peak[0][2] <= 54,
+          "⑫ 峰值标在图中：峰值日期处画圆点 + 「峰值 888.30 亿份」文字（点右侧）",
+          str(placed_peak))
+    placed2 = out["peak2Placed"]
+    check(len(placed2) == 1 and placed2[0][0] == "峰值 1500.00 亿份"
+          and placed2[0][3] == "right"
+          and 580 <= placed2[0][1] <= 595 and placed2[0][1] < 598
+          and out["peak2Arcs"] == 2,
+          "⑫ 峰值在序列最右端：文字翻到点左侧（右对齐），不被画布裁掉",
+          str(placed2))
     joined = " ".join([out["peak"], out["current"], out["shrink"],
                        out["empty"], out["status"]] + texts)
     check(all(w not in joined for w in ("999999", "888888", "777777",
