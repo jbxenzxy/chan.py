@@ -12076,11 +12076,15 @@
                     var panel = document.getElementById("etf-share-panel");
                     if (!panel || !panel.classList.contains("show")) return;
                     // 后台回补中每 2s 刷新一次（曲线逐步延长）；仅剩失败待重试
-                    // （pending>0）时放缓到 6s，等后端冷却后自动补上；都齐了停止轮询。
+                    // （pending>0）时放缓到 6s，等后端冷却后自动补上；数据已齐
+                    // 仍保留 60s 慢轮询：当日盘后披露 / 尾部刷新要它自动补进
+                    // 当前打开的面板（关闭面板、切图或按钮灰化即 clearTimeout）。
                     if (data.building) {
                         _etfShareTimer = setTimeout(loadEtfShareData, 2000);
                     } else if (data.pending > 0) {
                         _etfShareTimer = setTimeout(loadEtfShareData, 6000);
+                    } else {
+                        _etfShareTimer = setTimeout(loadEtfShareData, 60000);
                     }
                 })
                 .catch(function(err) {

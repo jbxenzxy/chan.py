@@ -31,10 +31,13 @@ akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线�
     ⑩ akshare 返回解析：命中 / 未命中 / 空表 / KeyError 空 result / 网络异常
     ⑪ 缓存配置、滚动窗口口径、交易所判定
     ⑮ 多基金：v1 缓存迁移、上交所三只共享请求、深交所 159919 分窗/分页/刷新/失败
+    ⑰ 深交所空窗策略：业务信封校验（metadata.recordcount / data）、空窗只在
+       纯周末 / 上市前区间才记 covered、空响应走失败重试并在补齐后恢复
   前端真渲染（node 抽真函数 + canvas/DOM 桩）：
     ⑫ 统计栏 + 左右「百万份」刻度 + 日期轴 + 图例 + 脏字段不上屏
     ⑬ 空态 / 回补中态 / 状态行进度文案
     ⑭ 按钮可用性：syncDataBtnState 唯一写入点 + 股票日K 可用 / 期货与非日K 灰化
+    ⑱ 面板轮询节奏：building 2s / pending 6s / 已齐 60s 慢轮询（当日延迟披露自动补进）
 
 运行：python Test/test_etf_share_panel.py
 """
@@ -538,6 +541,21 @@ def test_fetch_one_parsing():
         check(E._fetch_one("510999", "20251231")[1] is None,
               "⑩ 未命中该基金 → None（记 no_data）")
 
+        # 代码列被 pandas 读成 float（列里混入 NaN 时常见）："510300.0" 也要归一命中
+        def fake_sse_float(date):
+            return pd.DataFrame({
+                "基金代码": [510300.0, float("nan")],
+                "基金简称": ["300ETF", "未知"],
+                "基金份额": [88829587700.0, 1.0e9],
+            })
+
+        fake.fund_etf_scale_sse = fake_sse_float
+        gf = E._fetch_one("510300", "20251231")
+        check(gf[1] is not None and abs(gf[1] - 888.2959) < 1e-4,
+              "⑩ 代码列 float 形态（510300.0）→ 归一化后仍命中（不因 .0 整日漏记）",
+              str(gf))
+        fake.fund_etf_scale_sse = fake_sse
+
         fake.fund_etf_scale_sse = lambda date: pd.DataFrame()
         check(E._fetch_one("510300", "20251231")[1] is None,
               "⑩ 空表 → None")
@@ -611,6 +629,11 @@ def test_cache_config():
     check(E._exchange_of("510300") == "sh" and E._exchange_of("159919") == "sz"
           and E._exchange_of("600000") is None,
           "⑪ 交易所判定：5 开头=上交所，1 开头=深交所，其它不支持")
+    check(E._norm_code("510300.0") == "510300"
+          and E._norm_code(" 159919 ") == "159919"
+          and E._norm_code(510300) == "510300"
+          and E._norm_code(None) == "000000",
+          "⑪ _norm_code：去空白 / 去 float 尾巴 / 左补 6 位（两所解析共用）")
     check(tuple(E._SSE_CODES) == ("510300", "510330", "510310", "510500",
                                   "512500", "512100", "560010", "588000",
                                   "588080")
@@ -657,7 +680,7 @@ def test_szse_and_multifund():
 
     # A. 解析 + 翻页（mock 网络层 _sz_request）
     pages = {
-        "1": {"metadata": {"pagecount": "2"},
+        "1": {"metadata": {"pagecount": "2", "recordcount": "3"},
               "data": [
                   {"size_date": "2026-06-18", "fund_code": "159919",
                    "security_short_name": "沪深300ETF嘉实",
@@ -665,7 +688,7 @@ def test_szse_and_multifund():
                   {"size_date": "2026-06-17", "fund_code": "510300",
                    "security_short_name": "别的基金", "current_size": "999"},
               ]},
-        "2": {"metadata": {"pagecount": "2"},
+        "2": {"metadata": {"pagecount": "2", "recordcount": "3"},
               "data": [
                   {"size_date": "2026-06-16", "fund_code": "159919",
                    "security_short_name": "沪深300ETF嘉实",
@@ -713,7 +736,7 @@ def test_szse_and_multifund():
         if url.startswith("https://"):
             raise _rq.exceptions.ConnectionError(
                 "Remote end closed connection without response")
-        return _Resp([{"metadata": {"pagecount": "1"},
+        return _Resp([{"metadata": {"pagecount": "1", "recordcount": "1"},
                        "data": [{"size_date": "2026-12-17", "fund_code": "159919",
                                  "security_short_name": "沪深300ETF嘉实",
                                  "current_size": "2,133,831.66"}]}])
@@ -913,6 +936,160 @@ def test_szse_and_multifund():
               f"err={r3['last_error']}")
     finally:
         shutil.rmtree(tmpdir3, ignore_errors=True)
+
+
+def test_sz_empty_window_policy():
+    """⑰ 深交所空窗（recordcount=0）策略：业务信封 + 上市前/纯周末才记 covered。"""
+    import requests as _rq
+    from App.AppErrors import DataFetchError
+    from App import AppETFShare as E
+
+    class _Resp:
+        def __init__(self, payload):
+            self._p = payload
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return self._p
+
+    orig_get = _rq.get
+    try:
+        # A. 业务信封缺字段（限流 / 抖动的「合法 JSON 空壳」）→ 判通道异常，不当空窗
+        shells = [
+            ("缺 recordcount", [{"metadata": {"pagecount": "1"}, "data": []}]),
+            ("缺 data 列表", [{"metadata": {"pagecount": "0", "recordcount": "0"}}]),
+            ("recordcount 非数", [{"metadata": {"pagecount": "1", "recordcount": "x"},
+                                   "data": []}]),
+        ]
+        for tag, payload in shells:
+            _rq.get = lambda url, params=None, headers=None, timeout=None, p=payload: _Resp(p)
+            err = None
+            try:
+                E._sz_request({"SHOWTYPE": "JSON", "CATALOGID": "scsj_fund_jjgm"})
+            except DataFetchError as exc:
+                err = str(exc)
+            check(err is not None and "结构异常" in err
+                  and "https 通道" in err and "http 通道" in err,
+                  f"⑰ 深交所业务信封校验：{tag} → 判通道异常（不当空窗 / 不写 covered）",
+                  str(err)[:140])
+        # 合法空信封（recordcount=0 + data=[]）仍放行
+        _rq.get = lambda url, params=None, headers=None, timeout=None: _Resp(
+            [{"metadata": {"pagecount": "0", "recordcount": "0"}, "data": []}])
+        kept = E._sz_request({"SHOWTYPE": "JSON"})
+        check(kept.get("metadata", {}).get("recordcount") == "0"
+              and kept.get("data") == [],
+              "⑰ 深交所业务信封校验：合法空信封（recordcount=0 + data=[]）放行")
+    finally:
+        _rq.get = orig_get
+
+    # B. recordcount>0 却解析不出本基金任何一行 → DataFetchError（不返回空窗）
+    if _ORIG_FETCH_SZ_WINDOW is not None:
+        E._fetch_sz_window = _ORIG_FETCH_SZ_WINDOW   # 前组用例可能留下 mock
+    orig_req = E._sz_request
+    E._sz_request = lambda params: {
+        "metadata": {"pagecount": "1", "recordcount": "2"},
+        "data": [{"size_date": "2026-06-18", "fund_code": "510300",
+                  "security_short_name": "别的基金", "current_size": "999"}]}
+    raised = None
+    try:
+        E._fetch_sz_window("159919", "2026-06-01", "2026-06-30")
+    except DataFetchError as exc:
+        raised = str(exc)
+    finally:
+        E._sz_request = orig_req
+    check(raised is not None and "recordcount=2" in raised and "解析 0 行" in raised,
+          "⑰ recordcount>0 但解析 0 行 → DataFetchError（不返回空窗）", str(raised))
+
+    # C. 空窗合法性判据（纯函数）：纯周末 / 上市前才算合法空
+    check(E._sz_empty_window_legit({"series": {}}, "2026-12-12", "2026-12-13") is True
+          and E._sz_empty_window_legit({"series": {"2026-01-05": 1.0}},
+                                       "2026-12-05", "2026-12-06") is True
+          and E._sz_empty_window_legit({"series": {"2026-07-01": 1.0}},
+                                       "2026-01-05", "2026-06-30") is True
+          and E._sz_empty_window_legit({"series": {}}, "2026-12-14", "2026-12-18") is False
+          and E._sz_empty_window_legit({"series": {"2026-01-05": 1.0}},
+                                       "2026-01-01", "2026-06-30") is False,
+          "⑰ 空窗合法性：纯周末 / 整体早于首个数据日（上市前）→ 合法；"
+          "基金已有更早数据 → 不合法")
+
+    # D. 回补路径：中段窗空响应 → 不写 covered、pending>0、原因落 last_error；
+    #    冷却后重试补齐 → pending=0、last_error=None
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_sz_empty_")
+    try:
+        E2 = _fresh_backend(os.path.join(tmpdir, "etf_share_cache.json"))
+        today = date.today()
+        start = E2._shift_years(today, 1).isoformat()
+        end = today.isoformat()
+        # 预置一条更早的数据（模拟基金早已上市）：空窗不能按「上市前」蒙混过关
+        with E2._LOCK:
+            E2._fund_locked("159919")["series"][start] = 100.0
+        plan = E2._sz_plan_windows(start, end, {"covered": [], "last_refresh_ts": 0.0},
+                                   time.time())
+        check(len(plan) >= 3, "⑰ 1 年窗口切成多窗（用于构造中段空窗场景）", str(plan))
+        hole = plan[1]
+        calls = []
+        hole_on = {"on": True}
+
+        def hole_sz(code, ws, we):
+            calls.append((ws, we))
+            if ws == hole[0] and we == hole[1] and hole_on["on"]:
+                return []       # 上游 recordcount=0 的空窗
+            return [(d, 250.0, "嘉实") for d in E2._weekdays(ws, we)]
+
+        E2._fetch_sz_window = hole_sz
+        E2.call_etf_share("159919", 1)
+        check(_wait_idle(E2, ex="sz"), "⑰ 空窗回补结束")
+        with E2._LOCK:
+            cov = [list(x) for x in E2._CACHE["funds"]["159919"]["covered"]]
+        unc = E2._uncovered_ranges(start, end, cov)
+        hole_unc = any(s <= hole[0] <= e for s, e in unc)
+        miss_days = sum(len(E2._weekdays(s, e)) for s, e in unc)
+        r = E2.call_etf_share("159919", 1)
+        check(r["building"] is False and hole_unc and r["pending"] == miss_days
+              and r["pending"] > 0
+              and isinstance(r.get("last_error"), str)
+              and "0 条记录" in r["last_error"]
+              and len(r["dates"]) > 0,
+              "⑰ 中段窗空响应：不写 covered（缺口留 pending）+ last_error 透出「0 条记录」，"
+              "其余窗数据照常返回",
+              f"cov={cov} pend={r['pending']}(want {miss_days}) "
+              f"err={str(r.get('last_error'))[:90]}")
+        with E2._LOCK:
+            E2._STATE["sz"]["last_fail_ts"] = 0.0
+        hole_on["on"] = False   # 重试时上游给出正常记录
+        n0 = len(calls)
+        r2 = E2.call_etf_share("159919", 1)
+        check(r2["building"] is True and _wait_idle(E2, ex="sz"),
+              "⑰ 冷却后自动重试空窗")
+        retried = calls[n0:]
+        r3 = E2.call_etf_share("159919", 1)
+        check(len(retried) >= 1
+              and all(any(u0 <= ws and we <= u1 for u0, u1 in unc)
+                      for ws, we in retried)
+              and r3["pending"] == 0 and r3["last_error"] is None,
+              "⑰ 重试只重打未覆盖空窗；补齐后 pending=0、last_error=None",
+              f"retried={retried[:3]} pending={r3['pending']} err={r3['last_error']}")
+
+        # E. 上市前空窗（窗口整体早于基金首个数据日）→ 记 covered（合法空）
+        tmpdir2 = tempfile.mkdtemp(prefix="etf_share_sz_pre_")
+        try:
+            E3 = _fresh_backend(os.path.join(tmpdir2, "etf_share_cache.json"))
+            first_iso = (today + timedelta(days=400)).isoformat()
+            with E3._LOCK:
+                E3._fund_locked("159920")["series"][first_iso] = 100.0
+            E3._fetch_sz_window = lambda code, ws, we: []
+            r4 = E3.call_etf_share("159920", 1)
+            check(r4["building"] is True and _wait_idle(E3, ex="sz"),
+                  "⑰ 上市前区间回补结束")
+            r5 = E3.call_etf_share("159920", 1)
+            check(r5["building"] is False and r5["pending"] == 0
+                  and r5["last_error"] is None,
+                  "⑰ 上市前空窗（窗尾 < 首个数据日）→ 记 covered，pending=0 不再重试",
+                  f"pending={r5['pending']} err={r5['last_error']}")
+        finally:
+            shutil.rmtree(tmpdir2, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # ── 前端真渲染（node）───────────────────────────────────────────────
@@ -1370,6 +1547,108 @@ def test_nav_render():
           "⑯ 每次切指数/切基金都带当前 code 重取（面板开着时）", str(out["loads"]))
 
 
+POLL_HARNESS = r"""
+var realST = setTimeout;
+var timers = [];
+setTimeout = function(fn, ms){ timers.push(ms); return timers.length; };
+var els = {};
+function mkPanel(show){
+    return { classList: { contains: function(k){ return k === "show" ? show : false; },
+                          add: function(){}, remove: function(){} },
+             style: {} };
+}
+function mkSimple(){ return { style: {}, textContent: "" }; }
+els["etf-share-panel"] = mkPanel(true);
+["etf-share-empty", "etf-share-status", "etf-share-chart"].forEach(function(id){
+    els[id] = mkSimple();
+});
+els["etf-share-chart"].getContext = function(){ return { clearRect: function(){} }; };
+var document = { getElementById: function(id){ return els[id] || null; } };
+var _etfShareCode = "510300";
+var _etfShareTimer = null;
+var rendered = [];
+function renderEtfShareChart(d){ rendered.push(d); }
+var RESP = null, FETCH_THROW = false;
+function fetch(url){
+    if (FETCH_THROW) return Promise.reject(new Error("net down"));
+    return Promise.resolve({ ok: true, json: function(){ return Promise.resolve(RESP); } });
+}
+%FUNC%
+var CASES = %CASES%;
+(async function(){
+    var out = [];
+    for (var i = 0; i < CASES.length; i++) {
+        var c = CASES[i];
+        timers.length = 0; rendered.length = 0; FETCH_THROW = !!c.err;
+        RESP = c.resp;
+        els["etf-share-panel"].classList.contains = function(k){
+            return k === "show" ? c.show !== false : false; };
+        _etfShareCode = c.code || "510300";
+        loadEtfShareData();
+        if (c.flip) _etfShareCode = "510330";   // 响应回来前已切到别的基金
+        await new Promise(function(r){ realST(r, 25); });
+        out.push({ tag: c.tag, timers: timers.slice(), rendered: rendered.length,
+                   empty: els["etf-share-empty"].textContent });
+    }
+    console.log(JSON.stringify(out));
+})();
+"""
+
+
+def test_poll_schedule():
+    """⑱ 面板轮询节奏（node 抽真函数实跑）：回补 2s / 待重试 6s / 已齐 60s 慢轮询。"""
+    node = shutil.which("node")
+    if not node:
+        check(False, "⑱ node 不在位")
+        return
+    js = read(APP_JS)
+    body = _extract_fn(js, "loadEtfShareData")
+    if body is None:
+        check(False, "⑱ 抽不到真函数 loadEtfShareData")
+        return
+    base = {"dates": [], "shares": [], "stats": {}, "progress": {"done": 0, "total": 0}}
+    cases = [
+        {"tag": "building", "resp": dict(base, building=True, pending=0,
+                                        progress={"done": 3, "total": 10})},
+        {"tag": "pending", "resp": dict(base, building=False, pending=4,
+                                       last_error="boom")},
+        {"tag": "idle", "resp": dict(base, building=False, pending=0)},
+        {"tag": "hidden", "show": False,
+         "resp": dict(base, building=True, pending=0)},
+        {"tag": "stale", "flip": True,
+         "resp": dict(base, building=False, pending=0)},
+        {"tag": "error", "err": True, "resp": None},
+    ]
+    code = (POLL_HARNESS.replace("%FUNC%", body)
+            .replace("%CASES%", json.dumps(cases, ensure_ascii=False)))
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_poll_")
+    jf = os.path.join(tmpdir, "poll.js")
+    try:
+        with open(jf, "w", encoding="utf-8") as f:
+            f.write(code)
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            check(False, "⑱ node poll harness 执行失败",
+                  (proc.stderr or proc.stdout)[:300])
+            return
+        rows = {r["tag"]: r for r in json.loads(proc.stdout.strip().splitlines()[-1])}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # hidden：面板被隐藏时仍做一次绘制（既有行为，保证重开后曲线是新的）但不排下一次
+    want = {"building": ([2000], 1), "pending": ([6000], 1),
+            "idle": ([60000], 1), "hidden": ([], 1),
+            "stale": ([], 0), "error": ([], 0)}
+    for tag, (ms, n_render) in want.items():
+        r = rows[tag]
+        check(r["timers"] == ms and r["rendered"] == n_render,
+              f"⑱ 轮询节奏 {tag}：下次定时={ms}、绘制次数={n_render}",
+              str(r))
+    check("加载失败: net down" in rows["error"]["empty"],
+          "⑱ 取数失败仍走错误态（空态文案给出原因）", rows["error"]["empty"])
+
+
 def main():
     print("===== ETF份额面板 / 后端契约护栏 =====")
     test_static()
@@ -1381,9 +1660,11 @@ def main():
     test_cache_config()
     test_cache_v1_migration()
     test_szse_and_multifund()
+    test_sz_empty_window_policy()
     test_real_render()
     test_availability()
     test_nav_render()
+    test_poll_schedule()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:
         for f in _FAILURES:

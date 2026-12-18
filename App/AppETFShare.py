@@ -34,7 +34,12 @@ N 年，对应面板标题栏「近5年ETF流通份额：300 / 500 / 1000 / 科�
       · 单次查询日期跨度上限约 6 个月（实测 183 天可查、351 天返回空）⇒ 按
         `_SZ_WINDOW_DAYS` 天切窗回补，每窗按 metadata.pagecount 翻页（每页 20 条）；
       · 缓存记 covered 已覆盖区间，增量只补新露出的区间 + 近 `_SZ_REFRESH_DAYS`
-        天的滚动刷新（防「当日披露晚一天」漏补）。
+        天的滚动刷新（防「当日披露晚一天」漏补）；
+      · 响应先校验业务信封（metadata.recordcount / pagecount + data 列表）：
+        限流 / 抖动时「合法 JSON 但缺业务字段」的空壳直接判通道异常（换通道 / 失败）；
+      · 窗口 recordcount=0（空窗）只有在「纯周末窗口」或「整体早于该基金首个
+        数据日（上市前区间）」时才记 covered，其余按失败重试 —— 防上游空响应
+        被当成「该窗无数据」写进 covered 后留下永久数据洞。
   - 上交所非交易日 akshare 内部对空 result 取列会抛 KeyError（"are in the [columns]"），
     本模块把它归为「该日无披露」而不是数据源故障；其它异常（断网 / 超时 /
     接口变更）保留为失败，不写入 no_data / covered，冷却后重试。
@@ -300,6 +305,37 @@ def _save_disk(snapshot: dict) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# 通用小工具（两份数据源的响应解析共用）
+# ═══════════════════════════════════════════════════════════════════════
+
+def _as_int(raw):
+    """宽松整数解析：转不出整数返回 None（用于校验上游 metadata 计数）。"""
+    if isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _norm_code(raw) -> str:
+    """基金代码归一化为 6 位数字串。
+
+    去空白、去 float 尾巴（"510300.0" → "510300"）、左补 6 位：交易所清单
+    若把代码列读成 float（列里混入 NaN 时常见），直接 zfill 会得到
+    "510300.0" 而整日命中失败 → 这里统一收口。非数字原样返回（带前导零补齐）。
+    """
+    s = str(raw if raw is not None else "").strip()
+    if "." in s:
+        s = s.split(".", 1)[0]
+    return s.zfill(6)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # 数据源：上交所每日 ETF 份额（akshare fund_etf_scale_sse）
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -339,7 +375,7 @@ def _fetch_sse_day(ymd: str, codes):
         raw_codes = df["基金代码"].astype(str).str.strip()
         for idx in range(len(df)):
             row = df.iloc[idx]
-            c = str(raw_codes.iloc[idx]).zfill(6)
+            c = _norm_code(raw_codes.iloc[idx])
             if c not in want:
                 continue
             try:
@@ -398,19 +434,33 @@ def _sz_request(params: dict) -> dict:
         if not (isinstance(data, list) and data and isinstance(data[0], dict)):
             errors.append(f"{scheme} 通道返回结构异常")
             continue
-        return data[0]
+        table = data[0]
+        meta = table.get("metadata")
+        # 业务信封校验：真实响应必带 metadata（含 recordcount / pagecount 计数）
+        # 与 data 列表。限流 / 抖动时「合法 JSON 但缺业务字段」的空壳若放过去，
+        # 会被 _fetch_sz_window 读成「该窗无记录」进而写 covered 留下永久数据洞。
+        if not (isinstance(meta, dict)
+                and _as_int(meta.get("recordcount")) is not None
+                and _as_int(meta.get("pagecount")) is not None
+                and isinstance(table.get("data"), list)):
+            errors.append(
+                f"{scheme} 通道返回结构异常（缺业务字段 metadata.recordcount / data）")
+            continue
+        return table
     raise DataFetchError("深交所 ETF 份额请求失败（" + "；".join(errors) + "）")
 
 
 def _fetch_sz_window(code: str, start_iso: str, end_iso: str):
     """拉深交所某只 ETF 在 [start_iso, end_iso] 的每日份额（万份 → 亿份）。
 
-    返回 [(ymd, shares_yi, name), ...] 升序；空区间返回 []；
-    网络 / 返回结构异常抛 DataFetchError（调用方据此不更新 covered）。
+    返回 [(ymd, shares_yi, name), ...] 升序；仅当上游 recordcount=0（该窗确实
+    没有任何披露记录）才返回 []；网络 / 返回结构异常 / 上游说 recordcount>0
+    却解析不出本基金任何一行 → 抛 DataFetchError（调用方据此不更新 covered）。
     """
     seen = {}
     page = 0
     pages = 1
+    total = None
     while page < pages and page < _SZ_MAX_PAGES:
         page += 1
         params = {
@@ -424,6 +474,8 @@ def _fetch_sz_window(code: str, start_iso: str, end_iso: str):
         }
         table = _sz_request(params)
         md = table.get("metadata") or {}
+        if total is None:
+            total = _as_int(md.get("recordcount"))
         try:
             pages = max(1, int(md.get("pagecount") or 1))
         except (TypeError, ValueError):
@@ -434,7 +486,7 @@ def _fetch_sz_window(code: str, start_iso: str, end_iso: str):
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            rc = str(row.get("fund_code") or "").strip().zfill(6)
+            rc = _norm_code(row.get("fund_code"))
             if rc != code:
                 continue
             ymd = str(row.get("size_date") or "")[:10]
@@ -450,6 +502,12 @@ def _fetch_sz_window(code: str, start_iso: str, end_iso: str):
                 continue
             name = _FUND_NAMES.get(code) or str(row.get("security_short_name") or "")
             seen[ymd] = (round(fv / 1e4, 4), name)
+    if not seen and (total is None or total > 0):
+        # 上游声明有记录（或计数缺失无法证明为空）却一行都没解析出来：
+        # 按失败处理，不能让「空结果」被当成「该窗无数据」写进 covered
+        raise DataFetchError(
+            f"深交所 ETF 份额窗口 {start_iso}~{end_iso} 返回异常"
+            f"（recordcount={total}，解析 0 行）")
     return [(d, seen[d][0], seen[d][1]) for d in sorted(seen)]
 
 
@@ -655,6 +713,21 @@ def _start_sse_build_locked(code: str, missing) -> None:
         t.start()
 
 
+def _sz_empty_window_legit(fund: dict, ws: str, we: str) -> bool:
+    """深交所某窗返回 0 条记录时，是否可判为「确实无数据」（可写 covered）。
+
+    - 纯周末窗口（窗内没有工作日）→ 合法空；
+    - 基金已有数据，且首个数据日在该窗之后 → 上市前区间，合法空；
+    - 其余（窗内/之前已有该基金数据，或整只基金尚无任何数据）→ 不可信：
+      上游限流 / 抖动给的空响应，按失败路径处理（不写 covered，冷却后重试），
+      避免把空响应当成「该窗无数据」写进 covered 后留下永久数据洞。
+    """
+    if not _weekdays(ws, we):
+        return True
+    series = fund.get("series") or {}
+    return bool(series) and min(series) > we
+
+
 def _build_sz_worker(code: str, todo_q: queue.Queue) -> None:
     """深交所：从队列逐窗取数并写回缓存；每完成一窗落盘一次。"""
     st = _STATE["sz"]
@@ -672,6 +745,11 @@ def _build_sz_worker(code: str, todo_q: queue.Queue) -> None:
         finished = False
         with _LOCK:
             fund = _fund_locked(code)
+            if failed is None and not rows and not _sz_empty_window_legit(fund, ws, we):
+                # 上游 recordcount=0 但该窗并不是上市前/纯周末：空响应不可信，
+                # 按失败处理（不写 covered，冷却后重试）
+                failed = (f"深交所 ETF 份额窗口 {ws}~{we} 返回 0 条记录"
+                          f"（疑似上游空响应）")
             if failed is None:
                 for ymd, val, nm in rows:
                     if nm and not fund.get("name"):
