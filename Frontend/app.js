@@ -2042,6 +2042,8 @@
             ctx.lineTo(area.x, bottomBottomY);
             ctx.stroke();
             const klinesToDraw = klines.slice(0, viewCount);
+            // 日分隔：日内周期在交易日边界画 1px 竖线（最底层；d/w 由 calcDayBoundaryStarts 返回空）
+            drawDayBoundaries(klinesToDraw, area, barStep, subPixelOffset, freq);
             // 底部指标区绘制顺序：① 各槽画进自己的绘图窗 → ② 槽间分割线 → ③ 标签行（含 chip）。
             // ② 必须在 ① 之后：分割线的 y 同时是**上一槽绘图窗的下沿**，而柱状图的柱体基线
             //   就压在那一行 —— 空心柱用 strokeRect 描边，描边还会往下溢出约半像素。
@@ -2386,6 +2388,89 @@
                         renderBottom();
                     }
                 });
+        }
+
+        // ══ 日分隔（日内周期）：交易日界线 ══════════════════════════════════
+        // 用户口径（2026-12-19 拍板）：
+        //   · 期货夜盘归下一交易日 → 采用会话规则，不维护交易日历；
+        //   · 只画竖线：日期签不做、隔日底纹不做、不用灰色矩形（与中枢矩形冲突）。
+        // 判定口径：
+        //   · 前一根时:分在日盘收盘窗 [14:00, 18:00) 内，且与后一根的间隔「严格大于周期本身」
+        //     （即后一根不是同一交易日的连续 bar）⇒ 后一根 = 新交易日首根。
+        //   · 阈值必须严格大于周期跨度：30m 图同一交易日内相邻间隔恒为 30min。若用 ≥30 判定，
+        //     14:00→14:30 会被误判为日界；股票/指数时间戳取结束时刻（…14:00/14:30/15:00）时
+        //     14:30→15:00 再中一条，而期指取开始时刻（…14:00/14:30）只中一条
+        //     → 30m 图多画线，且个股/指数与期指的错法还不一样。
+        //   · 股票 / 指数：15:00 收盘 → 次日开盘 ✓。
+        //   · 期货：日盘收盘 → 夜盘开盘（21:00）记新交易日 ✓；夜盘结束 → 次日 09:00 的
+        //     跳空不记（夜盘与次日日盘同属一个交易日）；跨零点夜盘（如至 02:30）也不在 0 点切 ✓。
+        //   · 午休 11:30 → 13:00/13:30：前根 11:30 不在收盘窗 ⇒ 不误判 ✓。
+        const DAY_SEP_FREQ_SPAN_MIN = { "30m": 30, "15m": 15, "5m": 5, "1m": 1, "15s": 0.25 };  // 周期跨度（分钟）：日界间隔必须严格大于它
+        const DAY_CLOSE_TOD_FROM = 14 * 60;                     // 日盘收盘窗起（含）：14:00
+        const DAY_CLOSE_TOD_TO = 18 * 60;                       // 日盘收盘窗止（不含）：18:00
+        const DAY_SEP_COLOR = "rgba(255,255,255,0.14)";         // 比网格 0.04 亮、远暗于 K 线
+
+        // 解析 K 线时间标签 → { ms, tod }：ms 用 UTC 拼接只作差值（不受本地时区影响），
+        // tod = 当天分钟数。兼容 "YYYY/MM/DD HH:MM" 与 "YYYY-MM-DD HH:MM:SS" 两种数据源格式。
+        function _parseKlineDateTime(dateStr) {
+            if (typeof dateStr !== "string") return null;
+            const p = dateStr.trim().split(/[-\/\s:]+/);
+            if (p.length < 5) return null;
+            const y = parseInt(p[0], 10), mo = parseInt(p[1], 10), d = parseInt(p[2], 10);
+            const hh = parseInt(p[3], 10), mm = parseInt(p[4], 10);
+            const ss = p.length > 5 ? parseInt(p[5], 10) : 0;
+            if (!(y > 0) || !(mo >= 1 && mo <= 12) || !(d >= 1 && d <= 31)
+                || !(hh >= 0 && hh <= 23) || !(mm >= 0 && mm <= 59) || !(ss >= 0 && ss <= 59)) return null;
+            return { ms: Date.UTC(y, mo - 1, d, hh, mm, ss), tod: hh * 60 + mm };
+        }
+
+        // 返回「新交易日首根」的局部下标数组（0 基，不含 0；非日内周期恒返回空数组）。
+        // 纯函数：只读 klines[i].date 与 freq，不碰 ctx / 全局状态 → 供渲染层与测试共用。
+        function calcDayBoundaryStarts(klines, freq) {
+            const out = [];
+            if (!klines || klines.length < 2) return out;
+            if (INTRADAY_FREQS_JS.indexOf(freq) < 0) return out;
+            const freqSpan = DAY_SEP_FREQ_SPAN_MIN[freq];
+            if (!(freqSpan > 0)) return out;
+            let prev = _parseKlineDateTime(klines[0].date);
+            for (let i = 1; i < klines.length; i++) {
+                const cur = _parseKlineDateTime(klines[i].date);
+                if (!prev || !cur) { prev = cur; continue; }
+                const gapMin = (cur.ms - prev.ms) / 60000;
+                if (gapMin > freqSpan
+                    && prev.tod >= DAY_CLOSE_TOD_FROM && prev.tod < DAY_CLOSE_TOD_TO) {
+                    out.push(i);
+                }
+                prev = cur;
+            }
+            return out;
+        }
+
+        // 日界线绘制：在新交易日首根的槽位左沿（两根 K 线空隙中线）画 1px 实线竖线，
+        // 纵向从主图顶贯穿到全部副图槽底。
+        // 调用点在 drawGrid 之后、所有数据层之前 ⇒ 处于最底层：K 线 / 指标柱 / 中枢的填充与
+        // 虚线框 / 笔线 / 买卖点全部压在它上面，不遮挡、不压暗任何数据，也不占价格区间。
+        // 不用虚线（中枢边框 dashed[4,3]、十字光标 dashed[4,4] 已占用虚线语法），不用填充矩形。
+        function drawDayBoundaries(klines, area, barStep, subPixelOffset, freq) {
+            if (!klines || klines.length < 2) return;
+            const starts = calcDayBoundaryStarts(klines, freq);
+            if (!starts.length) return;
+            const y0 = area.y, y1 = getBottomAreaBottomY();
+            const rightBound = area.x + area.w;
+            ctx.save();
+            ctx.strokeStyle = DAY_SEP_COLOR;
+            ctx.lineWidth = 1;
+            ctx.setLineDash([]);
+            for (let k = 0; k < starts.length; k++) {
+                const rawX = area.x + barStep * starts[k] - subPixelOffset;
+                if (rawX <= area.x || rawX >= rightBound) continue;
+                const x = Math.floor(rawX) + 0.5;   // 对齐像素网格：1px 实线不糊边
+                ctx.beginPath();
+                ctx.moveTo(x, y0);
+                ctx.lineTo(x, y1);
+                ctx.stroke();
+            }
+            ctx.restore();
         }
 
         function drawGrid(area, range) {

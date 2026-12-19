@@ -744,6 +744,10 @@ COMPONENTS = [
     #   源码抽取 + node 真执行 + 判别力自证（判据改回旧写法必须转红）。
     ("countdown_display",
      [sys.executable, os.path.join("Test", "test_countdown_display.py")]),
+    # 日分隔（日内周期交易日界线）：竖线只画在最底层，口径=股票收盘/期货夜盘归下一交易日（会话规则）。
+    #   源码抽取 + node 真执行 + 判别力自证（阈值 / 收盘窗各变异一次必须转红）。
+    ("day_boundary",
+     [sys.executable, os.path.join("Test", "test_day_boundary.py")]),
     ("apptrader_pid_alive_guards",
      [sys.executable, os.path.join("Trading", "Test",
                                    "test_apptrader_pid_alive_guards.py")]),
