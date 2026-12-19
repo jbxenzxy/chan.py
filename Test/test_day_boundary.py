@@ -16,6 +16,8 @@
      14:30→15:00 不得误判）；
   ⑥ 收盘窗端点：前根 14:00 算收盘段、18:00 不算；间隔 ≤ 周期（同交易日连续 bar）不算；
   ⑦ 日K/周K、单根/空/坏日期 → 空数组；
+  ⑦b 周期表 DAY_SEP_FREQ_SPAN_MIN 的键集合与 app.js 真实 INTRADAY_FREQS_JS 完全一致
+     （两者都从源码抽取，不桩常量；新增日内周期漏补跨度会被抓，不静默跳过）；
   ⑧ drawDayBoundaries 真实实现：边界索引处画竖线（x=槽位左沿、贯穿主图→副图槽底、
      1px 实线、固定色 rgba(255,255,255,0.14)、无虚线）；不画填充矩形/文字（无日期签/底纹）；
      非日内周期零绘制；
@@ -80,9 +82,9 @@ def _extract(js, anchor):
 
 
 def _extract_consts(js):
-    """抽出日分隔的 4 个常量行（逐字来自 app.js，不在测试里重抄数值）。"""
+    """抽出日分隔的 4 个常量行 + 真实的 INTRADAY_FREQS_JS（逐字来自 app.js，不在测试里重抄数值）。"""
     out = []
-    for name in ("DAY_SEP_FREQ_SPAN_MIN", "DAY_CLOSE_TOD_FROM", "DAY_CLOSE_TOD_TO", "DAY_SEP_COLOR"):
+    for name in ("INTRADAY_FREQS_JS", "DAY_SEP_FREQ_SPAN_MIN", "DAY_CLOSE_TOD_FROM", "DAY_CLOSE_TOD_TO", "DAY_SEP_COLOR"):
         m = re.search(r"^[ \t]*const " + name + r" = [^\r\n;]+;", js, re.M)
         if not m:
             return ""
@@ -113,7 +115,6 @@ def _node_run(js_source, timeout=120):
 
 
 HARNESS = r"""
-const INTRADAY_FREQS_JS = ["30m", "15m", "5m", "1m", "15s"];
 @@CONSTS@@
 @@PARSE@@
 @@CALC@@
@@ -121,6 +122,9 @@ const INTRADAY_FREQS_JS = ["30m", "15m", "5m", "1m", "15s"];
 
 function K(list) { return list.map(function (d) { return { date: d }; }); }
 const OUT = {};
+// 周期表键集合 vs 真实 INTRADAY_FREQS_JS（两者均从 app.js 抽取）
+OUT.freqKeys = Object.keys(DAY_SEP_FREQ_SPAN_MIN).sort();
+OUT.intradayKeys = INTRADAY_FREQS_JS.slice().sort();
 
 // ① 股票 5m：午休不断，收盘→次日开盘断
 OUT.stock = calcDayBoundaryStarts(K([
@@ -264,6 +268,8 @@ def test_boundary_calc(src, failures):
         return None
 
     print("-- 边界判定（真实 calcDayBoundaryStarts）--")
+    _check(failures, "[0b] 周期表键集合 == 真实 INTRADAY_FREQS_JS（新增周期漏补跨度会转红，不再静默跳过）",
+           res["freqKeys"], res["intradayKeys"])
     _check(failures, "[1] 股票午休不断、收盘→次日开盘断", res["stock"], [5])
     _check(failures, "[2] 期货夜盘：收盘→21:00 断；夜盘→09:00 不断", res["futNight"], [1, 5])
     _check(failures, "[3] 跨零点夜盘：0 点不断、02:30→09:00 不断", res["futMidnight"], [1, 7])
