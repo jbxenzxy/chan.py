@@ -86,6 +86,12 @@
         .stock-name { font-size: 18px; font-weight: 700; color: #e94560; }
         .stock-code { font-size: 11px; color: #8892b0; }
         .header-right { display: flex; align-items: center; gap: 12px; flex: 0 0 auto; }
+        /* 顶栏右区按钮统一 25px 高（与日历框同高）：英文按钮原随字体只有 22px，
+           中文按钮 25px，并排时上下沿参差；统一后只剩 28px 方形图标键保持原尺寸。 */
+        .header-right > .btn {
+            height: 25px; display: inline-flex; align-items: center;
+            justify-content: center;
+        }
         .btn-icon {
             display: inline-flex; align-items: center; justify-content: center;
             width: 28px; height: 28px; border-radius: 4px;
@@ -480,12 +486,14 @@
         .stats-bsp-seg { white-space: nowrap; }
         .stats-empty { text-align: center; color: #555; padding: 40px 0; }
         .stats-note { margin-top: 6px; color: #8892b0; font-size: 11px; text-align: center; }
+        /* 日历框：左右步进箭头已删（2026-12-20）；容器不再自设 gap，
+           与右侧按钮的间距统一由 .header-right 的 gap 提供。 */
         .goto-date {
-            display: flex; align-items: center; gap: 6px;
+            display: flex; align-items: center;
         }
         .goto-date label { color: #8892b0; font-size: 12px; white-space: nowrap; }
         .goto-date input {
-            width: 130px; padding: 4px 6px; font-size: 12px;
+            width: 130px; height: 25px; padding: 4px 6px; font-size: 12px;
             background: #1a1a2e; border: 1px solid #0f3460; border-radius: 4px;
             color: #a8b2d1; outline: none;
             color-scheme: dark;
@@ -497,14 +505,8 @@
             color: #a8b2d1; cursor: pointer; transition: all 0.2s;
         }
         .goto-date button:hover { background: #0f3460; color: #e0e0e0; }
-        .goto-date .date-arrow {
-            font-size: 10px; color: #8892b0; cursor: default;
-            padding: 2px 3px; user-select: none;
-            transition: color 0.2s; line-height: 1;
-        }
-        .goto-date .date-arrow:hover { color: #8892b0; }
         .goto-date .date-input-wrap {
-            position: relative; display: inline-block;
+            position: relative; display: flex; align-items: center;
         }
         .goto-date .date-weekday {
             position: absolute; right: 28px; top: 50%; transform: translateY(-50%);

@@ -1303,7 +1303,7 @@ def test_real_render():
 
 AVAIL_HARNESS = r"""
 var SC = %SCENARIOS%;
-function mkBtn(id){ return {id: id, disabled: false, title: ""}; }
+function mkBtn(id){ return {id: id, disabled: false, title: "", style: {}}; }
 var els = {
     "btn-scan": mkBtn("btn-scan"), "btn-amo": mkBtn("btn-amo"),
     "btn-margin": mkBtn("btn-margin"), "btn-etf-share": mkBtn("btn-etf-share")
@@ -1320,10 +1320,12 @@ SC.forEach(function(s){
     chartData = s.chartData; currentFreq = s.freq; _scanRunning = false;
     els["btn-etf-share"].disabled = false;
     els["btn-etf-share"].title = "";
+    els["btn-etf-share"].style.display = "";
     closedEtf = 0;
     syncDataBtnState(s.futures);
     out.push({tag: s.tag, disabled: els["btn-etf-share"].disabled,
-              title: els["btn-etf-share"].title, closedEtf: closedEtf});
+              title: els["btn-etf-share"].title, closedEtf: closedEtf,
+              display: els["btn-etf-share"].style.display});
 });
 console.log(JSON.stringify(out));
 """
@@ -1381,15 +1383,17 @@ def test_availability():
         r = rows[tag]
         check(r["disabled"] is False
               and "ETF份额（宽基ETF 近5年日频流通份额）" == r["title"]
-              and r["closedEtf"] == 0,
-              f"⑭ {tag}：股票日K 可用（指数 / ETF 一视同仁）、title 写口径",
+              and r["closedEtf"] == 0 and r["display"] == "",
+              f"⑭ {tag}：股票日K 可用（指数 / ETF 一视同仁）、title 写口径、可见",
               str(r))
     for tag in ("stock_30m", "fut_1m", "no_chart"):
         r = rows[tag]
+        want_disp = "none" if tag == "fut_1m" else ""
         check(r["disabled"] is True
               and r["title"] == "ETF份额（仅股票日K可用）"
-              and r["closedEtf"] == 1,
-              f"⑭ {tag}：灰化 + title 写原因 + 已开面板被关闭",
+              and r["closedEtf"] == 1 and r["display"] == want_disp,
+              f"⑭ {tag}：灰化 + title 写原因 + 已开面板被关闭；"
+              f"仅期货页隐藏（display={want_disp!r}）",
               str(r))
 
 

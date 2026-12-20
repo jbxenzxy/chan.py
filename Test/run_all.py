@@ -1276,6 +1276,12 @@ COMPONENTS = [
     #   以「回车路径在」为前提，拆开测就会漏掉"按钮没了、入口也没了"这种组合失效。
     ("header_topbar_layout",
      [sys.executable, os.path.join("Test", "test_header_topbar_layout.py")]),
+    # 顶栏日历去左右步进箭头 + 期货页隐藏五颗不可用按钮（2026-12-20）：
+    #   日历框与右侧按钮统一 25px 高、间距只由 .header-right 的 gap 提供；
+    #   期货页隐藏盘后量能 / 两融余额 / ETF份额 / PE/PB BAND / 股票扫描，
+    #   扫描进行中扫描键例外保留（唯一中断入口）；股票页照旧保留灰化态。
+    ("topbar_calendar_futures_hide",
+     [sys.executable, os.path.join("Test", "test_topbar_calendar_futures_hide.py")]),
     # 减持徽标方向过滤（2026-12-02 牧原 002714「减持: √ 07-21~07-20」事故）：
     #   F10 7615 的 N002 实测三种取值（拟减持 / 拟增持 / **承诺不减持**），原判定
     #   用 `"减持" not in direction` 子串匹配，「承诺不减持」字面含「减持」二字被当成

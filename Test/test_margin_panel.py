@@ -306,7 +306,7 @@ function mkPanel(which){
         contains: function(){ return false; }
     };
 }
-function mkBtn(id){ return {id: id, disabled: false, title: "",
+function mkBtn(id){ return {id: id, disabled: false, title: "", style: {},
                             contains: function(){ return false; }}; }
 var els = {
     "amo-panel": mkPanel("amo"), "margin-panel": mkPanel("margin"),
@@ -331,6 +331,8 @@ SCENARIOS.forEach(function(s){
     els["btn-scan"].disabled = false; els["btn-scan"].title = "";
     els["btn-amo"].disabled = false; els["btn-amo"].title = "";
     els["btn-margin"].disabled = false; els["btn-margin"].title = "";
+    els["btn-scan"].style.display = ""; els["btn-amo"].style.display = "";
+    els["btn-margin"].style.display = "";
     show.amo = false; show.margin = false; calls.amo = 0; calls.margin = 0;
     syncDataBtnState(s.futures);
     var r = {tag: s.tag,
@@ -339,7 +341,10 @@ SCENARIOS.forEach(function(s){
              margin: els["btn-margin"].disabled,
              scanTitle: els["btn-scan"].title,
              amoTitle: els["btn-amo"].title,
-             marginTitle: els["btn-margin"].title};
+             marginTitle: els["btn-margin"].title,
+             scanDisplay: els["btn-scan"].style.display,
+             amoDisplay: els["btn-amo"].style.display,
+             marginDisplay: els["btn-margin"].style.display};
     // 灰化就点不开（守卫在 toggle 里），可用就一次点击 = 开面板 + 取一次数
     window.toggleAmoPanel();
     r.amoOpened = show.amo; r.amoFetches = calls.amo;
@@ -545,6 +550,17 @@ def test_button_availability():
         r, want = rows[tag], EXPECT[tag]
         got = {"scan": r["scan"], "amo": r["amo"], "margin": r["margin"]}
         check(got == want, f"⑫ {cn}：disabled 三元组 = {want}", str(got))
+        # 可见性：期货页隐藏这三颗（扫描进行中除外 —— 那是中断入口），股票页一律保留
+        want_disp = {"scan": "", "amo": "", "margin": ""}
+        if s["futures"]:
+            if not s.get("scanRunning"):
+                want_disp["scan"] = "none"
+            want_disp["amo"] = "none"
+            want_disp["margin"] = "none"
+        got_disp = {"scan": r["scanDisplay"], "amo": r["amoDisplay"],
+                    "margin": r["marginDisplay"]}
+        check(got_disp == want_disp,
+              f"⑫ {cn}：显示三元组 = {want_disp}（期货隐藏 / 股票保留）", str(got_disp))
         # title：灰化的必须写明原因，可用的回到静态口径（无「仅」字样）
         ok_title = True
         for k, base in (("scan", "扫描股票买卖点"), ("amo", "盘后量能"),
@@ -576,11 +592,13 @@ def test_button_availability():
     # title 也从「仅股票页面可用」改为「点击中断」，避免与亮着的按钮自相矛盾。
     # 扫描一结束 _setScanRunning(false) → syncDataBtnState() 会把按钮按期货页灰化。
     sc = rows["fut_1m_scanning"]
-    check(sc["scan"] is False and "点击中断" in sc["scanTitle"],
-          "⑫ 扫描中切到期货页：扫描按钮仍可点（= 中断入口），title 说明点击语义",
+    check(sc["scan"] is False and "点击中断" in sc["scanTitle"]
+          and sc["scanDisplay"] == ""
+          and sc["amoDisplay"] == "none" and sc["marginDisplay"] == "none",
+          "⑫ 扫描中切到期货页：扫描按钮仍可点且可见（= 中断入口），其余隐藏",
           str(sc))
-    check(rows["fut_1m"]["scan"] is True,
-          "⑫ 对照：同一期货页、非扫描态 → 扫描按钮灰化", str(rows["fut_1m"]))
+    check(rows["fut_1m"]["scan"] is True and rows["fut_1m"]["scanDisplay"] == "none",
+          "⑫ 对照：同一期货页、非扫描态 → 扫描按钮灰化且隐藏", str(rows["fut_1m"]))
 
     ac = out["autoClose"]
     check(ac["amoOpened"] is True and ac["amoClosed"] is True,

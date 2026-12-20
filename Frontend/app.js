@@ -6338,12 +6338,6 @@
             } else {
                 input.onfocus = null;
             }
-
-            // 箭头提示（仅 title 文案，不触发任何跳转；左右箭头已停用点击无响应）
-            var la = document.getElementById("date-arrow-left");
-            var ra = document.getElementById("date-arrow-right");
-            if (la) la.title = (currentFreq === "d") ? "前一天" : "前一根";
-            if (ra) ra.title = (currentFreq === "d") ? "后一天" : "后一根";
         }
 
         // 请求被拒（init 错误帧）时把日历回落到「图上末根」：成功路径恒会把输入框
@@ -6406,7 +6400,8 @@
             // 与 panels 的差别仍然成立：本按钮**不要求日K**（数据是固定窗口的日频
             // 估值序列，跟当前看的是哪根 K 线周期无关）。
             return { scan: stock, panels: stock && currentFreq === "d",
-                     pepb: stock && !(market === "hk" && isIndex), is_index: isIndex };
+                     pepb: stock && !(market === "hk" && isIndex), is_index: isIndex,
+                     futures: fut };
         }
 
         function syncDataBtnState(isFutures) {
@@ -6414,6 +6409,11 @@
             // 标题文案要按市场分叉（港股 / A 股 / 指数三套措辞），这里单取一次；
             // 可用性判据仍在 dataBtnAvailability 里，别把两处合成一份。
             var market = (chartData && chartData.meta && chartData.meta.market) || "";
+            // 期货页只保留可用的三颗（盘中量能 / 画线 / 统计）：其余五颗
+            // （盘后量能 / 两融余额 / ETF份额 / PE/PB BAND / 股票扫描）直接隐藏，
+            // 不占顶栏宽度（窄屏少 5 颗按钮宽度，避免出横向滚动条）。
+            // 股票页（含非日K灰化态）照旧显示，只按可用性灰化。
+            var hideOnFutures = !!av.futures;
             var scan = document.getElementById("btn-scan");
             if (scan) {
                 // 扫描进行中（含「正在中断」）由扫描流程自己管这个按钮，此处不抢
@@ -6423,17 +6423,21 @@
                 // 自相矛盾。保留「扫描股票买卖点」前缀，其余 UI 文案一律挂在括号里。
                 scan.title = _scanRunning ? "扫描股票买卖点（正在扫描，点击中断）"
                     : (av.scan ? "扫描股票买卖点" : "扫描股票买卖点（仅股票页面可用）");
+                // 期货页隐藏灰化的扫描键；扫描进行中例外（它是唯一的中断入口）。
+                scan.style.display = (hideOnFutures && !_scanRunning) ? "none" : "";
             }
             var amo = document.getElementById("btn-amo");
             if (amo) {
                 amo.disabled = !av.panels;
                 amo.title = av.panels ? "盘后量能" : "盘后量能（仅股票日K可用）";
+                amo.style.display = hideOnFutures ? "none" : "";
             }
             var margin = document.getElementById("btn-margin");
             if (margin) {
                 margin.disabled = !av.panels;
                 margin.title = av.panels ? "两融余额（全A股沪深北三市）"
                                          : "两融余额（仅股票日K可用）";
+                margin.style.display = hideOnFutures ? "none" : "";
             }
             // 「ETF份额」与盘后量能 / 两融余额同口径：只认「是否期货 + 当前周期」，
             // 不认标的（面板默认展示 510300 沪深300 的 5 年日频流通份额）。
@@ -6442,6 +6446,7 @@
                 etfShare.disabled = !av.panels;
                 etfShare.title = av.panels ? "ETF份额（宽基ETF 近5年日频流通份额）"
                                            : "ETF份额（仅股票日K可用）";
+                etfShare.style.display = hideOnFutures ? "none" : "";
             }
             // 「PE/PB BAND」的可用性：个股（A 股 / 港股）与 A 股指数都开（数据是
             // 日频估值序列，面板内可选 5Y / 10Y，默认 10Y，与当前 K 线周期无关）；
@@ -6458,6 +6463,7 @@
                     : (market === "hk"
                        ? "PE/PB Band（港股指数没有日频估值源，暂不支持）"
                        : "PE/PB Band（期货页 / 无图表时不可用）");
+                pepb.style.display = hideOnFutures ? "none" : "";
             }
             // 不可用即关面板：否则切到指数 / 期货后，面板会留着上一只个股的曲线
             if (!av.pepb && typeof closePepbPanel === "function") closePepbPanel();
