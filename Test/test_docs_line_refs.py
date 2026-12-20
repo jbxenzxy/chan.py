@@ -198,6 +198,11 @@ ZERO_FILES = [
     "Docs/登录链路选择_交付说明_20260928.md",
     "Docs/自动下单功能审核报告_2026-09-17.md",
     "Docs/设计文档_run级配对会计_20260921.md",
+    # 2026-12-20：Logs/chanpy_memdiag_定位与复原手册_2026-12-14.md 的 4 处行号
+    # 引用已按铁律 17 改为稳定锚点（App/AppSSE.py :: _sse_single_gen、
+    # App/AppMemDiag.py :: start、FrontAPI.py :: __main__、FrontAPI.py :: app），
+    # 进表锁死为 0。
+    "Logs/chanpy_memdiag_定位与复原手册_2026-12-14.md",
 ]
 
 EXCLUDE_DIRS = (".git", "__pycache__", "node_modules", "WorkBuddy")

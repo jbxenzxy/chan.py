@@ -164,7 +164,7 @@ MEMDIAG DUMP exc=MemoryError:
 ## 4. 已知坑（判读时会骗你的六条）
 
 ### 4.1 `conn` 会假阳性（唯一已知缺陷，本次决定不改）
-`conn_open()` 在 `try` **之外**（`AppSSE.py:1060`，`try` 在 `:1071`），中间是 `CTqSdkSession()`（`TqSdkCSSESource.py` 的 `__init__`：4 个 dict + 2 把 Lock + 1 个 Event + 注册表加锁）。内存见底时它**可能**抛；一旦抛在这里，`finally` 的 `conn_close()` 不会执行 ⇒ `conn` 永久 +1。
+`conn_open()` 在 `try` **之外**（`App/AppSSE.py :: _sse_single_gen`：`_memdiag.conn_open()` 在函数前段，`try` 在其后），中间是 `CTqSdkSession()`（`TqSdkCSSESource.py` 的 `__init__`：4 个 dict + 2 把 Lock + 1 个 Event + 注册表加锁）。内存见底时它**可能**抛；一旦抛在这里，`finally` 的 `conn_close()` 不会执行 ⇒ `conn` 永久 +1。
 **辨伪**：`conn` 涨的时候，先在主日志搜 `连接异常`、在控制台搜 `CTqSdkSession` 的栈——有栈就是假阳性，直接按栈定案。
 
 ### 4.2 `与 wss://free-api.shinnytech.com/... 的网络连接已建立` 的位置不能用来定步骤
@@ -180,8 +180,8 @@ MEMDIAG DUMP exc=MemoryError:
 所以 `high_commit_pct=90` 会长期命中 ⇒ 全程 5s 采样（约 2MB/天）。**这是预期行为**，不是异常。
 
 ### 4.6 埋点只在 `FrontAPI.py` 的 `__main__` 块启动
-`start()` 在 `FrontAPI.py:1094` 起的 `if __name__ == "__main__":` 里（块内 1119~1127 行）。真实三条入口都走这里：PyCharm `Python.FrontAPI`、`Script/ChanPy.exe`（`entry=FrontAPI.py`）、`python FrontAPI.py`。
-**唯一会漏**：手敲 `uvicorn FrontAPI:app`（`app` 是 `FrontAPI.py:115` 的模块级对象）⇒ 只有 `MARK`、没有 `TICK`。看到日志里一行 `TICK` 都没有，就先怀疑启动方式。
+`start()`（`App/AppMemDiag.py :: start`）在 `FrontAPI.py :: __main__` 的 `if __name__ == "__main__":` 块内。真实三条入口都走这里：PyCharm `Python.FrontAPI`、`Script/ChanPy.exe`（`entry=FrontAPI.py`）、`python FrontAPI.py`。
+**唯一会漏**：手敲 `uvicorn FrontAPI:app`（`app` 是 `FrontAPI.py :: app` 的模块级对象）⇒ 只有 `MARK`、没有 `TICK`。看到日志里一行 `TICK` 都没有，就先怀疑启动方式。
 
 ---
 
