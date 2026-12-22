@@ -9,10 +9,10 @@ akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线�
 追加需求：把 510330（华夏）、510310（易方达）、159919（嘉实）也统计进来
 （四只沪深300ETF = 国资托底常买的一组）。上交所三只共用同一份每日披露
 （一次请求回填三只）；159919 在深交所，走深交所「基金规模」历史接口分窗回补。
-再追加：标题栏改为「近5年ETF流通份额：300 500 1000 科创50 创业板」单选
+再追加：标题栏改为「近5年ETF流通份额：300 500 1000 创业板 科创50」单选
 （原生 radio，同扫描周期样式），选中指数后正文页签列出该指数下的 ETF：
 300→510300/510330/510310/159919；500→510500/512500/159922；
-1000→512100/560010/159845/159629；科创50→588000/588080；创业板→159915。
+1000→512100/560010/159845/159629；创业板→159915/159952；科创50→588000/588080。
 分组清单 SSOT = app.js 的 ETF_SHARE_GROUPS。
 
 分层护栏（全部零网络）：
@@ -155,8 +155,8 @@ def test_static():
         ("300", "300", ("510300", "510330", "510310", "159919")),
         ("500", "500", ("510500", "512500", "159922")),
         ("1000", "1000", ("512100", "560010", "159845", "159629")),
+        ("cyb", "创业板", ("159915", "159952")),
         ("kc50", "科创50", ("588000", "588080")),
-        ("cyb", "创业板", ("159915",)),
     ]
     got_groups = []
     for key, label, _codes in want_groups:
@@ -168,8 +168,8 @@ def test_static():
         got_groups.append((key, label, tuple(re.findall(r'code:\s*"(\d{6})"',
                                                         m.group(1)))))
     check(got_groups == want_groups,
-          "① ETF_SHARE_GROUPS：五个指数单选（300/500/1000/科创50/创业板）"
-          "及各自 ETF 清单（4/3/4/2/1 只）",
+          "① ETF_SHARE_GROUPS：五个指数单选（300/500/1000/创业板/科创50）"
+          "及各自 ETF 清单（4/3/4/2/2 只）",
           str(got_groups))
     check('name="etf-share-index"' in js and "function switchEtfShareIndex(" in js
           and "function renderEtfShareNav(" in js
@@ -640,11 +640,12 @@ def test_cache_config():
           and E._FUND_NAMES.get("159919") == "嘉实"
           and E._FUND_NAMES.get("510330") == "华夏"
           and E._FUND_NAMES.get("159915") == "易方达"
+          and E._FUND_NAMES.get("159952") == "广发"
           and E._FUND_NAMES.get("588000") == "华夏"
-          and len(E._FUND_NAMES) == 14,
+          and len(E._FUND_NAMES) == 15,
           "⑪ API 展示名为基金管理人（华泰柏瑞/华夏/易方达/嘉实/南方/广发/富国，"
           "面板不展示红字、只留页签）"
-          "⑪ 五组 14 只 ETF 登记表（上交所 9 只 + 深交所 5 只）",
+          "⑪ 五组 15 只 ETF 登记表（上交所 9 只 + 深交所 6 只）",
           str(E._FUND_NAMES))
 
 
@@ -1435,6 +1436,9 @@ out["default"] = snap();
 });
 switchEtfShareFund("159919");
 out.f159919 = snap();
+switchEtfShareIndex("cyb");
+switchEtfShareFund("159952");
+out.cyb159952 = snap();
 out.loads = loads.slice();
 console.log(JSON.stringify(out));
 """
@@ -1494,17 +1498,17 @@ def test_nav_render():
 
     d = out["default"]
     onclick_str = "onclick"
-    want_labels = ["300", "500", "1000", "科创50", "创业板"]
+    want_labels = ["300", "500", "1000", "创业板", "科创50"]
     radios = re.findall(r'<input[^>]*type="radio"[^>]*>', d["indicesHtml"])
     vals = [re.search(r'value="([^"]+)"', r).group(1) for r in radios]
     labels = re.findall(r"<span>([^<]+)</span>", d["indicesHtml"])
     checked = [r for r in radios if " checked" in r]
-    check(len(radios) == 5 and vals == ["300", "500", "1000", "kc50", "cyb"]
+    check(len(radios) == 5 and vals == ["300", "500", "1000", "cyb", "kc50"]
           and labels == want_labels
           and all('name="etf-share-index"' in r for r in radios)
           and all("onchange" not in r and onclick_str not in r for r in radios)
           and len(checked) == 1 and 'value="300"' in checked[0],
-          "⑯ 标题栏指数单选：5 个原生 radio（300/500/1000/科创50/创业板），"
+          "⑯ 标题栏指数单选：5 个原生 radio（300/500/1000/创业板/科创50），"
           "默认选中 300，无内联 onchange",
           f"{vals} {labels} checked={checked}")
 
@@ -1522,8 +1526,8 @@ def test_nav_render():
     want = {
         "s_500": ("500", "510500", ["510500", "512500", "159922"]),
         "s_1000": ("1000", "512100", ["512100", "560010", "159845", "159629"]),
+        "s_cyb": ("cyb", "159915", ["159915", "159952"]),
         "s_kc50": ("kc50", "588000", ["588000", "588080"]),
-        "s_cyb": ("cyb", "159915", ["159915"]),
     }
     for key, (idx, code, codes) in want.items():
         s = out[key]
@@ -1546,8 +1550,16 @@ def test_nav_render():
           and not re.search(r'class="etf-tab active"\s+data-code="510300"',
                             f["tabsHtml"]),
           "⑯ 同组切基金（300 → 159919）：仅高亮切到 159919", f["tabsHtml"][:220])
+    f2 = out["cyb159952"]
+    check(f2["idx"] == "cyb" and f2["code"] == "159952"
+          and re.search(r'class="etf-tab active"\s+data-code="159952"', f2["tabsHtml"])
+          and not re.search(r'class="etf-tab active"\s+data-code="159915"',
+                            f2["tabsHtml"]),
+          "⑯ 创业板新增 159952：选 cyb 后同组切基金到 159952，仅高亮切到 159952",
+          f2["tabsHtml"][:220])
     check(out["loads"] == ["500:510500", "1000:512100", "kc50:588000",
-                           "cyb:159915", "300:510300", "300:159919"],
+                           "cyb:159915", "300:510300", "300:159919",
+                           "cyb:159915", "cyb:159952"],
           "⑯ 每次切指数/切基金都带当前 code 重取（面板开着时）", str(out["loads"]))
 
 
