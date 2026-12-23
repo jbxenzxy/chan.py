@@ -11970,7 +11970,9 @@
         // 单选（300 / 500 / 1000 / 创业板 / 科创50，原生 radio 同「扫描周期」
         // 样式），选中指数后正文页签列出该指数下的 ETF（ETF_SHARE_GROUPS 一份
         // 清单同时驱动单选与页签）；切指数默认选该组第一只，切基金只改
-        // _etfShareCode 并带 code 重取，默认 300 → 510300。版式照 Wind
+        // _etfShareCode 并带 code 重取，默认 300 → 510300。选中的指数 / ETF
+        // 写 localStorage（etf_share_index / etf_share_code），下次打开面板
+        // 恢复上次选择。版式照 Wind
         // 「区间基金流通份额变动趋势」：白底、蓝色折线 + 浅蓝面积、左右纵轴
         // 「百万份」、底部日期轴与图例、峰值标注。
         // 与两融余额 / 盘后量能 / PE-BAND 互斥（同一浮层位置）；按钮能否点由
@@ -12029,6 +12031,32 @@
                 }
             }
             return null;
+        }
+
+        // 选中的指数分组 / ETF 持久化到 localStorage（同 scan_mode 范式），
+        // 下次打开面板恢复上次选择；脏值 / 已下线的分组回落默认 300 → 510300。
+        var ETF_SHARE_STORE_INDEX = "etf_share_index";
+        var ETF_SHARE_STORE_CODE = "etf_share_code";
+
+        function saveEtfShareSelection() {
+            try {
+                localStorage.setItem(ETF_SHARE_STORE_INDEX, _etfShareIndex);
+                localStorage.setItem(ETF_SHARE_STORE_CODE, _etfShareCode);
+            } catch (e) {}
+        }
+
+        function restoreEtfShareSelection() {
+            try {
+                var g = etfShareGroupByKey(localStorage.getItem(ETF_SHARE_STORE_INDEX));
+                if (!g) return;
+                var savedCode = localStorage.getItem(ETF_SHARE_STORE_CODE);
+                var hit = false;
+                for (var i = 0; i < g.funds.length; i++) {
+                    if (g.funds[i].code === savedCode) { hit = true; break; }
+                }
+                _etfShareIndex = g.key;
+                _etfShareCode = hit ? savedCode : g.funds[0].code;
+            } catch (e) {}
         }
 
         // 指数单选 / ETF 页签的交互走容器事件委托（不挂 window 内联桥）：
@@ -12098,6 +12126,7 @@
             _etfShareIndex = g.key;
             // 切指数默认选中该组第一只；旧基金的在途响应由 loadEtfShareData 丢弃
             _etfShareCode = g.funds[0].code;
+            saveEtfShareSelection();
             renderEtfShareNav();
             var panel = document.getElementById("etf-share-panel");
             if (panel && panel.classList.contains("show")) loadEtfShareData();
@@ -12114,6 +12143,7 @@
             } else {
                 renderEtfShareTabs();   // 同组只重建页签（高亮当前 ETF）
             }
+            saveEtfShareSelection();
             var panel = document.getElementById("etf-share-panel");
             if (panel && panel.classList.contains("show")) loadEtfShareData();
         }
@@ -12130,7 +12160,8 @@
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closePepbPanel === "function") closePepbPanel();
-                // 首次打开就位指数单选与 ETF 页签（幂等重建，保留当前选中）
+                // 恢复上次选中的指数 / ETF（无记录或脏值保持默认），再就位单选与页签
+                restoreEtfShareSelection();
                 renderEtfShareNav();
                 panel.classList.add("show");
                 loadEtfShareData();

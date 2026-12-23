@@ -38,6 +38,8 @@ akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线�
     ⑬ 空态 / 回补中态 / 状态行进度文案
     ⑭ 按钮可用性：syncDataBtnState 唯一写入点 + 股票日K 可用 / 期货与非日K 灰化
     ⑱ 面板轮询节奏：building 2s / pending 6s / 已齐 60s 慢轮询（当日延迟披露自动补进）
+    ⑲ 指数 / ETF 选择持久化（localStorage etf_share_index / etf_share_code）：
+       切换即写、下次打开恢复、脏值或跨组脏代码回落默认
 
 运行：python Test/test_etf_share_panel.py
 """
@@ -199,14 +201,17 @@ def test_static():
     switch_fn = _extract_fn(js, "switchEtfShareFund") or ""
     check("_etfShareCode" in switch_fn
           and "renderEtfShareTabs()" in switch_fn
+          and "saveEtfShareSelection()" in switch_fn
           and "loadEtfShareData()" in switch_fn,
-          "② switchEtfShareFund：切当前基金 + 重绘页签高亮 + 面板开着时重取")
+          "② switchEtfShareFund：切当前基金 + 重绘页签高亮 + 落 localStorage + 面板开着时重取")
     switch_idx = _extract_fn(js, "switchEtfShareIndex") or ""
     check("etfShareGroupByKey" in switch_idx
           and "_etfShareCode = g.funds[0].code" in switch_idx
+          and "saveEtfShareSelection()" in switch_idx
           and "renderEtfShareNav()" in switch_idx
           and "loadEtfShareData()" in switch_idx,
-          "② switchEtfShareIndex：切指数默认选该组第一只 + 重建单选/页签 + 面板开着时重取")
+          "② switchEtfShareIndex：切指数默认选该组第一只 + 落 localStorage + "
+          "重建单选/页签 + 面板开着时重取")
     bind_fn = _extract_fn(js, "bindEtfShareNav") or ""
     check("etf-share-index" in bind_fn and "data-code" in bind_fn
           and "_etfShareNavBound" in bind_fn,
@@ -217,6 +222,15 @@ def test_static():
     toggle = _extract_win_fn(js, "toggleEtfSharePanel") or ""
     check("btn.disabled" in toggle and "renderEtfShareNav()" in toggle,
           "② toggleEtfSharePanel 带灰化守卫，打开时先渲染指数单选与 ETF 页签")
+    check("function saveEtfShareSelection(" in js
+          and "function restoreEtfShareSelection(" in js
+          and 'ETF_SHARE_STORE_INDEX = "etf_share_index"' in js
+          and 'ETF_SHARE_STORE_CODE = "etf_share_code"' in js
+          and "restoreEtfShareSelection()" in toggle
+          and toggle.find("restoreEtfShareSelection()")
+              < toggle.find("renderEtfShareNav()")
+              < toggle.find("loadEtfShareData()"),
+          "② 选择持久化：开关函数在位，打开面板时先恢复上次选择再渲染再取数")
     check(all(w in toggle for w in ("closeAmoPanel()", "closeMarginPanel()",
                                     "closePepbPanel()", "loadEtfShareData()")),
           "② 打开 ETF份额时关掉其余三块浮层（四者互斥）")
@@ -1466,6 +1480,7 @@ def test_nav_render():
         vars_src.append(m.group(0).strip())
     bodies = []
     for name in ("etfShareGroupByKey", "etfShareGroupOfFund",
+                 "saveEtfShareSelection", "restoreEtfShareSelection",
                  "renderEtfShareNav", "renderEtfShareTabs", "bindEtfShareNav"):
         body = _extract_fn(src, name)
         if body is None:
@@ -1561,6 +1576,199 @@ def test_nav_render():
                            "cyb:159915", "300:510300", "300:159919",
                            "cyb:159915", "cyb:159952"],
           "⑯ 每次切指数/切基金都带当前 code 重取（面板开着时）", str(out["loads"]))
+
+
+NAV_PERSIST_HARNESS = r"""
+var store = {};
+var LS_THROW = false;
+var localStorage = {
+    getItem: function(k){ if (LS_THROW) throw new Error("denied");
+        return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+    setItem: function(k, v){ if (LS_THROW) throw new Error("denied");
+        store[k] = String(v); },
+    removeItem: function(k){ delete store[k]; }
+};
+var els = {};
+function mkEl(id){
+    return { id: id, innerHTML: "", textContent: "", style: {},
+        addEventListener: function(){},
+        classList: { _s: { show: true },
+            contains: function(k){ return !!this._s[k]; },
+            add: function(k){ this._s[k] = true; },
+            remove: function(k){ delete this._s[k]; } } };
+}
+["etf-share-indices", "etf-share-tabs", "etf-share-panel"].forEach(function(id){
+    els[id] = mkEl(id);
+});
+var document = {
+    getElementById: function(id){ return els[id] || null; },
+    querySelectorAll: function(){ return []; }
+};
+var _etfShareNavBound = false;
+var loads = [];
+function loadEtfShareData(){ loads.push(_etfShareIndex + ":" + _etfShareCode); }
+%GROUPS%
+%FUNCS%
+function snap(){
+    return { idx: _etfShareIndex, code: _etfShareCode,
+             indicesHtml: els["etf-share-indices"].innerHTML,
+             tabsHtml: els["etf-share-tabs"].innerHTML,
+             ls: JSON.parse(JSON.stringify(store)), loads: loads.slice() };
+}
+var out = {};
+function fresh(){ _etfShareIndex = "300"; _etfShareCode = "510300";
+    loads.length = 0; store = {}; LS_THROW = false; }
+
+fresh();
+restoreEtfShareSelection();
+renderEtfShareNav();
+out.empty = snap();
+
+fresh();
+store = { etf_share_index: "cyb", etf_share_code: "159952" };
+restoreEtfShareSelection();
+renderEtfShareNav();
+out.restoreCyb = snap();
+
+fresh();
+store = { etf_share_index: "kc50", etf_share_code: "159915" };
+restoreEtfShareSelection();
+renderEtfShareNav();
+out.crossGroup = snap();
+
+fresh();
+store = { etf_share_index: "bogus", etf_share_code: "588000" };
+restoreEtfShareSelection();
+renderEtfShareNav();
+out.badIndex = snap();
+
+fresh();
+restoreEtfShareSelection();
+switchEtfShareIndex("1000");
+out.saveIdx = snap();
+switchEtfShareFund("159629");
+out.saveFund = snap();
+switchEtfShareIndex("cyb");
+out.saveSwitch = snap();
+
+fresh();
+store = { etf_share_index: "cyb", etf_share_code: "159952" };
+restoreEtfShareSelection();
+LS_THROW = true;
+var threw = false;
+try {
+    switchEtfShareIndex("500");
+    switchEtfShareFund("512500");
+} catch (e) { threw = true; }
+out.lsThrow = { threw: threw, idx: _etfShareIndex, code: _etfShareCode };
+
+console.log(JSON.stringify(out));
+"""
+
+
+def test_nav_persist():
+    """⑲ 指数 / ETF 选择持久化（node 抽真函数实跑）：写 localStorage、下次打开恢复。"""
+    node = shutil.which("node")
+    if not node:
+        check(False, "⑲ node 不在位")
+        return
+    src = read(APP_JS)
+    g_start = src.find("var ETF_SHARE_GROUPS = [")
+    g_end = src.find("];", g_start) if g_start >= 0 else -1
+    if g_start < 0 or g_end < 0:
+        check(False, "⑲ 找不到 ETF_SHARE_GROUPS")
+        return
+    parts = [src[g_start:g_end + 2]]
+    for name in ("_etfShareIndex", "_etfShareCode"):
+        m = re.search(r"^\s*var\s+" + name + r"\s*=\s*\"[^\"]+\";", src, re.M)
+        if not m:
+            check(False, f"⑲ 找不到变量 {name}")
+            return
+        parts.append(m.group(0).strip())
+    for name in ("ETF_SHARE_STORE_INDEX", "ETF_SHARE_STORE_CODE"):
+        m = re.search(r"^\s*var\s+" + name + r"\s*=\s*\"[^\"]+\";", src, re.M)
+        if not m:
+            check(False, f"⑲ 找不到变量 {name}")
+            return
+        parts.append(m.group(0).strip())
+    for name in ("etfShareGroupByKey", "etfShareGroupOfFund",
+                 "saveEtfShareSelection", "restoreEtfShareSelection",
+                 "renderEtfShareNav", "renderEtfShareTabs", "bindEtfShareNav",
+                 "switchEtfShareIndex", "switchEtfShareFund"):
+        body = _extract_fn(src, name)
+        if body is None:
+            check(False, f"⑲ 抽不到真函数 {name}")
+            return
+        parts.append(body)
+    code = (NAV_PERSIST_HARNESS
+            .replace("%GROUPS%", "\n".join(parts[:5]))
+            .replace("%FUNCS%", "\n".join(parts[5:])))
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_persist_")
+    jf = os.path.join(tmpdir, "persist.js")
+    try:
+        with open(jf, "w", encoding="utf-8") as f:
+            f.write(code)
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            check(False, "⑲ node persist harness 执行失败",
+                  (proc.stderr or proc.stdout)[:300])
+            return
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def checked_vals(html):
+        rs = re.findall(r'<input[^>]*type="radio"[^>]*>', html)
+        ck = [r for r in rs if " checked" in r]
+        return [re.search(r'value="([^"]+)"', r).group(1) for r in ck]
+
+    e = out["empty"]
+    check(e["idx"] == "300" and e["code"] == "510300"
+          and checked_vals(e["indicesHtml"]) == ["300"]
+          and re.search(r'class="etf-tab active"\s+data-code="510300"', e["tabsHtml"]),
+          "⑲ 无持久化记录：保持默认 300 → 510300，不写脏值", str(e["ls"]))
+
+    r = out["restoreCyb"]
+    check(r["idx"] == "cyb" and r["code"] == "159952"
+          and checked_vals(r["indicesHtml"]) == ["cyb"]
+          and re.search(r'class="etf-tab active"\s+data-code="159952"', r["tabsHtml"])
+          and not re.search(r'class="etf-tab active"\s+data-code="159915"',
+                            r["tabsHtml"]),
+          "⑲ 恢复上次选择（创业板 → 159952）：单选高亮 cyb、159952 页签高亮",
+          f"{r['idx']}:{r['code']} {checked_vals(r['indicesHtml'])}")
+
+    c = out["crossGroup"]
+    check(c["idx"] == "kc50" and c["code"] == "588000"
+          and checked_vals(c["indicesHtml"]) == ["kc50"]
+          and re.search(r'class="etf-tab active"\s+data-code="588000"', c["tabsHtml"]),
+          "⑲ 指数与代码跨组不一致（kc50 + 159915）：回落到该组第一只 588000",
+          f"{c['idx']}:{c['code']}")
+
+    b = out["badIndex"]
+    check(b["idx"] == "300" and b["code"] == "510300"
+          and checked_vals(b["indicesHtml"]) == ["300"],
+          "⑲ 已下线的分组键（bogus）：回落默认 300 → 510300",
+          f"{b['idx']}:{b['code']}")
+
+    si = out["saveIdx"]
+    check(si["idx"] == "1000" and si["code"] == "512100"
+          and si["ls"].get("etf_share_index") == "1000"
+          and si["ls"].get("etf_share_code") == "512100",
+          "⑲ 切指数即写 localStorage（1000 → 512100）", str(si["ls"]))
+    sf = out["saveFund"]
+    check(sf["ls"].get("etf_share_index") == "1000"
+          and sf["ls"].get("etf_share_code") == "159629",
+          "⑲ 同组切基金即写 localStorage（code=159629，指数仍 1000）", str(sf["ls"]))
+    sw = out["saveSwitch"]
+    check(sw["ls"].get("etf_share_index") == "cyb"
+          and sw["ls"].get("etf_share_code") == "159915"
+          and sw["loads"][-1] == "cyb:159915",
+          "⑲ 跨组切基金同时写指数与代码，并按新 code 重取", str(sw["ls"]))
+
+    t = out["lsThrow"]
+    check(t["threw"] is False and t["idx"] == "500" and t["code"] == "512500",
+          "⑲ localStorage 抛错（隐私模式/被禁）：切换照常生效，不中断", str(t))
 
 
 POLL_HARNESS = r"""
@@ -1680,6 +1888,7 @@ def main():
     test_real_render()
     test_availability()
     test_nav_render()
+    test_nav_persist()
     test_poll_schedule()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:
