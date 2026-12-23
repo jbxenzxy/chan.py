@@ -11987,7 +11987,9 @@
         // 复核结论的两条极端强弱参考线，不是机械买卖信号）；科创50 口径由后端
         // 回传该口径全样本 p5 / p99（0.3 / 0.7 对它无意义：0.3 约 88% 分位、
         // 0.7 历史从未出现）。画布 / 图例 / 口径注全部按响应里的 thresholds
-        // 与 target 动态出，统计栏为当前比值 / 历史分位 / 区间中位 / 历史区间。
+        // 与 target 动态出，口径注里的实证叙事（阈值首次触及日 → 其后最低/最高）
+        // 取 stats.low_first_date / high_first_date / min_date / max_date，不写死
+        // 任何历史日期或数值；统计栏为当前比值 / 历史分位 / 区间中位 / 历史区间。
         // 与其余四块浮层互斥（同一浮层位置）；按钮能否点由 syncDataBtnState()
         // 按 av.panels（股票日K）决定。
 // ══════════════════════════════════════════════════════════════════
@@ -12197,10 +12199,23 @@
                     var loS = fmtGvThreshold(lowTh), hiS = fmtGvThreshold(highTh);
                     var loPct = Number(stats.below_low_pct).toFixed(1);
                     var hiPct = Number(stats.above_high_pct).toFixed(1);
-                    var tail = tgt === "kc50"
-                        ? "（" + loS + " 在 2024-01 首次触及后，2024-04 仍下探至 0.128；"
-                          + hiS + " 在 2026-06 升破后仍上冲至 0.440 才见顶）"
-                        : "（" + loS + " 在 2010–2012 多次提前触发，2014-02 曾到 0.69 后仍继续上行）";
+                    // 实证文案全部由响应数据生成（阈值首次触及日 + 其后极值），
+                    // 不写死历史日期/数值：kc50 阈值是动态 p5/p99，写死会与上屏数字漂移
+                    var gvNoteDay = function(v) {
+                        return v ? String(v).replace(/\//g, "-") : "";
+                    };
+                    var gvFacts = [];
+                    if (stats.low_first_date && stats.min != null && stats.min_date) {
+                        gvFacts.push(loS + " 首次出现于 " + gvNoteDay(stats.low_first_date)
+                            + "，其后最低 " + fmtGvRatio(stats.min)
+                            + "（" + gvNoteDay(stats.min_date) + "）");
+                    }
+                    if (stats.high_first_date && stats.max != null && stats.max_date) {
+                        gvFacts.push(hiS + " 首次出现于 " + gvNoteDay(stats.high_first_date)
+                            + "，其后最高 " + fmtGvRatio(stats.max)
+                            + "（" + gvNoteDay(stats.max_date) + "）");
+                    }
+                    var tail = gvFacts.length ? "：" + gvFacts.join("；") : "";
                     note.style.display = "block";
                     note.textContent = "历史口径：" + loS + " 以下占 " + loPct
                         + "%、" + hiS + " 以上占 " + hiPct

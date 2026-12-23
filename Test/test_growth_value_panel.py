@@ -175,6 +175,19 @@ def test_static():
           and '"growth-value-panel"' in js
           and '"btn-growth-value"' in js,
           "② 点击面板外 / 按钮外区域自动关闭")
+    # 口径注实证叙事必须由响应 stats 生成（评审 P3-1 回归护栏）：不写死历史日期/数值
+    render_fn = _extract_fn(js, "renderGrowthValueChart") or ""
+    check("2010–2012 多次提前触发" not in js
+          and "2014-02 曾到 0.69" not in js
+          and "2024-01 首次触及后" not in js
+          and "才见顶" not in js,
+          "② 口径注不含写死的历史叙事（旧硬编码文案已移除）", render_fn[-400:])
+    check(all(f in render_fn for f in ("stats.low_first_date",
+                                       "stats.high_first_date",
+                                       "stats.min_date", "stats.max_date")),
+          "② 口径注实证取响应数据：low_first_date / high_first_date / min_date / max_date")
+    check('"low_first_date"' in core and '"high_first_date"' in core,
+          "③ 后端 stats 回传阈值首次触及日 low_first_date / high_first_date")
 
     check('@router.get("/api/growth-value/read")' in api
           and "orch.call_growth_value" in api
@@ -364,6 +377,11 @@ def test_backend_ratio_stats():
         # 阈值两侧占比：仅 0.25 落在 ≤0.3（1/6）；0.8/0.8 共 2/6 ≥0.7
         check(s["below_low_pct"] == 16.7 and s["above_high_pct"] == 33.3,
               "⑥ 阈值两侧交易日占比（≤0.3 / ≥0.7）", str(s))
+        # 阈值首次触及日：首个 ≤0.3 = 2012/01/19（0.25）；首个 ≥0.7 = 2021/02/10（0.8）
+        check(s["low_first_date"] == "2012/01/19"
+              and s["high_first_date"] == "2021/02/10",
+              "⑥ 阈值首次触及日（≤low / ≥high 首个交易日，供口径注生成）",
+              str(s))
 
         # 无共同交易日 → DataFetchError
         G._fetch_growth_closes = lambda start=G._START_DATE: {"2010-06-01": 1.0}
@@ -414,6 +432,11 @@ def test_backend_kc50_stats():
               str(r["thresholds"]))
         check(s["below_low_pct"] == 10.0 and s["above_high_pct"] == 10.0,
               "⑥ kc50：阈值两侧占比按回传 thresholds 统计", str(s))
+        # 阈值首次触及日按动态 p5/p99 口径计算：首个 ≤0.13 = 2020/07/23（0.13）；
+        # 首个 ≥0.44 = 2026/12/22（0.44）
+        check(s["low_first_date"] == "2020/07/23"
+              and s["high_first_date"] == "2026/12/22",
+              "⑥ kc50：阈值首次触及日随动态阈值计算", str(s))
         check(r["symbols"]["growth"] == {"code": "000688", "name": "科创50"}
               and r["symbols"]["value"] == {"code": "000922", "name": "中证红利"},
               "⑥ kc50：成分指数代码与名称回传", str(r["symbols"]))
@@ -528,7 +551,9 @@ def test_real_render():
                   "p5": 0.2967, "p95": 0.6498, "p99": 0.7181,
                   "min": 0.2525, "min_date": "2012/01/19",
                   "max": 0.8647, "max_date": "2026/06/30",
-                  "below_low_pct": 5.6, "above_high_pct": 1.4, "n": 4022},
+                  "below_low_pct": 5.6, "above_high_pct": 1.4,
+                  "low_first_date": "2010/10/15",
+                  "high_first_date": "2021/01/21", "n": 4022},
         "thresholds": {"low": 0.3, "high": 0.7},
         "symbols": {"growth": {"code": "399006", "name": "创业板指"},
                     "value": {"code": "000922", "name": "中证红利"}},
@@ -579,9 +604,11 @@ def test_real_render():
           str(placed_cur))
     check("历史口径：0.3 以下占 5.6%、0.7 以上占 1.4%" in out["note"]
           and "不是机械买卖信号" in out["note"]
-          and "2014-02 曾到 0.69 后仍继续上行" in out["note"]
+          and "0.3 首次出现于 2010-10-15，其后最低 0.2525（2012-01-19）" in out["note"]
+          and "0.7 首次出现于 2021-01-21，其后最高 0.8647（2026-06-30）" in out["note"]
           and out["noteDisplay"] == "block",
-          "⑧ 口径注：阈值两侧占比 + 非机械信号提示", out["note"])
+          "⑧ 口径注：阈值两侧占比 + 由 stats 生成的「首次触及日 → 其后极值」实证",
+          out["note"])
     check(out["strokes"] >= 10 and out["fills"] >= 5
           and out["arcs"] == 4 and out["cleared"],
           "⑧ 画布画出网格 / 曲线面积 / 阈值线 / 极值点 / 当前点 / 图例",
@@ -602,7 +629,9 @@ def test_real_render():
                   "p5": 0.1369, "p95": 0.3193, "p99": 0.3627,
                   "min": 0.1279, "min_date": "2024/04/19",
                   "max": 0.4396, "max_date": "2026/06/30",
-                  "below_low_pct": 4.8, "above_high_pct": 1.0, "n": 1557},
+                  "below_low_pct": 4.8, "above_high_pct": 1.0,
+                  "low_first_date": "2024/01/30",
+                  "high_first_date": "2026/06/22", "n": 1557},
         "thresholds": {"low": 0.1369, "high": 0.3627},
         "symbols": {"growth": {"code": "000688", "name": "科创50"},
                     "value": {"code": "000922", "name": "中证红利"}},
@@ -636,10 +665,11 @@ def test_real_render():
           "⑧ kc50：图例 = 成长端名称 + 当前口径阈值",
           str([t for t in ktexts if "参考线" in t or "红利" in t]))
     check("历史口径：0.1369 以下占 4.8%、0.3627 以上占 1.0%" in out_k["note"]
-          and "2024-01 首次触及后，2024-04 仍下探至 0.128" in out_k["note"]
-          and "0.3627 在 2026-06 升破后仍上冲至 0.440 才见顶" in out_k["note"]
+          and "0.1369 首次出现于 2024-01-30，其后最低 0.1279（2024-04-19）" in out_k["note"]
+          and "0.3627 首次出现于 2026-06-22，其后最高 0.4396（2026-06-30）" in out_k["note"]
           and out_k["noteDisplay"] == "block",
-          "⑧ kc50：口径注阈值两侧占比 + 该口径历史提示", out_k["note"])
+          "⑧ kc50：口径注阈值两侧占比 + 按动态阈值生成的实证（非写死文案）",
+          out_k["note"])
     check("当前 0.2301（56.5% 分位）" in ktexts
           and out_k["arcs"] == 4 and out_k["strokes"] >= 10
           and out_k["fills"] >= 5 and out_k["cleared"],
@@ -676,6 +706,26 @@ def test_real_render():
     check(out3["range"] == "--" and out3["median"] == "--"
           and out3["noteDisplay"] == "none",
           "⑧ 统计缺字段 → 区间/中位显示 --、口径注隐藏", str(out3))
+
+    # 占比在、但缺首次触及日（旧响应 / 脏数据）：口径注只保留占比句，不留悬挂冒号
+    out4, err4 = _run_node(RENDER_HARNESS,
+                           ("fmtGvRatio", "fmtGvThreshold", "fmtGvAxisDate",
+                            "updateGrowthValueSub",
+                            "renderGrowthValueChart"),
+                           {"dates": ["2020/01/02", "2020/01/03"],
+                            "ratio": [0.45, 0.46],
+                            "stats": {"current": 0.46, "percentile": 99.0,
+                                      "below_low_pct": 0.0,
+                                      "above_high_pct": 0.0},
+                            "thresholds": {"low": 0.3, "high": 0.7}})
+    if err4:
+        check(False, "⑧ 缺首次触及日 harness 执行失败", err4)
+        return
+    check(out4["note"] == "历史口径：0.3 以下占 0.0%、0.7 以上占 0.0%；"
+          "两条线只作极端强弱参考，不是机械买卖信号。"
+          and out4["noteDisplay"] == "block",
+          "⑧ 缺 low_first_date/high_first_date → 口径注退化无悬挂冒号",
+          out4["note"])
 
 
 TOGGLE_HARNESS = r"""

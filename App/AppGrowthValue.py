@@ -17,8 +17,10 @@ App/AppGrowthValue.py —— 成长/价值 比值功能域（创业板指 / 科�
   - 科创50 口径没有 0.3 / 0.7 这类外部约定阈值，改用其全样本自身的
     p5 / p99 作为极端参考线（最近秩法，随全样本动态计算）。0.3 对科创50
     口径约处 88% 分位、0.7 历史从未出现（最高 0.4396），直接沿用会失真。
-  - 两个口径都回传当前历史分位、区间中位、极值区间、阈值两侧交易日占比，
-    前端据此写口径注「极端强弱参考，非机械信号」。
+  - 两个口径都回传当前历史分位、区间中位、极值区间、阈值两侧交易日占比与
+    阈值首次触及日（low_first_date / high_first_date），前端口径注全部由
+    响应数据生成（「极端强弱参考，非机械信号」+ 触及后仍继续创极值的实证），
+    不写死任何历史日期或数值。
 
 数据源（每个指数各一条官方 / 行情主站日线，单源无兜底）：
   - 创业板指（sz399006）：新浪财经日线接口
@@ -287,6 +289,9 @@ def _build_result(dates: list, ratios: list, target: str = _DEFAULT_TARGET) -> d
         sum(1 for r in ratios if r <= low_th) / n * 100.0, 1)
     above_high_pct = round(
         sum(1 for r in ratios if r >= high_th) / n * 100.0, 1)
+    # 阈值首次触及日（用于前端口径注由数据生成叙事，不写死历史日期/数值）
+    low_first_idx = next((i for i, r in enumerate(ratios) if r <= low_th), None)
+    high_first_idx = next((i for i, r in enumerate(ratios) if r >= high_th), None)
     out_dates = [d.replace("-", "/") for d in dates]
     return {
         "target": target,
@@ -306,6 +311,10 @@ def _build_result(dates: list, ratios: list, target: str = _DEFAULT_TARGET) -> d
             "max_date": out_dates[max_idx],
             "below_low_pct": below_low_pct,
             "above_high_pct": above_high_pct,
+            "low_first_date": (out_dates[low_first_idx]
+                               if low_first_idx is not None else None),
+            "high_first_date": (out_dates[high_first_idx]
+                                if high_first_idx is not None else None),
             "n": n,
         },
         "thresholds": {"low": low_th, "high": high_th},
@@ -329,8 +338,10 @@ def call_growth_value(target: str = _DEFAULT_TARGET):
       该口径全样本 p5 / p99（动态）。
     - 返回 {target, dates(斜杠 %Y/%m/%d), ratio(4 位小数), stats{current,
       current_date, percentile, median, p5, p95, p99, min, min_date, max,
-      max_date, below_low_pct, above_high_pct, n}, thresholds{low, high},
-      symbols{growth, value}}。
+      max_date, below_low_pct, above_high_pct, low_first_date,
+      high_first_date, n}, thresholds{low, high}, symbols{growth, value}}。
+    - low_first_date / high_first_date = 序列中首个 ≤low / ≥high 的交易日
+      （无则为 None），供前端口径注由数据生成叙事，不写死历史日期/数值。
     - 非法 target → BadRequestError；数据源异常 / 无共同交易日 → DataFetchError。
     """
     key, prof = _resolve_target(target)
