@@ -554,6 +554,27 @@ async def api_etf_share_read(
     return _json_response(result)
 
 
+# ── 路由 — 成长/价值 比值 ──────────────────────────────────────────
+
+@router.get("/api/growth-value/read")
+async def api_growth_value_read():
+    """获取创业板指 ÷ 中证红利 日收盘比值序列（orch.call_growth_value）
+
+    数据源为腾讯行情指数日线（sz399006 / sh000922，单一来源无兜底），
+    样本起点固定为创业板指发布日 2010-06-01，返回全历史比值与分位统计。
+    """
+    try:
+        result = await run_in_threadpool(orch.call_growth_value)
+    except AppError:
+        raise  # 领域异常：交给统一异常处理器
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"服务器内部错误: {exc}")
+    if "error" in result:
+        return _json_response(result, 400)
+    return _json_response(result)
+
+
 # ── 路由 — 市场量能 ──────────────────────────────────────────────────
 
 @router.get("/api/amo/read")

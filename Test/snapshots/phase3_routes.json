@@ -8,6 +8,7 @@
  "GET /api/futures/read/config",
  "GET /api/futures/read/status",
  "GET /api/futures/read/stream",
+ "GET /api/growth-value/read",
  "GET /api/health",
  "GET /api/margin/read",
  "GET /api/pepb/read",

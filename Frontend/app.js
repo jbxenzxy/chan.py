@@ -6409,9 +6409,9 @@
             // 标题文案要按市场分叉（港股 / A 股 / 指数三套措辞），这里单取一次；
             // 可用性判据仍在 dataBtnAvailability 里，别把两处合成一份。
             var market = (chartData && chartData.meta && chartData.meta.market) || "";
-            // 期货页只保留可用的三颗（盘中量能 / 画线 / 统计）：其余五颗
-            // （盘后量能 / 两融余额 / ETF份额 / PE/PB BAND / 股票扫描）直接隐藏，
-            // 不占顶栏宽度（窄屏少 5 颗按钮宽度，避免出横向滚动条）。
+            // 期货页只保留可用的三颗（盘中量能 / 画线 / 统计）：其余六颗
+            // （盘后量能 / 两融余额 / 成长/价值 / ETF份额 / PE/PB BAND / 股票扫描）直接隐藏，
+            // 不占顶栏宽度（窄屏少 6 颗按钮宽度，避免出横向滚动条）。
             // 股票页（含非日K灰化态）照旧显示，只按可用性灰化。
             var hideOnFutures = !!av.futures;
             var scan = document.getElementById("btn-scan");
@@ -6438,6 +6438,15 @@
                 margin.title = av.panels ? "两融余额（全A股沪深北三市）"
                                          : "两融余额（仅股票日K可用）";
                 margin.style.display = hideOnFutures ? "none" : "";
+            }
+            // 「成长/价值」与 ETF份额 / 两融余额同口径：只认「是否期货 + 当前周期」，
+            // 不认标的（面板是全历史日频比值，与当前 K 线视口 / 标的是否指数无关）。
+            var growthValue = document.getElementById("btn-growth-value");
+            if (growthValue) {
+                growthValue.disabled = !av.panels;
+                growthValue.title = av.panels ? "成长/价值（创业板指÷中证红利 比值）"
+                                              : "成长/价值（仅股票日K可用）";
+                growthValue.style.display = hideOnFutures ? "none" : "";
             }
             // 「ETF份额」与盘后量能 / 两融余额同口径：只认「是否期货 + 当前周期」，
             // 不认标的（面板默认展示 510300 沪深300 的 5 年日频流通份额）。
@@ -6472,6 +6481,7 @@
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+                if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
             }
         }
 
@@ -11084,9 +11094,10 @@
             if (panel.classList.contains("show")) {
                 closeAmoPanel();
             } else {
-                // 与「两融余额 / ETF份额」互斥：面板共用同一浮层位置
+                // 与「两融余额 / ETF份额 / 成长/价值」互斥：面板共用同一浮层位置
                 closeMarginPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+                if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
                 panel.classList.add("show");
                 loadAmoData();
             }
@@ -11338,10 +11349,11 @@
                 closePepbPanel();
                 return;
             }
-            // 四块浮层在同一位置 → 打开这块先把另三块关掉
+            // 五块浮层在同一位置 → 打开这块先把另四块关掉
             if (typeof closeAmoPanel === "function") closeAmoPanel();
             if (typeof closeMarginPanel === "function") closeMarginPanel();
             if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+            if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
             panel.classList.add("show");
             loadPepbData();
         };
@@ -11776,9 +11788,10 @@
             if (panel.classList.contains("show")) {
                 closeMarginPanel();
             } else {
-                // 与「市场量能 / ETF份额」互斥：面板共用同一浮层位置
+                // 与「市场量能 / ETF份额 / 成长/价值」互斥：面板共用同一浮层位置
                 closeAmoPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+                if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
                 panel.classList.add("show");
                 loadMarginData();
             }
@@ -11958,6 +11971,363 @@
             ctx.fillText(fmtAxisDate(dates[midIdx]), x(midIdx), H - 8);
             ctx.textAlign = "right";
             ctx.fillText(fmtAxisDate(dates[lastIdx]), W - padR, H - 8);
+            ctx.textAlign = "left";
+        }
+
+
+// ══════════════════════════════════════════════════════════════════
+        // [COMPONENT] GrowthValuePanel —— 成长/价值 比值面板（「成长/价值」按钮）
+        // 数据源：创业板指（399006）÷ 中证红利（000922）日收盘点位比值
+        //（App/AppGrowthValue.py 读新浪指数日线 + 中证官网指数行情，单一来源无兜底；样本起点
+        // 2010-06-01 = 创业板指发布日，全历史）。画比值曲线 + 0.3 / 0.7 两条
+        // 历史极值参考线（约 p5 / p99）。按 2026-12-23 复核结论：这两条线只
+        // 表达「极端强弱水位」，不是机械买卖信号（0.3 在 2010–2012 多次提前
+        // 触发、2014-02 曾到 0.69 后仍继续上行），故面板同时给出当前历史分位、
+        // 区间中位与阈值两侧交易日占比。与其余四块浮层互斥（同一浮层位置）；
+        // 按钮能否点由 syncDataBtnState() 按 av.panels（股票日K）决定。
+// ══════════════════════════════════════════════════════════════════
+
+        var _gvReqSeq = 0;
+
+        window.toggleGrowthValuePanel = function() {
+            var btn = document.getElementById("btn-growth-value");
+            if (btn && btn.disabled) return;   // 灰化态（期货页 / 非日K）不许开
+            var panel = document.getElementById("growth-value-panel");
+            if (!panel) return;
+            if (panel.classList.contains("show")) {
+                closeGrowthValuePanel();
+            } else {
+                // 五块浮层共用同一位置：打开这块先把其余四块关掉
+                if (typeof closeAmoPanel === "function") closeAmoPanel();
+                if (typeof closeMarginPanel === "function") closeMarginPanel();
+                if (typeof closePepbPanel === "function") closePepbPanel();
+                if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+                panel.classList.add("show");
+                loadGrowthValueData();
+            }
+        };
+
+        window.closeGrowthValuePanel = function() {
+            _gvReqSeq += 1;   // 关闭后在途响应作废
+            var panel = document.getElementById("growth-value-panel");
+            if (panel) panel.classList.remove("show");
+        };
+
+        // 打开面板后点击面板之外区域 → 自动关闭面板
+        document.addEventListener("mousedown", function(e) {
+            var panel = document.getElementById("growth-value-panel");
+            if (!panel || !panel.classList.contains("show")) return;
+            if (panel.contains(e.target)) return;
+            var btn = document.getElementById("btn-growth-value");
+            if (btn && btn.contains(e.target)) return;
+            closeGrowthValuePanel();
+        });
+
+        function fmtGvRatio(v) {
+            if (v == null) return "--";
+            var a = Number(v);
+            if (!isFinite(a)) return "--";
+            return a.toFixed(4);
+        }
+
+        function fmtGvThreshold(v) {
+            // 0.3 / 0.7 这类短阈值（去掉无意义的尾零）
+            if (!isFinite(Number(v))) return "--";
+            return Number(v).toFixed(2).replace(/\.?0+$/, "");
+        }
+
+        function fmtGvAxisDate(d) {
+            // 全站日期契约 %Y/%m/%d → 横轴口径 YY-MM-DD
+            return d && d.length >= 10 ? d.slice(2).replace(/\//g, "-") : d;
+        }
+
+        function loadGrowthValueData() {
+            var seq = ++_gvReqSeq;
+            fetch("/api/growth-value/read")
+                .then(function(resp) {
+                    if (!resp.ok) return resp.json().then(function(e) {
+                        throw new Error(e.detail || e.error || "查询失败");
+                    });
+                    return resp.json();
+                })
+                .then(function(data) {
+                    if (seq !== _gvReqSeq) return;   // 已关闭 / 已发新请求：丢弃旧响应
+                    var panel = document.getElementById("growth-value-panel");
+                    if (!panel || !panel.classList.contains("show")) return;
+                    renderGrowthValueChart(data);
+                })
+                .catch(function(err) {
+                    if (seq !== _gvReqSeq) return;
+                    var empty = document.getElementById("growth-value-empty");
+                    var note = document.getElementById("growth-value-note");
+                    var canvas = document.getElementById("growth-value-chart");
+                    if (empty) {
+                        empty.style.display = "block";
+                        empty.textContent = "加载失败: " + err.message;
+                    }
+                    if (note) note.style.display = "none";
+                    if (canvas) {
+                        var c2 = canvas.getContext("2d");
+                        c2.clearRect(0, 0, canvas.width, canvas.height);
+                    }
+                });
+        }
+
+        function renderGrowthValueChart(data) {
+            var canvas = document.getElementById("growth-value-chart");
+            var empty = document.getElementById("growth-value-empty");
+            var note = document.getElementById("growth-value-note");
+            if (!canvas) return;
+            var ctx = canvas.getContext("2d");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            var dates = data.dates || [];
+            var ratios = data.ratio || [];
+            var stats = data.stats || {};
+            var th = data.thresholds || {};
+            var lowTh = Number(th.low);
+            var highTh = Number(th.high);
+
+            document.getElementById("growth-value-current").textContent = fmtGvRatio(stats.current);
+            var pctEl = document.getElementById("growth-value-percentile");
+            if (pctEl) pctEl.textContent = stats.percentile == null ? "--" : stats.percentile + "%";
+            document.getElementById("growth-value-median").textContent = fmtGvRatio(stats.median);
+            var rangeEl = document.getElementById("growth-value-range");
+            if (rangeEl) {
+                rangeEl.textContent = (stats.min == null || stats.max == null) ? "--"
+                    : fmtGvRatio(stats.min) + " ~ " + fmtGvRatio(stats.max);
+            }
+            // 阈值两侧占比与「非机械信号」提示（口径结论随响应数据上屏）
+            if (note) {
+                if (isFinite(lowTh) && isFinite(highTh)
+                        && stats.below_low_pct != null && stats.above_high_pct != null) {
+                    var loS = fmtGvThreshold(lowTh), hiS = fmtGvThreshold(highTh);
+                    note.style.display = "block";
+                    note.textContent = "历史口径：" + loS + " 以下占 " + stats.below_low_pct
+                        + "%、" + hiS + " 以上占 " + stats.above_high_pct
+                        + "%；两条线只作极端强弱参考，不是机械买卖信号（" + loS
+                        + " 在 2010–2012 多次提前触发，2014-02 曾到 0.69 后仍继续上行）。";
+                } else {
+                    note.style.display = "none";
+                    note.textContent = "";
+                }
+            }
+
+            if (!dates.length || !ratios.length) {
+                if (empty) {
+                    empty.style.display = "block";
+                    empty.textContent = "暂无成长/价值比值数据";
+                }
+                return;
+            }
+            if (empty) { empty.style.display = "none"; empty.textContent = ""; }
+
+            var W = canvas.width, H = canvas.height;
+            var padL = 46, padR = 18, padT = 26, padB = 46;
+            var plotW = W - padL - padR;
+            var plotH = H - padT - padB;
+            var n = ratios.length;
+            var vals = [];
+            for (var vi = 0; vi < n; vi++) {
+                var rv = Number(ratios[vi]);
+                if (isFinite(rv)) vals.push(rv);
+            }
+            if (!vals.length) {
+                if (empty) { empty.style.display = "block"; empty.textContent = "暂无成长/价值比值数据"; }
+                return;
+            }
+            var minR = Math.min.apply(null, vals);
+            var maxR = Math.max.apply(null, vals);
+            var lo = Math.min(minR, isFinite(lowTh) ? lowTh : minR);
+            var hi = Math.max(maxR, isFinite(highTh) ? highTh : maxR);
+            var yMin = Math.max(0, Math.floor((lo - 0.03) * 10) / 10);
+            var yMax = Math.ceil((hi + 0.03) * 10) / 10;
+            if (yMax - yMin < 0.2) yMax = yMin + 0.2;
+            var step = 0.1;
+            var nTicks = Math.round((yMax - yMin) / step);
+            if (!(nTicks >= 1)) { nTicks = 5; yMax = yMin + 0.5; }
+
+            function xOf(i) { return padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW); }
+            function yOf(v) { return padT + (1 - (v - yMin) / (yMax - yMin)) * plotH; }
+
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, W, H);
+
+            // 低位区（≤ low）/ 高位区（≥ high）淡底提示
+            if (isFinite(lowTh)) {
+                ctx.fillStyle = "rgba(47, 127, 209, 0.05)";
+                ctx.fillRect(padL, yOf(lowTh), plotW, Math.max(0, padT + plotH - yOf(lowTh)));
+            }
+            if (isFinite(highTh)) {
+                ctx.fillStyle = "rgba(224, 32, 32, 0.05)";
+                ctx.fillRect(padL, padT, plotW, Math.max(0, yOf(highTh) - padT));
+            }
+
+            // 横向网格 + 左侧纵轴（0.1 步长、两位小数）
+            ctx.font = "11px sans-serif";
+            for (var g = 0; g <= nTicks; g++) {
+                var val = yMin + g * step;
+                var gy = yOf(val);
+                ctx.strokeStyle = "#d9d9d9";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([2, 3]);
+                ctx.beginPath();
+                ctx.moveTo(padL, gy);
+                ctx.lineTo(W - padR, gy);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#666666";
+                ctx.textAlign = "right";
+                ctx.fillText(val.toFixed(2), padL - 6, gy + 4);
+                ctx.fillStyle = "#999999";
+                ctx.fillRect(padL - 3, gy - 2, 4, 4);
+            }
+            ctx.fillStyle = "#666666";
+            ctx.textAlign = "left";
+            ctx.fillText("比值", 6, padT - 10);
+
+            // 历史极值参考线（0.3 低位 / 0.7 高位）
+            if (isFinite(lowTh)) {
+                var ly2 = yOf(lowTh);
+                ctx.strokeStyle = "#d97706";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([5, 4]);
+                ctx.beginPath();
+                ctx.moveTo(padL, ly2);
+                ctx.lineTo(W - padR, ly2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#b45309";
+                ctx.font = "10px sans-serif";
+                ctx.textAlign = "right";
+                ctx.fillText(fmtGvThreshold(lowTh) + " 低位参考（≈p5）", W - padR - 2, ly2 - 4);
+                ctx.textAlign = "left";
+            }
+            if (isFinite(highTh)) {
+                var hy2 = yOf(highTh);
+                ctx.strokeStyle = "#d97706";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([5, 4]);
+                ctx.beginPath();
+                ctx.moveTo(padL, hy2);
+                ctx.lineTo(W - padR, hy2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#b45309";
+                ctx.font = "10px sans-serif";
+                ctx.textAlign = "right";
+                ctx.fillText(fmtGvThreshold(highTh) + " 高位参考（≈p99）", W - padR - 2, hy2 - 4);
+                ctx.textAlign = "left";
+            }
+
+            // 面积 + 折线（蓝，同 ETF份额面板版式）
+            var pts = [];
+            for (var i = 0; i < n; i++) {
+                var v = Number(ratios[i]);
+                if (!isFinite(v)) continue;
+                pts.push([xOf(i), yOf(v)]);
+            }
+            if (pts.length) {
+                ctx.beginPath();
+                ctx.moveTo(pts[0][0], padT + plotH);
+                for (var a = 0; a < pts.length; a++) ctx.lineTo(pts[a][0], pts[a][1]);
+                ctx.lineTo(pts[pts.length - 1][0], padT + plotH);
+                ctx.closePath();
+                var grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+                grad.addColorStop(0, "rgba(120, 170, 225, 0.55)");
+                grad.addColorStop(1, "rgba(190, 215, 240, 0.35)");
+                ctx.fillStyle = grad;
+                ctx.fill();
+                ctx.beginPath();
+                ctx.moveTo(pts[0][0], pts[0][1]);
+                for (var b = 1; b < pts.length; b++) ctx.lineTo(pts[b][0], pts[b][1]);
+                ctx.strokeStyle = "#2f7fd1";
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+            }
+
+            // 全样本最低 / 最高点小圆点（不抢当前点）
+            var minIdx = 0, maxIdx = 0;
+            for (var p = 1; p < n; p++) {
+                if (Number(ratios[p]) < Number(ratios[minIdx])) minIdx = p;
+                if (Number(ratios[p]) > Number(ratios[maxIdx])) maxIdx = p;
+            }
+            ctx.fillStyle = "#8892b0";
+            ctx.beginPath();
+            ctx.arc(xOf(minIdx), yOf(ratios[minIdx]), 2.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(xOf(maxIdx), yOf(ratios[maxIdx]), 2.5, 0, Math.PI * 2);
+            ctx.fill();
+
+            // 当前点（最右）+ 标签「当前 <比值>（<分位>% 分位）」
+            var cx = xOf(n - 1), cy = yOf(ratios[n - 1]);
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+            ctx.fillStyle = "#e02020";
+            ctx.fill();
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+            var curTxt = "当前 " + fmtGvRatio(stats.current)
+                + (stats.percentile == null ? "" : "（" + stats.percentile + "% 分位）");
+            ctx.font = "12px sans-serif";
+            ctx.fillStyle = "#e02020";
+            var curW = ctx.measureText(curTxt).width;
+            if (cx - 8 - curW >= padL) {
+                ctx.textAlign = "right";
+                ctx.fillText(curTxt, cx - 8, cy - 7);
+            } else {
+                ctx.textAlign = "left";
+                ctx.fillText(curTxt, cx + 8, cy - 7);
+            }
+            ctx.textAlign = "left";
+
+            // 日期轴：约 8 个等距标签，首左对齐 / 尾右对齐
+            ctx.fillStyle = "#666666";
+            ctx.font = "11px sans-serif";
+            var nLabels = Math.min(8, dates.length);
+            for (var k = 0; k < nLabels; k++) {
+                var idx = nLabels === 1 ? 0 : Math.round(k * (dates.length - 1) / (nLabels - 1));
+                var lx = xOf(idx);
+                if (k === 0) { ctx.textAlign = "left"; lx = padL; }
+                else if (k === nLabels - 1) { ctx.textAlign = "right"; lx = W - padR; }
+                else { ctx.textAlign = "center"; }
+                ctx.fillText(fmtGvAxisDate(dates[idx]), lx, padT + plotH + 17);
+            }
+
+            // 图例（底部居中）：蓝线 = 比值；橙虚线 = 0.3 / 0.7 历史极值参考线
+            ctx.font = "12px sans-serif";
+            var lg1 = "创业板指/中证红利";
+            var lg2 = fmtGvThreshold(lowTh) + " / " + fmtGvThreshold(highTh) + " 历史极值参考线";
+            var lgW1 = 26 + ctx.measureText(lg1).width;
+            var lgW2 = 26 + ctx.measureText(lg2).width;
+            var lgX = Math.max(padL, (W - (lgW1 + 18 + lgW2)) / 2);
+            var lgY = H - 10;
+            ctx.strokeStyle = "#2f7fd1";
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(lgX, lgY);
+            ctx.lineTo(lgX + 20, lgY);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(lgX + 10, lgY, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = "#2f7fd1";
+            ctx.fill();
+            ctx.fillStyle = "#555555";
+            ctx.textAlign = "left";
+            ctx.fillText(lg1, lgX + 26, lgY + 4);
+            var lgX2 = lgX + lgW1 + 18;
+            ctx.strokeStyle = "#d97706";
+            ctx.lineWidth = 1;
+            ctx.setLineDash([5, 4]);
+            ctx.beginPath();
+            ctx.moveTo(lgX2, lgY);
+            ctx.lineTo(lgX2 + 20, lgY);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#555555";
+            ctx.fillText(lg2, lgX2 + 26, lgY + 4);
             ctx.textAlign = "left";
         }
 
@@ -12156,10 +12526,11 @@
             if (panel.classList.contains("show")) {
                 closeEtfSharePanel();
             } else {
-                // 与其余三块浮层互斥（同一浮层位置）
+                // 与其余四块浮层互斥（同一浮层位置）
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closePepbPanel === "function") closePepbPanel();
+                if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
                 // 恢复上次选中的指数 / ETF（无记录或脏值保持默认），再就位单选与页签
                 restoreEtfShareSelection();
                 renderEtfShareNav();

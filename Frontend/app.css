@@ -891,6 +891,13 @@
         .etf-panel .amo-value.shrink.warn { color: #e02020; }
         .etf-panel .amo-empty { color: #888888; }
         #etf-share-chart { width: 100%; height: 300px; display: block; background: #ffffff; }
+        /* 成长/价值 比值面板：版式沿用 .etf-panel 白底浮层，画布与 ETF 份额同高，
+           副标题灰色小字，底部口径注为灰色小字（阈值两侧占比 + 非机械信号提示）。 */
+        .gv-panel { width: 600px; }
+        .gv-sub { color: #333333; font-size: 12px; font-weight: 400; }
+        #growth-value-chart { width: 100%; height: 300px; display: block; background: #ffffff; }
+        .gv-note { margin-top: 8px; color: #888888; font-size: 11px; line-height: 1.55; }
+        .gv-panel .amo-value { font-size: 12px; }
         .etf-navrow { display: flex; align-items: center; margin-bottom: 8px; }
         .etf-navrow .etf-tabs { flex: 1; margin-bottom: 0; }
         .etf-tabs { display: flex; gap: 6px; margin-bottom: 8px; }

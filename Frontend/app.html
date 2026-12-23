@@ -123,6 +123,12 @@
                  「仅股票日K可用」。 -->
             <button class="btn" id="btn-amo" onclick="toggleAmoPanel()" title="盘后量能">盘后量能</button>
             <button class="btn" id="btn-margin" onclick="toggleMarginPanel()" title="两融余额（全A股沪深北三市）">两融余额</button>
+            <!-- 「成长/价值」：创业板指（399006）÷ 中证红利（000922）日收盘比值，
+                 样本起点 2010-06-01（创业板指发布日），全历史样本；版式沿用
+                 ETF份额白底面板，画比值曲线 + 0.3 / 0.7 历史极值参考线。
+                 可用性与「ETF份额 / 盘后量能 / 两融余额」同口径（仅股票日K），
+                 disabled/title 唯一运行期写入点 = syncDataBtnState()。 -->
+            <button class="btn" id="btn-growth-value" onclick="toggleGrowthValuePanel()" title="成长/价值（创业板指÷中证红利 比值）">成长/价值</button>
             <!-- 「ETF份额」：读上交所每日披露的 ETF 基金份额（默认 510300 沪深300ETF，
                  近 5 年日频），版式照 Wind「区间基金流通份额变动趋势」。
                  可用性与「盘后量能 / 两融余额」同口径（dataBtnAvailability.panels =
@@ -329,6 +335,29 @@
             </div>
             <div class="etf-status" id="etf-share-status" style="display:none;"></div>
             <div class="amo-empty" id="etf-share-empty" style="display:none;"></div>
+        </div>
+    </div>
+    <!-- 成长/价值 比值面板（「成长/价值」按钮；版式沿用 ETF份额浮层）：
+         数据 = 创业板指（399006）÷ 中证红利（000922）日收盘比值，样本起点
+         2010-06-01（全历史）。画布画出比值曲线 + 0.3 / 0.7 两条历史极值
+         参考线（约 p5 / p99）；统计栏为当前比值 / 历史分位 / 区间中位 /
+         历史区间，底部口径注给出阈值两侧交易日占比与「非机械信号」提示。
+         与其余四块浮层互斥（同一浮层位置，打开任意一个先关掉其余四块）。 -->
+    <div class="amo-panel etf-panel gv-panel" id="growth-value-panel">
+        <div class="amo-header">
+            <span class="amo-title"><span class="etf-sub">成长/价值：</span><span class="gv-sub">创业板指 ÷ 中证红利（日收盘比值 · 2010-06 至今）</span></span>
+            <span class="amo-close" onclick="closeGrowthValuePanel()" title="关闭面板">×</span>
+        </div>
+        <div class="amo-body">
+            <canvas id="growth-value-chart" width="660" height="300"></canvas>
+            <div class="amo-stats" id="growth-value-stats">
+                <div class="amo-stat"><span class="amo-label">当前比值</span><span class="amo-value" id="growth-value-current">--</span></div>
+                <div class="amo-stat"><span class="amo-label" title="当前比值在 2010-06 至今全样本中的分位">历史分位</span><span class="amo-value" id="growth-value-percentile">--</span></div>
+                <div class="amo-stat"><span class="amo-label">区间中位</span><span class="amo-value" id="growth-value-median">--</span></div>
+                <div class="amo-stat"><span class="amo-label" title="全样本最低 ~ 最高比值">历史区间</span><span class="amo-value" id="growth-value-range">--</span></div>
+            </div>
+            <div class="gv-note" id="growth-value-note" style="display:none;"></div>
+            <div class="amo-empty" id="growth-value-empty" style="display:none;"></div>
         </div>
     </div>
     <!-- 市场量能面板 -->

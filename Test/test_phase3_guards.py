@@ -50,6 +50,8 @@ EXPECTED_ROUTES = {
     ("GET", "/api/margin/read"),
     # ETF份额：上交所每日披露的 ETF 基金流通份额（日频缓存 + 后台回补）
     ("GET", "/api/etf-share/read"),
+    # 成长/价值：创业板指 ÷ 中证红利 日收盘比值（2010-06 起全历史）
+    ("GET", "/api/growth-value/read"),
     ("GET", "/api/stocks/{code}/analyze"),
     ("GET", "/api/stocks/{code}/red-range"),
     ("GET", "/api/stocks/{code}/read/annotation"),

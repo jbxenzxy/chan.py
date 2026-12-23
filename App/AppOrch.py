@@ -56,6 +56,8 @@ from App.AppRefresh import (
 from App.AppMargin import call_margin
 # ETF份额（AppETFShare）：上交所每日披露的 ETF 基金流通份额（日频缓存 + 后台回补）
 from App.AppETFShare import call_etf_share
+# 成长/价值（AppGrowthValue）：创业板指 ÷ 中证红利 日收盘比值（2010-06 起全历史）
+from App.AppGrowthValue import call_growth_value
 from App.AppAMO import call_amo
 # 预测量能（AppEnergy）：盘中实时口径，走 eltdx 7709（与市场量能的本地日线口径不同源）
 from App.AppEnergy import call_energy
@@ -335,6 +337,8 @@ __all__ = [
     "call_margin",
     # ETF份额（AppETFShare）
     "call_etf_share",
+    # 成长/价值（AppGrowthValue）
+    "call_growth_value",
     # 市场量能（AppAMO）
     "call_amo",
     # 预测量能（AppEnergy）

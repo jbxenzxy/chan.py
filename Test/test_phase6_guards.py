@@ -132,6 +132,8 @@ WINDOW_INLINE_BRIDGES = {
     # ETF份额面板（app.html 顶栏按钮 + 面板关闭键内联事件；面板里的指数单选
     # 与基金页签由 app.js 容器事件委托驱动，不挂 window 内联桥）
     "toggleEtfSharePanel", "closeEtfSharePanel",
+    # 成长/价值 比值面板（app.html 顶栏按钮 + 面板关闭键内联事件）
+    "toggleGrowthValuePanel", "closeGrowthValuePanel",
     #   toggleEnergyPanel <- app.html  onclick="toggleEnergyPanel()"（顶栏「盘中量能」）
     #     2026-11-26：与 amo/margin 同一范式，业务函数在 IIFE 闭包内故必须挂 window。
     #     注意它**不进** syncDataBtnState() 的灰化名单（期货页/任意周期都可点）。
