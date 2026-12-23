@@ -557,14 +557,16 @@ async def api_etf_share_read(
 # ── 路由 — 成长/价值 比值 ──────────────────────────────────────────
 
 @router.get("/api/growth-value/read")
-async def api_growth_value_read():
-    """获取创业板指 ÷ 中证红利 日收盘比值序列（orch.call_growth_value）
+async def api_growth_value_read(target: str = Query("cyb")):
+    """获取成长/价值 日收盘比值序列（orch.call_growth_value）
 
-    数据源为腾讯行情指数日线（sz399006 / sh000922，单一来源无兜底），
-    样本起点固定为创业板指发布日 2010-06-01，返回全历史比值与分位统计。
+    成长端支持 target=cyb（创业板指 399006，默认，2010-06-01 起，固定
+    0.3/0.7 参考线）与 target=kc50（科创50 000688，2020-07-23 起，参考线
+    取该口径全样本 p5/p99）。数据源：创业板指走新浪指数日线，科创50 与
+    中证红利 000922 走中证指数公司官网行情，均单一来源无兜底。
     """
     try:
-        result = await run_in_threadpool(orch.call_growth_value)
+        result = await run_in_threadpool(orch.call_growth_value, target)
     except AppError:
         raise  # 领域异常：交给统一异常处理器
     except Exception as exc:

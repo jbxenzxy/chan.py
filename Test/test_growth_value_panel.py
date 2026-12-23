@@ -128,24 +128,36 @@ def test_static():
           "① 面板骨架：canvas + 四格统计 + 口径注 + 空态齐全")
     check('onclick="closeGrowthValuePanel()"' in html,
           "① 面板关闭键绑定 closeGrowthValuePanel()")
-    check("创业板指 ÷ 中证红利" in html and "2010-06 至今" in html,
-          "① 标题写明比值口径与样本起点")
+    check('id="growth-value-indices"' in html
+          and 'id="growth-value-sub"' in html
+          and "÷ 中证红利（日收盘比值 · 2010-06 至今）" in html,
+          "① 标题栏成长端单选容器 + 副标题（÷ 中证红利 · 默认 2010-06 至今）")
     check("#growth-value-chart" in css and ".gv-note" in css
-          and ".gv-sub" in css,
-          "① CSS：画布 300px + 口径注 / 副标题样式")
+          and ".gv-sub" in css and ".gv-panel .etf-indices" in css,
+          "① CSS：画布 300px + 口径注 / 副标题 / 单选区间距样式")
 
     check("[COMPONENT] GrowthValuePanel" in js, "② 组件区块 GrowthValuePanel 在位")
     for fn in ("fmtGvRatio", "fmtGvThreshold", "fmtGvAxisDate",
-               "loadGrowthValueData", "renderGrowthValueChart"):
+               "loadGrowthValueData", "renderGrowthValueChart",
+               "gvTargetByKey", "saveGrowthValueTarget", "restoreGrowthValueTarget",
+               "bindGrowthValueNav", "renderGrowthValueNav", "updateGrowthValueSub",
+               "switchGrowthValueTarget"):
         check(f"function {fn}(" in js, f"② 函数 {fn} 在位")
-    check('fetch("/api/growth-value/read")' in js,
-          "② 取数走 /api/growth-value/read")
+    check("var GV_TARGETS =" in js and '"cyb"' in js and '"kc50"' in js
+          and 'var GV_STORE_TARGET = "growth_value_target"' in js
+          and "创业板指" in js and "科创50" in js,
+          "② 成长端单选清单 GV_TARGETS（创业板指 / 科创50）+ 持久化键")
+    check("/api/growth-value/read?target=" in js
+          and "encodeURIComponent(_gvTarget)" in js,
+          "② 取数走 /api/growth-value/read?target=<cyb|kc50>")
     toggle = _extract_win_fn(js, "toggleGrowthValuePanel") or ""
     check("btn.disabled" in toggle
           and all(w in toggle for w in ("closeAmoPanel()", "closeMarginPanel()",
                                         "closePepbPanel()", "closeEtfSharePanel()",
+                                        "restoreGrowthValueTarget()",
+                                        "renderGrowthValueNav()",
                                         "loadGrowthValueData()")),
-          "② toggleGrowthValuePanel：灰化守卫 + 打开时关掉其余四块浮层 + 取数")
+          "② toggleGrowthValuePanel：灰化守卫 + 打开时关掉其余四块浮层 + 恢复口径 + 取数")
     close_fn = _extract_win_fn(js, "closeGrowthValuePanel") or ""
     check("classList.remove" in close_fn and "_gvReqSeq" in close_fn,
           "② closeGrowthValuePanel：隐藏面板 + 在途响应作废")
@@ -166,18 +178,26 @@ def test_static():
 
     check('@router.get("/api/growth-value/read")' in api
           and "orch.call_growth_value" in api
-          and "async def api_growth_value_read" in api,
-          "③ REST 路由 /api/growth-value/read → orch.call_growth_value")
+          and "async def api_growth_value_read" in api
+          and 'target: str = Query("cyb")' in api
+          and "run_in_threadpool(orch.call_growth_value, target)" in api,
+          "③ REST 路由 /api/growth-value/read?target= → orch.call_growth_value")
     check("from App.AppGrowthValue import call_growth_value" in orch
           and '"call_growth_value"' in orch,
           "③ AppOrch re-export call_growth_value")
     check("getKLineData" in core and "sz399006" in core
           and "csindex-home/perf/index-perf" in core
-          and '"000922"' in core,
-          "③ 数据源：新浪日线（创业板指）+ 中证官网行情（中证红利）")
+          and '"000922"' in core and '"000688"' in core
+          and '"2020-07-23"' in core,
+          "③ 数据源：新浪（创业板指）+ 中证官网（科创50 / 中证红利）")
     check("_LOW_THRESHOLD = 0.3" in core
-          and "_HIGH_THRESHOLD = 0.7" in core,
-          "③ 参考线阈值 SSOT 0.3 / 0.7")
+          and "_HIGH_THRESHOLD = 0.7" in core
+          and "_KQ_LOW = 0.05" in core and "_KQ_HIGH = 0.99" in core
+          and '"thresholds": (_LOW_THRESHOLD, _HIGH_THRESHOLD)' in core
+          and '"thresholds": None' in core,
+          "③ 参考线口径：创业板指固定 0.3/0.7；科创50 全样本 p5/p99 动态")
+    check("BadRequestError" in core and "_resolve_target" in core,
+          "③ 非法 target → BadRequestError（_resolve_target 校验）")
     check('"toggleGrowthValuePanel"' in guards
           and '"closeGrowthValuePanel"' in guards,
           "④ phase6 window API 内联桥已登记两个函数")
@@ -241,6 +261,27 @@ def test_backend_sources():
               and calls[1][1].get("indexCode") == "000922"
               and calls[1][1].get("startDate") == "20100601",
               "⑤ 中证请求参数：indexCode=000922 / startDate=YYYYMMDD", str(calls[1]))
+
+        # 科创50：中证官网 000688，起点 2020-07-23
+        kc_calls = []
+
+        def get_kc(url, params=None, headers=None, timeout=None):
+            kc_calls.append((url, params))
+            return _fake_resp({"code": "200", "data": [
+                {"tradeDate": "20200722", "close": 1400.0},
+                {"tradeDate": "20200723", "close": 1494.14},
+                {"tradeDate": "20200724", "close": 1389.31},
+            ]})
+
+        G._requests_mod = lambda: _fake_requests(get_kc)
+        kc = G._fetch_kc50_closes("2020-07-23")
+        check(kc == {"2020-07-23": 1494.14, "2020-07-24": 1389.31},
+              "⑤ 科创50：中证官网 code=000688 解析 + 起点过滤", str(kc))
+        check(bool(kc_calls) and kc_calls[0][0] == G._CSINDEX_URL
+              and kc_calls[0][1].get("indexCode") == "000688"
+              and kc_calls[0][1].get("startDate") == "20200723",
+              "⑤ 科创50 请求参数：indexCode=000688 / startDate=20200723",
+              str(kc_calls[0] if kc_calls else None))
 
         # 新浪返回非数组 / 截断（最早晚于起点）/ 空数据 → DataFetchError
         for tag, payload, key in (
@@ -313,10 +354,12 @@ def test_backend_ratio_stats():
               "⑥ 统计：最低 / 最高比值及日期", str(s))
         check(s["percentile"] == 33.3 and s["median"] == 0.55,
               "⑥ 统计：当前分位（≤当前的天数占比）/ 中位", str(s))
-        check(r["thresholds"] == {"low": 0.3, "high": 0.7}
+        check(r["target"] == "cyb"
+              and r["thresholds"] == {"low": 0.3, "high": 0.7}
               and r["symbols"]["growth"] == {"code": "399006", "name": "创业板指"}
               and r["symbols"]["value"] == {"code": "000922", "name": "中证红利"},
-              "⑥ 阈值与成分指数标的口径回传", str(r["thresholds"]))
+              "⑥ 阈值与成分指数标的口径回传（target=cyb）",
+              f"{r.get('target')} {r['thresholds']}")
 
         # 阈值两侧占比：仅 0.25 落在 ≤0.3（1/6）；0.8/0.8 共 2/6 ≥0.7
         check(s["below_low_pct"] == 16.7 and s["above_high_pct"] == 33.3,
@@ -334,6 +377,56 @@ def test_backend_ratio_stats():
               "⑦ 无共同交易日 → DataFetchError")
     finally:
         G._fetch_growth_closes, G._fetch_value_closes = orig_g, orig_v
+
+
+def test_backend_kc50_stats():
+    import App.AppGrowthValue as G
+    from App.AppErrors import BadRequestError
+
+    orig_k, orig_v = G._fetch_kc50_closes, G._fetch_value_closes
+    try:
+        dates = ["2020-07-23", "2021-07-29", "2022-04-14", "2023-04-07",
+                 "2024-01-30", "2024-04-19", "2025-10-09", "2026-06-30",
+                 "2026-12-21", "2026-12-22"]
+        ratios = [0.13, 0.15, 0.18, 0.22, 0.26, 0.30, 0.34, 0.38, 0.42, 0.44]
+        kc = {d: float(round(r * 1000)) for d, r in zip(dates, ratios)}
+        value = {d: 1000.0 for d in dates}
+        seen = []
+        G._fetch_kc50_closes = lambda start=G._KC50_START_DATE: (
+            seen.append(start) or dict(kc))
+        G._fetch_value_closes = lambda start=G._START_DATE: dict(value)
+        r = G.call_growth_value("kc50")
+        check(seen == ["2020-07-23"],
+              "⑥ kc50：成长端取数起点 = 2020-07-23（发布日）", str(seen))
+        check(r["target"] == "kc50"
+              and r["dates"] == [d.replace("-", "/") for d in dates]
+              and r["ratio"] == ratios,
+              "⑥ kc50：target / 斜杠日期 / 比值 = 科创50 ÷ 中证红利（4 位）",
+              str(r["dates"][:2]) + str(r["ratio"]))
+        s = r["stats"]
+        check(s["n"] == 10 and s["current"] == 0.44
+              and s["percentile"] == 100.0 and s["median"] == 0.28
+              and s["min"] == 0.13 and s["max"] == 0.44,
+              "⑥ kc50：统计 current / 分位 / 中位 / 极值", str(s))
+        check(r["thresholds"] == {"low": 0.13, "high": 0.44}
+              and s["p5"] == 0.13 and s["p99"] == 0.44,
+              "⑥ kc50：参考线 = 全样本 p5 / p99（动态，非 0.3/0.7）",
+              str(r["thresholds"]))
+        check(s["below_low_pct"] == 10.0 and s["above_high_pct"] == 10.0,
+              "⑥ kc50：阈值两侧占比按回传 thresholds 统计", str(s))
+        check(r["symbols"]["growth"] == {"code": "000688", "name": "科创50"}
+              and r["symbols"]["value"] == {"code": "000922", "name": "中证红利"},
+              "⑥ kc50：成分指数代码与名称回传", str(r["symbols"]))
+
+        raised = None
+        try:
+            G.call_growth_value("hs300")
+        except BadRequestError as exc:
+            raised = exc
+        check(raised is not None and "hs300" in str(raised),
+              "⑦ 非法 target → BadRequestError", str(raised))
+    finally:
+        G._fetch_kc50_closes, G._fetch_value_closes = orig_k, orig_v
 
 
 # ── 前端真渲染（node 抽真函数 + DOM/canvas 桩）─────────────────────────
@@ -368,12 +461,13 @@ function mkEl(id){
     return {id: id, width: 660, height: 300,
             getContext: function(){ return REC.ctx; }};
   }
-  return {id: id, textContent: "", style: {display: ""}};
+  return {id: id, textContent: "", style: {display: ""}, title: ""};
 }
 var els = {};
 ["growth-value-chart", "growth-value-empty", "growth-value-note",
  "growth-value-current", "growth-value-percentile", "growth-value-median",
- "growth-value-range"].forEach(function(id){ els[id] = mkEl(id); });
+ "growth-value-range", "growth-value-sub",
+ "growth-value-percentile-label"].forEach(function(id){ els[id] = mkEl(id); });
 var document = { getElementById: function(id){ return els[id] || null; } };
 %FUNCS%
 renderGrowthValueChart(%DATA%);
@@ -386,6 +480,8 @@ console.log(JSON.stringify({
   noteDisplay: els["growth-value-note"].style.display,
   empty: els["growth-value-empty"].textContent,
   emptyDisplay: els["growth-value-empty"].style.display,
+  sub: els["growth-value-sub"].textContent,
+  pctTitle: els["growth-value-percentile-label"].title,
   texts: REC.texts, placed: REC.placed, strokes: REC.strokes,
   fills: REC.fills, arcs: REC.arcs, dashes: REC.dashes, cleared: REC.cleared
 }));
@@ -423,6 +519,7 @@ def _run_node(harness, funcs, payload):
 
 def test_real_render():
     data = {
+        "target": "cyb",
         "dates": ["2010/06/01", "2012/01/19", "2015/06/03",
                   "2026/06/30", "2026/12/22"],
         "ratio": [0.3566, 0.2525, 0.60, 0.8647, 0.4106],
@@ -441,7 +538,7 @@ def test_real_render():
     }
     out, err = _run_node(RENDER_HARNESS,
                          ("fmtGvRatio", "fmtGvThreshold", "fmtGvAxisDate",
-                          "renderGrowthValueChart"), data)
+                          "updateGrowthValueSub", "renderGrowthValueChart"), data)
     if err:
         check(False, "⑧ node 真渲染 harness 执行失败", err)
         return
@@ -450,6 +547,10 @@ def test_real_render():
           and out["range"] == "0.2525 ~ 0.8647",
           "⑧ 统计栏：当前比值 / 历史分位 / 区间中位 / 历史区间",
           f"{out['current']} {out['percentile']} {out['median']} {out['range']}")
+    check(out["sub"] == "÷ 中证红利（日收盘比值 · 2010-06 至今）"
+          and out["pctTitle"] == "当前比值在 2010-06 至今全样本中的分位",
+          "⑧ 副标题与分位悬停按响应日期起点更新（cyb 2010-06）",
+          f"{out['sub']} | {out['pctTitle']}")
     texts = out["texts"]
     joined = " ".join(texts)
     check("0.3 低位参考（≈p5）" in texts
@@ -490,9 +591,64 @@ def test_real_render():
                         "legacy_threshold", "balances", "RZYE")),
           "⑧ 脏字段一个都不上屏", joined[:160])
 
+    # kc50 口径：标题 / 图例 / 参考线 / 口径注全部按 target + 响应 thresholds 动态出
+    kc_data = {
+        "target": "kc50",
+        "dates": ["2020/07/23", "2024/04/19", "2025/10/09",
+                  "2026/06/30", "2026/12/22"],
+        "ratio": [0.3320, 0.1279, 0.2797, 0.4396, 0.2301],
+        "stats": {"current": 0.2301, "current_date": "2026/12/22",
+                  "percentile": 56.5, "median": 0.2163,
+                  "p5": 0.1369, "p95": 0.3193, "p99": 0.3627,
+                  "min": 0.1279, "min_date": "2024/04/19",
+                  "max": 0.4396, "max_date": "2026/06/30",
+                  "below_low_pct": 4.8, "above_high_pct": 1.0, "n": 1557},
+        "thresholds": {"low": 0.1369, "high": 0.3627},
+        "symbols": {"growth": {"code": "000688", "name": "科创50"},
+                    "value": {"code": "000922", "name": "中证红利"}},
+    }
+    out_k, err_k = _run_node(RENDER_HARNESS,
+                             ("fmtGvRatio", "fmtGvThreshold", "fmtGvAxisDate",
+                              "updateGrowthValueSub", "renderGrowthValueChart"),
+                             kc_data)
+    if err_k:
+        check(False, "⑧ kc50 真渲染 harness 执行失败", err_k)
+        return
+    ktexts = out_k["texts"]
+    kjoined = " ".join(ktexts)
+    check(out_k["current"] == "0.2301" and out_k["percentile"] == "56.5%"
+          and out_k["median"] == "0.2163"
+          and out_k["range"] == "0.1279 ~ 0.4396",
+          "⑧ kc50：统计栏按新口径响应渲染",
+          f"{out_k['current']} {out_k['percentile']} {out_k['median']} {out_k['range']}")
+    check(out_k["sub"] == "÷ 中证红利（日收盘比值 · 2020-07 至今）"
+          and out_k["pctTitle"] == "当前比值在 2020-07 至今全样本中的分位",
+          "⑧ kc50：副标题与分位悬停更新为 2020-07 至今",
+          f"{out_k['sub']} | {out_k['pctTitle']}")
+    check("0.1369 低位参考（≈p5）" in ktexts
+          and "0.3627 高位参考（≈p99）" in ktexts
+          and "0.3 低位参考" not in kjoined
+          and "0.7 高位参考" not in kjoined,
+          "⑧ kc50：参考线随响应 thresholds（0.1369 / 0.3627），不沿用 0.3 / 0.7",
+          str([t for t in ktexts if "参考" in t]))
+    check("科创50/中证红利" in ktexts
+          and "0.1369 / 0.3627 历史极值参考线" in ktexts,
+          "⑧ kc50：图例 = 成长端名称 + 当前口径阈值",
+          str([t for t in ktexts if "参考线" in t or "红利" in t]))
+    check("历史口径：0.1369 以下占 4.8%、0.3627 以上占 1.0%" in out_k["note"]
+          and "2024-01 首次触及后，2024-04 仍下探至 0.128" in out_k["note"]
+          and "0.3627 在 2026-06 升破后仍上冲至 0.440 才见顶" in out_k["note"]
+          and out_k["noteDisplay"] == "block",
+          "⑧ kc50：口径注阈值两侧占比 + 该口径历史提示", out_k["note"])
+    check("当前 0.2301（56.5% 分位）" in ktexts
+          and out_k["arcs"] == 4 and out_k["strokes"] >= 10
+          and out_k["fills"] >= 5 and out_k["cleared"],
+          "⑧ kc50：当前点标注 / 画布元素齐全", str(out_k["arcs"]))
+
     # 空态
     out2, err2 = _run_node(RENDER_HARNESS,
                            ("fmtGvRatio", "fmtGvThreshold", "fmtGvAxisDate",
+                            "updateGrowthValueSub",
                             "renderGrowthValueChart"),
                            {"dates": [], "ratio": [],
                             "stats": {}, "thresholds": {"low": 0.3, "high": 0.7}})
@@ -508,6 +664,7 @@ def test_real_render():
     # 统计缺失但不崩（防脏响应）
     out3, err3 = _run_node(RENDER_HARNESS,
                            ("fmtGvRatio", "fmtGvThreshold", "fmtGvAxisDate",
+                            "updateGrowthValueSub",
                             "renderGrowthValueChart"),
                            {"dates": ["2020/01/02", "2020/01/03"],
                             "ratio": [0.45, 0.46],
@@ -531,17 +688,33 @@ function mkClassList(owner){
     remove: function(){ owner.show = false; }
   };
 }
-var panel = {show: false};
+var panel = {show: false, contains: function(){ return false; }};
 panel.classList = mkClassList(panel);
+var navEl = {innerHTML: "", addEventListener: function(){}};
+var subEl = {textContent: ""};
 var els = {
   "btn-growth-value": {disabled: false, style: {}},
-  "growth-value-panel": panel
+  "growth-value-panel": panel,
+  "growth-value-indices": navEl,
+  "growth-value-sub": subEl
 };
 var document = {
   getElementById: function(id){ return els[id] || null; },
   addEventListener: function(){}
 };
 var _gvReqSeq = 0;
+var _store = {};
+var localStorage = {
+  getItem: function(k){ return Object.prototype.hasOwnProperty.call(_store, k) ? _store[k] : null; },
+  setItem: function(k, v){ _store[k] = String(v); }
+};
+var GV_TARGETS = [
+  { key: "cyb", label: "创业板指", title: "t" },
+  { key: "kc50", label: "科创50", title: "t" }
+];
+var _gvTarget = "cyb";
+var _gvNavBound = false;
+var GV_STORE_TARGET = "growth_value_target";
 function closeAmoPanel(){ calls.push("amo"); }
 function closeMarginPanel(){ calls.push("margin"); }
 function closePepbPanel(){ calls.push("pepb"); }
@@ -556,11 +729,28 @@ out.disabledBlock = {show: panel.show, calls: calls.slice()};
 els["btn-growth-value"].disabled = false;
 calls = []; panel.show = false;
 window.toggleGrowthValuePanel();
-out.opened = {show: panel.show, calls: calls.slice()};
+out.opened = {show: panel.show, calls: calls.slice(), target: _gvTarget,
+              html: navEl.innerHTML, sub: subEl.textContent};
+
+calls = [];
+switchGrowthValueTarget("kc50");
+out.switched = {target: _gvTarget, calls: calls.slice(),
+                store: _store[GV_STORE_TARGET], html: navEl.innerHTML};
+switchGrowthValueTarget("bogus");
+out.bogus = {target: _gvTarget, store: _store[GV_STORE_TARGET]};
 
 calls = [];
 window.toggleGrowthValuePanel();
 out.toggledOff = {show: panel.show, calls: calls.slice()};
+
+_gvTarget = "cyb";
+_store = {growth_value_target: "kc50"};
+calls = [];
+window.toggleGrowthValuePanel();
+out.restored = {show: panel.show, target: _gvTarget, calls: calls.slice(),
+                html: navEl.innerHTML, sub: subEl.textContent};
+updateGrowthValueSub("2020-07");
+out.subUpdated = subEl.textContent;
 
 panel.show = true;
 var seqBefore = _gvReqSeq;
@@ -577,6 +767,14 @@ def test_toggle_behavior():
         return
     src = read(APP_JS)
     bodies = []
+    for name in ("gvTargetByKey", "saveGrowthValueTarget", "restoreGrowthValueTarget",
+                 "bindGrowthValueNav", "renderGrowthValueNav", "updateGrowthValueSub",
+                 "switchGrowthValueTarget"):
+        body = _extract_fn(src, name)
+        if body is None:
+            check(False, f"⑨ 抽不到真函数 {name}")
+            return
+        bodies.append(body)
     for name in ("toggleGrowthValuePanel", "closeGrowthValuePanel"):
         body = _extract_win_fn(src, name)
         if body is None:
@@ -605,9 +803,33 @@ def test_toggle_behavior():
     check(out["opened"]["show"] is True
           and out["opened"]["calls"] == ["amo", "margin", "pepb", "etf", "load"],
           "⑨ 打开：先关掉其余四块浮层再显示并取数", str(out["opened"]))
+    check(out["opened"]["target"] == "cyb"
+          and 'name="growth-value-target" value="cyb" checked' in out["opened"]["html"]
+          and 'name="growth-value-target" value="kc50"' in out["opened"]["html"]
+          and "创业板指" in out["opened"]["html"]
+          and "科创50" in out["opened"]["html"],
+          "⑨ 打开：默认渲染创业板指 / 科创50 单选且默认选中 cyb",
+          out["opened"]["html"][:200])
+    check(out["switched"]["target"] == "kc50"
+          and out["switched"]["calls"] == ["load"]
+          and out["switched"]["store"] == "kc50"
+          and 'value="kc50" checked' in out["switched"]["html"]
+          and 'value="cyb" checked' not in out["switched"]["html"],
+          "⑨ 切到 kc50：重渲染单选 + 写 localStorage + 面板开着重取数",
+          str({k: out["switched"][k] for k in ("target", "calls", "store")}))
+    check(out["bogus"]["target"] == "kc50" and out["bogus"]["store"] == "kc50",
+          "⑨ 非法 target 忽略（不切换 / 不写脏值）", str(out["bogus"]))
     check(out["toggledOff"]["show"] is False
           and out["toggledOff"]["calls"] == [],
           "⑨ 再次点击：仅关闭面板、不重复取数", str(out["toggledOff"]))
+    check(out["restored"]["show"] is True
+          and out["restored"]["target"] == "kc50"
+          and out["restored"]["calls"] == ["amo", "margin", "pepb", "etf", "load"]
+          and 'value="kc50" checked' in out["restored"]["html"],
+          "⑨ 重新打开：从 localStorage 恢复上次口径 kc50 并按其取数",
+          str({k: out["restored"][k] for k in ("target", "calls")}))
+    check(out["subUpdated"] == "÷ 中证红利（日收盘比值 · 2020-07 至今）",
+          "⑨ updateGrowthValueSub：副标题按起点月份更新", out["subUpdated"])
     check(out["closed"]["show"] is False
           and out["closed"]["seq"] == out["closed"]["seqBefore"] + 1,
           "⑨ closeGrowthValuePanel：隐藏面板并递增请求序号作废在途响应",
@@ -692,7 +914,7 @@ def test_availability():
     for tag in ("stock_d", "etf_d"):
         r = rows[tag]
         check(r["disabled"] is False
-              and r["title"] == "成长/价值（创业板指÷中证红利 比值）"
+              and r["title"] == "成长/价值（创业板指/科创50 ÷ 中证红利 比值）"
               and r["display"] == "" and r["closedGrowth"] == 0,
               f"⑨ {tag}：股票日K 可用（个股 / ETF 一视同仁）、title 写口径",
               str(r))
@@ -712,6 +934,7 @@ def main():
     test_static()
     test_backend_sources()
     test_backend_ratio_stats()
+    test_backend_kc50_stats()
     test_real_render()
     test_toggle_behavior()
     test_availability()

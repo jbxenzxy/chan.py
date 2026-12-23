@@ -6444,7 +6444,7 @@
             var growthValue = document.getElementById("btn-growth-value");
             if (growthValue) {
                 growthValue.disabled = !av.panels;
-                growthValue.title = av.panels ? "成长/价值（创业板指÷中证红利 比值）"
+                growthValue.title = av.panels ? "成长/价值（创业板指/科创50 ÷ 中证红利 比值）"
                                               : "成长/价值（仅股票日K可用）";
                 growthValue.style.display = hideOnFutures ? "none" : "";
             }
@@ -11977,17 +11977,97 @@
 
 // ══════════════════════════════════════════════════════════════════
         // [COMPONENT] GrowthValuePanel —— 成长/价值 比值面板（「成长/价值」按钮）
-        // 数据源：创业板指（399006）÷ 中证红利（000922）日收盘点位比值
-        //（App/AppGrowthValue.py 读新浪指数日线 + 中证官网指数行情，单一来源无兜底；样本起点
-        // 2010-06-01 = 创业板指发布日，全历史）。画比值曲线 + 0.3 / 0.7 两条
-        // 历史极值参考线（约 p5 / p99）。按 2026-12-23 复核结论：这两条线只
-        // 表达「极端强弱水位」，不是机械买卖信号（0.3 在 2010–2012 多次提前
-        // 触发、2014-02 曾到 0.69 后仍继续上行），故面板同时给出当前历史分位、
-        // 区间中位与阈值两侧交易日占比。与其余四块浮层互斥（同一浮层位置）；
-        // 按钮能否点由 syncDataBtnState() 按 av.panels（股票日K）决定。
+        // 数据源：成长端（创业板指 399006 / 科创50 000688）÷ 中证红利（000922）
+        // 日收盘点位比值（App/AppGrowthValue.py：创业板指走新浪指数日线，科创50
+        // 与中证红利走中证官网指数行情，单一来源无兜底）。两个口径各自固定起点
+        // （创业板指 2010-06-01、科创50 2020-07-23），全历史日频。标题栏两个
+        // 成长端单选（GV_TARGETS 驱动，沿用 ETF份额 .etf-radio 样式）切换
+        // target 重取；选中值写 localStorage（growth_value_target），下次打开
+        // 恢复。参考线：创业板指口径固定 0.3 / 0.7（约 p5 / p99，2026-12-23
+        // 复核结论的两条极端强弱参考线，不是机械买卖信号）；科创50 口径由后端
+        // 回传该口径全样本 p5 / p99（0.3 / 0.7 对它无意义：0.3 约 88% 分位、
+        // 0.7 历史从未出现）。画布 / 图例 / 口径注全部按响应里的 thresholds
+        // 与 target 动态出，统计栏为当前比值 / 历史分位 / 区间中位 / 历史区间。
+        // 与其余四块浮层互斥（同一浮层位置）；按钮能否点由 syncDataBtnState()
+        // 按 av.panels（股票日K）决定。
 // ══════════════════════════════════════════════════════════════════
 
         var _gvReqSeq = 0;
+        // 成长端单选清单（标签 SSOT）：顺序即标题栏显示顺序，默认第一项 cyb
+        var GV_TARGETS = [
+            { key: "cyb", label: "创业板指", title: "创业板指 ÷ 中证红利（日收盘比值 · 2010-06 至今）" },
+            { key: "kc50", label: "科创50", title: "科创50 ÷ 中证红利（日收盘比值 · 2020-07 至今）" }
+        ];
+        var _gvTarget = GV_TARGETS[0].key;
+        var _gvNavBound = false;
+        var GV_STORE_TARGET = "growth_value_target";
+
+        function gvTargetByKey(key) {
+            for (var i = 0; i < GV_TARGETS.length; i++) {
+                if (GV_TARGETS[i].key === key) return GV_TARGETS[i];
+            }
+            return null;
+        }
+
+        function saveGrowthValueTarget() {
+            try { localStorage.setItem(GV_STORE_TARGET, _gvTarget); } catch (e) {}
+        }
+
+        function restoreGrowthValueTarget() {
+            try {
+                var k = localStorage.getItem(GV_STORE_TARGET);
+                if (gvTargetByKey(k)) _gvTarget = k;
+            } catch (e) {}
+        }
+
+        // 标题栏成长端单选（原生 radio，沿用 ETF份额 .etf-radio 样式）。
+        // 事件委托挂在 #growth-value-indices 上（不挂 window 内联桥）。
+        function bindGrowthValueNav() {
+            if (_gvNavBound) return;
+            var el = document.getElementById("growth-value-indices");
+            if (!el) return;
+            el.addEventListener("change", function(e) {
+                var t = e.target;
+                if (t && t.name === "growth-value-target") switchGrowthValueTarget(t.value);
+            });
+            _gvNavBound = true;
+        }
+
+        function renderGrowthValueNav() {
+            bindGrowthValueNav();
+            var el = document.getElementById("growth-value-indices");
+            if (!el) return;
+            var h = "";
+            for (var i = 0; i < GV_TARGETS.length; i++) {
+                var g = GV_TARGETS[i];
+                var on = g.key === _gvTarget;
+                h += '<label class="etf-radio' + (on ? " active" : "") + '" title="' + g.title + '">'
+                    + '<input type="radio" name="growth-value-target" value="' + g.key + '"'
+                    + (on ? " checked" : "") + '>'
+                    + '<span>' + g.label + '</span></label>';
+            }
+            el.innerHTML = h;
+        }
+
+        function updateGrowthValueSub(startMonth) {
+            var el = document.getElementById("growth-value-sub");
+            if (!el) return;
+            el.textContent = "÷ 中证红利（日收盘比值"
+                + (startMonth ? " · " + startMonth + " 至今" : "") + "）";
+        }
+
+        function switchGrowthValueTarget(key) {
+            var g = gvTargetByKey(key);
+            if (!g) return;
+            _gvTarget = g.key;
+            saveGrowthValueTarget();
+            renderGrowthValueNav();
+            var panel = document.getElementById("growth-value-panel");
+            if (panel && panel.classList.contains("show")) {
+                updateGrowthValueSub("");
+                loadGrowthValueData();   // 在途旧响应由 _gvReqSeq 作废
+            }
+        }
 
         window.toggleGrowthValuePanel = function() {
             var btn = document.getElementById("btn-growth-value");
@@ -12002,6 +12082,10 @@
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closePepbPanel === "function") closePepbPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+                // 恢复上次选中的成长端口径（无记录 / 脏值保持默认 cyb），再就位单选
+                restoreGrowthValueTarget();
+                renderGrowthValueNav();
+                updateGrowthValueSub("");
                 panel.classList.add("show");
                 loadGrowthValueData();
             }
@@ -12031,9 +12115,9 @@
         }
 
         function fmtGvThreshold(v) {
-            // 0.3 / 0.7 这类短阈值（去掉无意义的尾零）
+            // 阈值短格式：最多 4 位小数并去掉无意义尾零（0.3 → "0.3"，0.1369 → "0.1369"）
             if (!isFinite(Number(v))) return "--";
-            return Number(v).toFixed(2).replace(/\.?0+$/, "");
+            return Number(v).toFixed(4).replace(/\.?0+$/, "");
         }
 
         function fmtGvAxisDate(d) {
@@ -12043,7 +12127,7 @@
 
         function loadGrowthValueData() {
             var seq = ++_gvReqSeq;
-            fetch("/api/growth-value/read")
+            fetch("/api/growth-value/read?target=" + encodeURIComponent(_gvTarget))
                 .then(function(resp) {
                     if (!resp.ok) return resp.json().then(function(e) {
                         throw new Error(e.detail || e.error || "查询失败");
@@ -12087,6 +12171,15 @@
             var th = data.thresholds || {};
             var lowTh = Number(th.low);
             var highTh = Number(th.high);
+            var tgt = data.target === "kc50" ? "kc50" : "cyb";
+            var growthName = (data.symbols && data.symbols.growth
+                && data.symbols.growth.name) || (tgt === "kc50" ? "科创50" : "创业板指");
+            var startMonth = dates.length ? String(dates[0]).slice(0, 7).replace("/", "-") : "";
+            updateGrowthValueSub(startMonth);
+            var pctLabel = document.getElementById("growth-value-percentile-label");
+            if (pctLabel && startMonth) {
+                pctLabel.title = "当前比值在 " + startMonth + " 至今全样本中的分位";
+            }
 
             document.getElementById("growth-value-current").textContent = fmtGvRatio(stats.current);
             var pctEl = document.getElementById("growth-value-percentile");
@@ -12102,11 +12195,16 @@
                 if (isFinite(lowTh) && isFinite(highTh)
                         && stats.below_low_pct != null && stats.above_high_pct != null) {
                     var loS = fmtGvThreshold(lowTh), hiS = fmtGvThreshold(highTh);
+                    var loPct = Number(stats.below_low_pct).toFixed(1);
+                    var hiPct = Number(stats.above_high_pct).toFixed(1);
+                    var tail = tgt === "kc50"
+                        ? "（" + loS + " 在 2024-01 首次触及后，2024-04 仍下探至 0.128；"
+                          + hiS + " 在 2026-06 升破后仍上冲至 0.440 才见顶）"
+                        : "（" + loS + " 在 2010–2012 多次提前触发，2014-02 曾到 0.69 后仍继续上行）";
                     note.style.display = "block";
-                    note.textContent = "历史口径：" + loS + " 以下占 " + stats.below_low_pct
-                        + "%、" + hiS + " 以上占 " + stats.above_high_pct
-                        + "%；两条线只作极端强弱参考，不是机械买卖信号（" + loS
-                        + " 在 2010–2012 多次提前触发，2014-02 曾到 0.69 后仍继续上行）。";
+                    note.textContent = "历史口径：" + loS + " 以下占 " + loPct
+                        + "%、" + hiS + " 以上占 " + hiPct
+                        + "%；两条线只作极端强弱参考，不是机械买卖信号" + tail + "。";
                 } else {
                     note.style.display = "none";
                     note.textContent = "";
@@ -12186,7 +12284,7 @@
             ctx.textAlign = "left";
             ctx.fillText("比值", 6, padT - 10);
 
-            // 历史极值参考线（0.3 低位 / 0.7 高位）
+            // 历史极值参考线（低位 / 高位，数值随口径由响应 thresholds 给出）
             if (isFinite(lowTh)) {
                 var ly2 = yOf(lowTh);
                 ctx.strokeStyle = "#d97706";
@@ -12296,9 +12394,9 @@
                 ctx.fillText(fmtGvAxisDate(dates[idx]), lx, padT + plotH + 17);
             }
 
-            // 图例（底部居中）：蓝线 = 比值；橙虚线 = 0.3 / 0.7 历史极值参考线
+            // 图例（底部居中）：蓝线 = 比值；橙虚线 = 历史极值参考线（阈值随口径）
             ctx.font = "12px sans-serif";
-            var lg1 = "创业板指/中证红利";
+            var lg1 = growthName + "/中证红利";
             var lg2 = fmtGvThreshold(lowTh) + " / " + fmtGvThreshold(highTh) + " 历史极值参考线";
             var lgW1 = 26 + ctx.measureText(lg1).width;
             var lgW2 = 26 + ctx.measureText(lg2).width;
