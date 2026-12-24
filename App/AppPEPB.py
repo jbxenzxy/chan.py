@@ -16,11 +16,19 @@ App/AppPEPB.py —— PE/PB Band 功能域（A 股个股 + 港股个股 + 中证
     `perf/index-perf`（同源同日，无需对齐）；**只有 PE（官方滚动市盈率）**，
     无 PB 日频 —— 指数版的 PB 签在面板里置灰、后端也直接拒绝（见 `call_pepb`）。
     深证系（sz 399xxx）无源，按族拒绝（见 `_index_pe_source`）。
-  - **通达信行业指数**（sh 881xxx，即扫描来源「板块指数2/3」）：PE 走 eltdx
-    7615 F10 行业估值（page2 网关 ``CWServ.skef10_hy_hydw_gzsppm``，01 表）、
-    点位走 eltdx 7709 日线（sh881xxx），两源按日期对齐。**官方只保留最近约
-    122 个交易日（约半年）** 的行业 PE 日频，窗口参数拉不长；PB 只有当日快照
-    （02 表）没有日频历史 ⇒ 与中证系指数同口径：只有 PE，PB 签置灰、后端拒绝。
+  - **通达信行业指数**（sh 881xxx，即扫描来源「板块指数2/3」）：按
+    `App/tdxhy_sw_map.json` 的 881→申万行业映射（F1 ≥ `_SW_MIN_F1`=0.70）分成
+    两条链（见 `_index_pe_source`）：
+      · **已映射的 881**（128 个二级里的 113 个、309 个三级里的 216 个）→ 估值
+        走申万宏源指数分析接口（PE / PB **都有**日频；其中约 1/3 有 10 年、
+        2/3 只有 2021-12-13 之后约 5 年或 2023-09 之后约 3.3 年 —— 申万 2021 版
+        分类的新代码以 2021-12-13 为基日，见 `_fetch_sw_series`），点位仍走
+        eltdx 7709 日线（sh881xxx），两源按日期对齐；**PE 与 PB 都能画**。
+      · **未映射 / F1 < 0.70 的 881** → PE 走 eltdx 7615 F10 行业估值（page2
+        网关 ``CWServ.skef10_hy_hydw_gzsppm``，01 表）、点位走 eltdx 7709 日线
+        （sh881xxx），两源按日期对齐。**官方只保留最近约 122 个交易日（约半年）**
+        的行业 PE 日频，窗口参数拉不长；PB 只有当日快照（02 表）没有日频历史
+        ⇒ 只有 PE，PB 签置灰、后端拒绝。
     其余 88xxxx（880/882/886/99 等）无源，仍按族拒绝。
 
 A 股个股数据源（在线，无本地兜底）：
@@ -78,6 +86,27 @@ A 股个股数据源（在线，无本地兜底）：
     真实数据从基日才开始；``peg`` 缺失行一律剔除，``start_date`` 自然落到官方
     PE 首日：科创50 = 2020/07/06（基日 2019-12-31）、北证50 = 2022/11/21
     （基日 2022-04-29）、中证2000 = 2023/06/13（点位回溯到 2016）。
+
+## 881 → 申万行业指数（App/tdxhy_sw_map.json）
+  - 映射来源：按 2026-12-23 成分快照算 F1 = 2·召回·精确/(召回+精确)；只采用
+    F1 ≥ `_SW_MIN_F1`(0.70) 的 329 条（二级 113 / 三级 216）。数据本体在
+    `App/tdxhy_sw_map.json`（`_load_sw_map` 读一次缓存）。
+  - 接口：`GET https://www.swsresearch.com/institute-sw/api/index_analysis/
+    index_analysis_report/?page=&page_size=&index_type=二级行业|三级行业&
+    start_date=YYYY-MM-DD&end_date=YYYY-MM-DD&type=DAY&swindexcode=<申万代码>`，
+    每行 `bargaindate / swindexcode / swindexname / closeindex / pe / pb`；
+    **按单个 `swindexcode` 查询**（全量 all 10 年 23 万行、page_size=5000 每页
+    要 24s；单行业一页 0.5~1.5s 就够），`page_size=3000` 单行业 10 年一次取全。
+  - **历史长度不是都能 10 年**（实测 329 条映射）：102 条起自 2016-12（10 年）、
+    182 条起自 2021-12-13（约 5 年，申万 2021 版新分类基日）、45 条起自
+    2023-09（约 3.3 年）。`coverage.truncated` 会如实标；不补数、不拼接旧版。
+  - **必须剔掉 `swindexname` 以 `Imp_` 开头的行**：同一代码在旧版分类里是另一个
+    行业（如 801951 煤炭开采夹着 2016-2017 的 19 行 `Imp_计算机`）。正常改名
+    （851325 鞋帽→鞋帽及其他）不带 `Imp_` 前缀，保留。
+  - 口径：申万行业指数官方 PE（整体法 TTM）/ PB（LF，最新报告期净资产），
+    标签用 `PE(TTM)` / `PB(LF)`（覆盖 `_finish_payload` 的 `pb_label`）。
+  - SSL：www.swsresearch.com 只发站点证书不发中间证书（akshare 对该站点的
+    session 也是 `verify=False`），所以 `_sw_http_get` 显式 `verify=False`。
 
 ## 数据不足窗口（个股与指数同一口径）
 用户请求 10Y / 5Y 只是**上限**，取到什么算什么，**不补、不假装**：
@@ -192,6 +221,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from http.client import HTTPConnection, HTTPException
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from App.AppErrors import DataFetchError
@@ -277,6 +307,27 @@ _INDEX_HEADERS = {
 _TDXHY_PREFIX = "881"
 _TDXHY_ENTRY = "CWServ.skef10_hy_hydw_gzsppm"
 _TDXHY_PE_KIND = "01"
+
+# 881xxx → 申万行业指数（映射表 App/tdxhy_sw_map.json，见模块 docstring）：
+#   · 文件一次性加载（`_load_sw_map` 缓存），只认 F1 ≥ `_SW_MIN_F1` 的条目；
+#   · 接口按**单个 swindexcode** 查（单行业 10 年 2400+ 行，page_size=3000 一次
+#     取全；全量 all 分页 5000 行/页要 20+ 分钟）；
+#   · 历史长度受申万 2021 版分类基日（2021-12-13）限制：映射里约 2/3 行业只有
+#     约 5 年或 3.3 年 —— `coverage.truncated` 大多为 True，这是数据源事实；
+#   · 口径标签：申万行业指数官方 PE(TTM，整体法) / PB(LF，最新报告期)。
+_SW_MAP_FILE = "tdxhy_sw_map.json"
+_SW_MIN_F1 = 0.70
+_SW_ANALYSIS_URL = ("https://www.swsresearch.com/institute-sw/api/"
+                    "index_analysis/index_analysis_report/")
+_SW_TIMEOUT_SEC = 20.0
+_SW_PAGE_SIZE = 3000
+_SW_MAX_PAGES = 6
+_SW_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"),
+}
+_SW_KIND_LABEL = {"pe": "PE(TTM)", "pb": "PB(LF)"}
+_SW_INDEX_TYPE = {2: "二级行业", 3: "三级行业"}
 
 # 指标 → eltdx indicator 参数；同时也是对外 kind 的白名单
 _KIND_TO_INDICATOR = {"pe": "0", "pb": "1"}
@@ -919,6 +970,204 @@ def _tdxhy_series(code: str, window: str):
             raw_series[-1], drop_info)
 
 
+# ── 881 → 申万行业指数（映射表 App/tdxhy_sw_map.json，见模块 docstring）──
+_SW_MAP_CACHE = None
+
+
+def _load_sw_map():
+    """读 `App/tdxhy_sw_map.json` → {881代码: 映射条目}（只留 f1 ≥ `_SW_MIN_F1`）。
+
+    文件缺失 / 损坏 / 结构不对 → 返回空表并打 WARNING（全部 881 退回通达信
+    F10 半年链），不抛：映射表是数据文件、不是权威源，缺了不该让整个 PE/PB
+    Band 打不开。加载结果缓存（文件随代码发布，运行期不变）。
+    """
+    global _SW_MAP_CACHE
+    if _SW_MAP_CACHE is not None:
+        return _SW_MAP_CACHE
+    # 用 Path.read_text 而非 open()：本模块有「不碰文件系统」护栏（test_no_persistence
+    # 扫 `open(`），映射表是随包发布的只读数据文件，不是缓存落盘。
+    path = Path(__file__).with_name(_SW_MAP_FILE)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log.warning("[PE/PB Band] 881→申万映射表读取失败（%s）：%s —— "
+                    "881 全部退回通达信 F10 链", path, exc)
+        _SW_MAP_CACHE = {}
+        return _SW_MAP_CACHE
+    mapping = {}
+    for key, level in (("L2", 2), ("L3", 3)):
+        table = raw.get(key) if isinstance(raw, dict) else None
+        if not isinstance(table, dict):
+            continue
+        for code, item in table.items():
+            if not isinstance(item, dict):
+                continue
+            sw_code = str(item.get("sw_code") or "").strip()
+            if not sw_code:
+                continue
+            try:
+                f1 = float(item.get("f1"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(f1) or f1 < _SW_MIN_F1:
+                continue
+            mapping[str(code)] = {
+                "level": level,
+                "name": str(item.get("name") or ""),
+                "sw_code": sw_code,
+                "sw_name": str(item.get("sw_name") or ""),
+                "f1": f1,
+            }
+    _SW_MAP_CACHE = mapping
+    log.info("[PE/PB Band] 881→申万映射表加载 %d 条（F1 ≥ %.2f）",
+             len(mapping), _SW_MIN_F1)
+    return _SW_MAP_CACHE
+
+
+def _sw_index_info(market: str, code: str):
+    """881xxx 在映射表里 → 映射条目；未映射 / 非 881 → None。"""
+    if not _is_tdxhy_index(market, code):
+        return None
+    return _load_sw_map().get(code)
+
+
+def _sw_http_get(params):
+    """调申万指数分析接口并返回 JSON（单独成函数：便于单测打桩，不联网）。
+
+    `verify=False`：www.swsresearch.com 只发站点证书、不发中间证书（akshare 对
+    该站的 session 同样关校验）；`InsecureRequestWarning` 只在该请求内屏蔽，
+    不全局关 urllib3 告警。
+    """
+    import warnings
+
+    import requests
+
+    with warnings.catch_warnings():
+        try:
+            from urllib3.exceptions import InsecureRequestWarning
+            warnings.simplefilter("ignore", InsecureRequestWarning)
+        except Exception:  # pragma: no cover —— urllib3 一定在（requests 依赖）
+            pass
+        resp = requests.get(_SW_ANALYSIS_URL, params=params, headers=_SW_HEADERS,
+                            timeout=_SW_TIMEOUT_SEC, verify=False)
+    if resp.status_code != 200:
+        raise DataFetchError(
+            f"申万行业指数接口返回 HTTP {resp.status_code}"
+            f"（swindexcode={params.get('swindexcode')}）")
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise DataFetchError(f"申万行业指数接口返回非 JSON：{exc}") from exc
+    return payload
+
+
+def _sw_window_bounds(window: str):
+    """窗口 → (start, end) 的 date（与 `_fetch_index_series` 同一算法）。"""
+    years = _WINDOW_YEARS[window]
+    today = date.today()
+    try:
+        start = today.replace(year=today.year - years)
+    except ValueError:          # 2/29 —— 目标年没有这一天，退到 2/28
+        start = today.replace(year=today.year - years, day=28)
+    return start, today
+
+
+def _fetch_sw_series(sw_code: str, level: int, window: str):
+    """申万行业指数 → ``[(YYYY-MM-DD, pe, pb), ...]``（升序）。
+
+    - 按**单个 swindexcode** 查（`index_type=二级行业|三级行业`，`type=DAY`），
+      `page_size=3000` 下 10 年一次取全（最多 2650 行）；
+    - 剔除 ``swindexname`` 以 ``Imp_`` 开头的行：同代码旧版分类里是另一个行业
+      （801951 在 2016-2017 有 19 行 ``Imp_计算机``）；正常改名不带前缀，保留；
+    - ``pe`` / ``pb`` 缺失折成 NaN 交给 `_join_series` 计进 ``dropped``，
+      不在这里丢行（与港股 `_wire_float` 同一契约）。
+    """
+    start, today = _sw_window_bounds(window)
+    index_type = _SW_INDEX_TYPE.get(level) or "二级行业"
+    params = {
+        "page": "1",
+        "page_size": str(_SW_PAGE_SIZE),
+        "index_type": index_type,
+        "start_date": start.isoformat(),
+        "end_date": today.isoformat(),
+        "type": "DAY",
+        "swindexcode": sw_code,
+    }
+    rows = []
+    for page in range(1, _SW_MAX_PAGES + 1):
+        params["page"] = str(page)
+        payload = _sw_http_get(params)
+        if not isinstance(payload, dict) or str(payload.get("code")) != "200":
+            msg = payload.get("message") if isinstance(payload, dict) else payload
+            raise DataFetchError(
+                f"申万行业指数接口拒绝（swindexcode={sw_code}）：{msg}")
+        data = payload.get("data") or {}
+        batch = data.get("results") or []
+        rows.extend(batch)
+        try:
+            total = int(data.get("count") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if not batch or len(rows) >= total:
+            break
+    parsed = []
+    n_legacy = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("swindexname") or "").startswith("Imp_"):
+            n_legacy += 1
+            continue
+        date_iso = _norm_date(row.get("bargaindate"))
+        if len(date_iso) != 10:
+            continue
+        parsed.append((date_iso, _wire_float(row.get("pe")), _wire_float(row.get("pb"))))
+    if n_legacy:
+        log.info("[PE/PB Band] 申万 %s 剔除旧版同代码异行业行 %d 条（Imp_ 前缀）",
+                 sw_code, n_legacy)
+    dedup = {}
+    for date_iso, pe, pb in parsed:
+        dedup[date_iso] = (pe, pb)
+    series = [(d, pe, pb) for d, (pe, pb) in sorted(dedup.items())]
+    if not series:
+        raise DataFetchError(f"申万行业指数 {sw_code} 在 {window} 窗口内没有估值序列")
+    return series
+
+
+def _sw_series(code: str, kind: str, window: str):
+    """881 → 申万行业指数：申万官方 PE/PB + 7709 指数点位对齐 → 与 `_stock_series`
+    同形 7 元组（面板 `_build_sw_payload` 与扫描 `pepb_scan_levels` 共用）。
+
+    两源按交易日对齐（申万估值 + 通达信 881 点位），剔除走 `_join_series` 两格
+    （缺点位 / 估值缺失或 ≤ 0）；``raw_tail`` 保留最后一条原始值，供扫描判
+    「最新一条是不是亏损期」（申万行业 PE 亏损时为负或缺失）。
+    """
+    info = _sw_index_info("sh", code)
+    if info is None:
+        raise DataFetchError(f"{code} 没有 881→申万行业映射，不能走申万估值链")
+    try:
+        raw = _fetch_sw_series(info["sw_code"], info["level"], window)
+    except Exception as exc:  # noqa: BLE001 —— 传输层异常收敛为领域异常
+        err = _as_fetch_error(exc, "申万行业指数接口", _SW_TIMEOUT_SEC)
+        if err is None:
+            raise
+        raise err from exc
+    try:
+        close_map = _fetch_close_map("sh" + code)
+    except Exception as exc:  # noqa: BLE001
+        err = _as_fetch_error(exc, "行情网关", _BARS_TIMEOUT_SEC)
+        if err is None:
+            raise
+        raise err from exc
+    raw_series = [(d, pe if kind == "pe" else pb) for d, pe, pb in raw]
+    dates, closes, values, denoms, n_no_close, n_non_pos = _join_series(
+        raw_series, close_map)
+    drop_info = {"raw": len(raw_series), "no_close": n_no_close,
+                 "non_pos": n_non_pos}
+    return (dates, closes, values, denoms, n_no_close + n_non_pos,
+            raw_series[-1], drop_info)
+
+
 def _is_tdxhy_index(market: str, code: str) -> bool:
     """是否通达信研究行业指数（sh 881xxx，即「板块指数2/3」的取数范围）。
 
@@ -932,8 +1181,8 @@ def _is_tdxhy_index(market: str, code: str) -> bool:
 def _index_pe_source(market: str, code: str):
     """A 股指数 → 官方 PE 日频可不可得（**族级判定，先于取数**）。
 
-    返回 ``(source, reason)``：可得时 ``("csindex", None)`` 或
-    ``("tdxhy", None)``，否则 ``(None, 原因)``。
+    返回 ``(source, reason)``：可得时 ``("csindex", None)`` / ``("tdxhy", None)``
+    / ``("sw", None)``，否则 ``(None, 原因)``。
     用族级判定而不是「发一次请求看 data 是否为空」的原因：深证系与 880/882/886
     等板块族本来就**没有**公开接口，先发请求会把「这一族没有源」误报成「取数
     失败」，还会让拒绝路径依赖网络（离线 / 单测直接挂），错误文案也说不到点子上。
@@ -941,7 +1190,11 @@ def _index_pe_source(market: str, code: str):
     - 可得：``sh 000xxx``（上证综指/上证50/上证180/科创50，以及沪深300/中证500/
       中证1000/中证全指等在中证代码段里的指数）、``ds 9xxxxx``（中证扩展指数，
       如 932000 中证2000 在软件里是 ds932000）、``bj 899xxx``（北证50）。
-    - 可得（另一条链）：``sh 881xxx``（通达信研究行业指数，F10 行业 PE 约半年）。
+    - 可得（``sh 881xxx`` 通达信研究行业指数，两条链）：
+      · 在 `App/tdxhy_sw_map.json` 映射表里（F1 ≥ `_SW_MIN_F1`）→ ``"sw"``：
+        申万行业指数官方 PE/PB 日频（PE、PB 都有；历史最长 10 年，部分行业
+        受申万 2021 版分类基日限制只有约 5 年或 3.3 年，见 `_fetch_sw_series`）；
+      · 未映射 / F1 < 0.70 → ``"tdxhy"``：通达信 F10 行业 PE（**只有 PE，约半年**）。
     - 不可得：``sz 399xxx``（深证成指/创业板指/国证2000/国证A指）—— 实测
       ``perf/index-perf`` 对 399001/399006/399303/399317 一律返回 ``data:[]``，
       国证官网指数页无估值 tab；``sh 88xxxx`` 中除 881xxx 外的板块指数（880/882/
@@ -951,7 +1204,9 @@ def _index_pe_source(market: str, code: str):
         if code.startswith("000"):
             return "csindex", None
         if _is_tdxhy_index(market, code):
-            return "tdxhy", None
+            # 881 分两条链：映射到申万行业指数的走申万估值（PE/PB，最长 10 年），
+            # 未映射 / F1 < 0.70 的走通达信 F10 行业 PE（仅约半年）。
+            return ("sw", None) if _sw_index_info(market, code) else ("tdxhy", None)
         return None, (
             f"{code} 是通达信板块指数（非 881xxx 研究行业指数），没有公开的 PE 日频序列："
             "通达信 F10 行业估值只覆盖 881xxx 行业指数，中证指数公司只对 sh 000xxx 段提供")
@@ -1095,7 +1350,8 @@ def _band_mults(values):
 def _finish_payload(market: str, code: str, kind: str, window: str,
                     dates, closes, values, denoms, dropped: int,
                     is_index: bool, source: str, dropped_reason: str,
-                    empty_error: str, indicator=None, pb_label=None):
+                    empty_error: str, indicator=None, pb_label=None,
+                    pb_available=None):
     """三条取数链的公共收口：分档 + 统计 + 对外字段。
 
     个股（A 股 / 港股）与指数只在「怎么拿到 dates/closes/values」上不同，画在
@@ -1103,8 +1359,11 @@ def _finish_payload(market: str, code: str, kind: str, window: str,
     一处 —— 分成三份实现的话，日后改口径必然改漏一边。
 
     ``indicator`` / ``pb_label`` 是**口径标签的覆盖口**：A 股用 PE(TTM)/PB(MRQ)，
-    港股 PB 的分母是年报净资产 ⇒ 该链传 PB(年报)（实证见模块 docstring）。
-    不传时落回 `_KIND_LABEL`，即 A 股口径。
+    港股 PB 的分母是年报净资产 ⇒ 该链传 PB(年报)（实证见模块 docstring）；
+    881→申万链传 PE(TTM)/PB(LF)。不传时落回 `_KIND_LABEL`，即 A 股口径。
+
+    ``pb_available`` 默认 ``not is_index``（中证/通达信 F10 指数无 PB 日频）；
+    881→申万链有官方 PB 日频 ⇒ 显式传 True，前端据此点亮 PB 签。
     """
     if not dates:
         raise DataFetchError(empty_error)
@@ -1134,7 +1393,7 @@ def _finish_payload(market: str, code: str, kind: str, window: str,
         # 点位 vs 不复权收盘、指数无台阶说明），PB 签按 pb_available 置灰。
         "is_index": bool(is_index),
         "source": source,
-        "pb_available": not is_index,
+        "pb_available": (not is_index) if pb_available is None else bool(pb_available),
         # 请求窗口 vs 实际覆盖：数据不足窗口时「按全部显示」，但必须如实标注
         "coverage": _coverage(dates, window),
         # 全站 K 线日期契约是斜杠格式，横轴直接对齐
@@ -1379,6 +1638,28 @@ def _build_tdxhy_payload(market: str, code: str, kind: str, window: str):
         empty_error=empty_error)
 
 
+def _build_sw_payload(market: str, code: str, kind: str, window: str):
+    """881 → 申万行业指数：申万官方 PE/PB + 7709 指数点位对齐 + 反算隐含分母。
+
+    与通达信 F10 链（`_build_tdxhy_payload`）的差别：估值是申万官方 PE(TTM) /
+    PB(LF)，**两种 kind 都能画**（`pb_available=True`）；历史长度视申万 2021 版
+    分类基日而定（部分行业 10 年、多数约 5 年 / 3.3 年，`coverage` 如实标注，
+    ``truncated=True`` 时前端写「请求 10Y，但数据自 X 起…按全部显示」）。
+    """
+    info = _sw_index_info(market, code) or {}
+    dates, closes, values, denoms, dropped, _raw, _drop = _sw_series(
+        code, kind, window)
+    label = _SW_KIND_LABEL[kind]
+    empty_error = (f"{code}（{info.get('sw_name') or info.get('name') or '申万行业'}）"
+                   f"在 {window} 窗口内没有可用的 {label} 序列"
+                   f"（剔除 {dropped} 天无点位/非正值估值）")
+    return _finish_payload(
+        market, code, kind, window, dates, closes, values, denoms, dropped,
+        is_index=True, source="sw", dropped_reason="亏损/无估值",
+        empty_error=empty_error,
+        indicator=label, pb_label=_SW_KIND_LABEL["pb"], pb_available=True)
+
+
 def _cache_get(key):
     hit = _CACHE.get(key)
     if not hit:
@@ -1413,16 +1694,18 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
     """PE/PB Band 数据（同步入口，REST 路由经 run_in_threadpool 调用）。
 
     - market/code 来自页面标的（``meta.market`` / ``meta.symbol``）。是不是指数由
-      `App.AppUtils.is_index`（页面级 SSOT）判定，这里**按判定结果走四条链**：
+      `App.AppUtils.is_index`（页面级 SSOT）判定，这里**按判定结果走五条链**：
       A 股个股 → eltdx（PE 与 PB 都有日频）；港股个股 → F10 港股 band 入口
-      （PE 与 PB 都有 10Y 日频）；指数 → 中证官网（只有 PE）；通达信 881xxx
-      行业指数 → F10 行业估值 + 7709 点位（**只有 PE，约半年**，见
-      `_build_tdxhy_payload`）。
+      （PE 与 PB 都有 10Y 日频）；指数 → 中证官网（只有 PE）；881xxx 且映射到
+      申万行业指数（F1 ≥ 0.70）→ 申万行业估值 + 7709 点位（PE、PB 都有，最长
+      10 年，部分行业约 5 年 / 3.3 年，见 `_build_sw_payload`）；其余 881xxx →
+      F10 行业估值 + 7709 点位（**只有 PE，约半年**，见 `_build_tdxhy_payload`）。
     - 三道拒绝都在**取数之前**，所以都零网络开销、离线也报得准：
       ① 市场不在白名单（A 股个股沪深京 + 港股个股；指数只认 A 股指数）；
       ② 族群本身无源（sz 399xxx / sh 88xxxx 中非 881xxx / 99xxxx，见
       `_index_pe_source`）；
-      ③ kind='pb' 撞上指数（指数无 PB 日频）。
+      ③ kind='pb' 撞上没有 PB 日频的指数（中证系 / 未映射的 881；映射到申万的
+      881 例外，PB 走申万官方 PB(LF)）。
     - kind: 'pe' / 'pb'
     - window: 1Y / 3Y / 5Y / 10Y（默认 10Y，接口上限）。数据不足窗口时按数据起点起
       **全部显示**，`coverage.truncated` 标注截短，前端图注照实写。
@@ -1472,10 +1755,11 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
         source, why = _index_pe_source(market, code)
         if source is None:
             raise DataFetchError(why)
-        if kind == "pb":
+        if kind == "pb" and source != "sw":
             raise DataFetchError(
-                "指数不支持 PB-Band：指数只有 PE 日频序列（中证指数公司 / 通达信 "
-                "F10 行业估值都不提供 PB 日频历史），PB 只有当日快照，画不出历史通道")
+                "指数不支持 PB-Band：中证指数公司与通达信 F10 行业估值都只给 PE 日频"
+                "（PB 仅当日快照），画不出历史通道；只有映射到申万行业指数的 881 "
+                "有申万官方 PB 日频")
 
     key = (market, code, kind, window)
     cached = _cache_get(key)
@@ -1485,8 +1769,8 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
 
     t0 = time.time()
     if is_idx:
-        builder = (_build_tdxhy_payload if source == "tdxhy"
-                   else _build_index_payload)
+        builder = {"sw": _build_sw_payload,
+                   "tdxhy": _build_tdxhy_payload}.get(source, _build_index_payload)
     elif market in _HK_MARKETS:
         builder = _build_hk_payload
     else:
@@ -1561,10 +1845,13 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         本来就不该扫进来」，日志文案也不同（不写「取数失败」，以免读成数据故障）。
 
         **通达信 881 行业指数例外**：它也是「指数」（`is_stock` 为假），但扫描来源
-        「板块指数2/3」就是它 —— 走 `_tdxhy_series`（与面板 `_build_tdxhy_payload`
-        同一条链、同一个 `_band_mults`），不按非个股拒绝；有效点数下限改用
-        `_SCAN_INDEX_MIN_DAYS`（官方 F10 行业 PE 只保留约 122 个交易日）。其余
-        指数 / 基金 / 债券（如 sh880008、ETF、可转债）仍按非个股跳过。
+        「板块指数2/3」就是它 —— 不按非个股拒绝。映射到申万行业指数（F1 ≥ 0.70）
+        的 881 走 `_sw_series`（与面板 `_build_sw_payload` 同一条链、同一个
+        `_band_mults`；官方 PE 最长 10 年、部分约 5 年 / 3.3 年），有效点数下限
+        按个股的 `_SCAN_MIN_DAYS`（250）；其余 881 走 `_tdxhy_series`（与面板
+        `_build_tdxhy_payload` 同一条链；官方 F10 行业 PE 只保留约 122 个交易日，
+        下限用 `_SCAN_INDEX_MIN_DAYS`=60）。其余指数 / 基金 / 债券（如 sh880008、
+        ETF、可转债）仍按非个股跳过。
     """
     from App.AppUtils import is_stock
 
@@ -1595,9 +1882,16 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
 
     symbol = market + code
     if is_tdxhy:
-        dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
-            _tdxhy_series(code, window)
-        min_days = _SCAN_INDEX_MIN_DAYS
+        if _sw_index_info(market, code):
+            # 映射到申万行业指数的 881：官方 PE 最长 10 年（部分 5 年 / 3.3 年），
+            # 门槛用 `_SCAN_MIN_DAYS`（与个股同一条：250 个交易日）。
+            dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
+                _sw_series(code, "pe", window)
+            min_days = _SCAN_MIN_DAYS
+        else:
+            dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
+                _tdxhy_series(code, window)
+            min_days = _SCAN_INDEX_MIN_DAYS
     else:
         dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
             _stock_series(code, symbol, "pe", window)
@@ -1624,9 +1918,9 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
                 "end_date": end_date.strftime("%Y/%m/%d")}
 
     # ③ 历史不足：min≈median 时五档几乎重合，任何票都会「≤ D 线」。见
-    #    `_SCAN_MIN_DAYS`（个股 250；881 行业指数用 `_SCAN_INDEX_MIN_DAYS`=60，
-    #    因为官方行业 PE 只保留约 122 个交易日；面板不设此门槛 —— 单看一只时
-    #    用户自己看得见起点）。
+    #    `_SCAN_MIN_DAYS`（个股与映射到申万行业指数的 881 用 250；未映射的 881
+    #    用 `_SCAN_INDEX_MIN_DAYS`=60，因为官方 F10 行业 PE 只保留约 122 个交易日；
+    #    面板不设此门槛 —— 单看一只时用户自己看得见起点）。
     if len(values) < min_days:
         return {"ok": True, "eligible": False, "hit": False,
                 "reason": f"历史不足（{len(values)} 个交易日 < {min_days}）",

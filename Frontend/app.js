@@ -6465,7 +6465,7 @@
             if (pepb) {
                 pepb.disabled = !av.pepb;
                 pepb.title = av.pepb
-                    ? (av.is_index ? "PE-Band（指数 · 日频，中证/上证/北证50 与 881 行业指数有官方 PE；官方无 PB）"
+                    ? (av.is_index ? "PE/PB Band（指数 · 日频，中证/上证/北证50 与 881 行业指数有官方 PE；881 映射到申万行业指数的另有官方 PB）"
                                    : (market === "hk"
                                       ? "PE/PB Band（港股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"
                                       : "PE/PB Band（个股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"))
@@ -8728,10 +8728,12 @@
         // 均线分类扫描：按最新收盘价分类，与日期无关，输入框置灰；扫描来源可用
         // 回测扫描：整条加载序列参与回测，与"最近N根"无关，输入框置灰；
         //           扫描来源与扫描周期**都可用**（回测必须知道扫谁、按什么周期扫）
-        // PE-Band 扫描：判据只吃「PE 日频序列」（个股 10Y / 881 行业指数约半年），
+        // PE-Band 扫描：判据只吃「PE 日频序列」（个股 10Y / 881 行业指数：映射
+        //           到申万行业指数的按申万官方 PE，最长 10 年；未映射的约半年），
         //           与 K 线周期和"最近N根"都无关 —— 两者**都置灰**（用户 2026-12-06
         //           口径）；扫描来源全部可用：「板块指数2/3」是 881xxx 行业指数，
-        //           后端走通达信 F10 行业估值链（AppPEPB._tdxhy_series）同样能判。
+        //           后端按映射走申万估值链（AppPEPB._sw_series）或通达信 F10 链
+        //           （AppPEPB._tdxhy_series），都能判。
         // 买卖点/放量/连涨/RSI 扫描：需要按最近N根K线过滤，输入框可用
         function updateScanRecentDisabled() {
             var row = document.getElementById("scan-recent-row");
@@ -8784,8 +8786,9 @@
                 }
             }
             // PE-Band 不再灰化「板块指数2 / 板块指数3」：881xxx 行业指数已有官方
-            //   PE 链（通达信 F10 行业估值，见 AppPEPB._tdxhy_series），PE-Band 扫描
-            //   与面板都能出结果。其余来源照旧，无需在此改勾选/禁用态。
+            //   PE 链（映射到申万的走 AppPEPB._sw_series，未映射的走
+            //   AppPEPB._tdxhy_series），PE-Band 扫描与面板都能出结果。其余来源
+            //   照旧，无需在此改勾选/禁用态。
             //   ⚠ 本函数被多个测试用 node 抽段**真执行**（只认入参与 DOM/window，
             //   不认模块级变量）；新增逻辑保持只读写 DOM/入参，别引模块级状态。
         }
@@ -10353,7 +10356,8 @@
             return '<div class="scan-summary" style="font-size:10px;color:#7a8399;">'
                 + '判据：最新 PE ≤ D 线（五档带线倒数第二低）'
                 + ' · 同一交易日「股价 ≤ D线」与「PE ≤ D」等价'
-                + ' · 亏损期 / 数据过旧 / 不足 250 个交易日（881 行业指数 60）不参评（计入跳过）'
+                + ' · 亏损期 / 数据过旧 / 不足 250 个交易日（881 未映射申万者 60）不参评（计入跳过）'
+                + ' · 881 行业指数：映射到申万行业指数（F1≥0.70）的按其官方 PE 判定（最长 10 年，部分 5 年 / 3.3 年），其余走通达信 F10（约半年）'
                 + ' · 标签年限 = 正 PE 样本跨度（亏损期不计，非上市年限）'
                 + ' · 跌幅标签 = 到 E 线（五档最低）还剩多少下跌空间</div>';
         }
@@ -11290,9 +11294,9 @@
         // 整表清、没有时间戳 ⇒ 只要不刷新 SPA 就永远看会话里那一份。最坏情况 =
         // 后端 300s + 前端 300s ≈ 10 分钟陈旧，可接受；要立刻看新数据得重开页面。
         var _PEB_CACHE_TTL = 300000;
-        // 当前标的下各切换签是否可点。指数只有 PE（官方无 PB 日频）→ pb 置灰。
-        // 判据来自后端 meta.is_index（页面级 SSOT）；返回体的 pb_available 只作为
-        // payload 字段契约留着，前端当前不读 —— 也不按代码段推测「这是哪一族指数」。
+        // 当前标的下各切换签是否可点。指数默认只有 PE（中证官方无 PB 日频）→ 置灰；
+        // 例外：881xxx 中映射到申万行业指数的有申万官方 PB 日频，后端
+        // payload.pb_available 给准确值，loadPepbData 拿到响应后按它校正 PB 签。
         var _pepbKindEnabled = { pe: true, pb: true };
 
         // 带线颜色：从「历史高位」到「历史低位」由暖到冷，与站内红涨绿跌不冲突
@@ -11359,7 +11363,7 @@
                 // 「有数据、只是这里不可用」，所以统一复位成 HTML 初值 ——
                 // 否则「港股个股 → 港股指数」会残留 PB(年报)（复审 P3-B）。
                 tb.textContent = "PB(MRQ)";
-                tb.title = "PB-Band 不可用：指数没有官方 PB 日频序列（中证指数公司只公开 PE，通达信 F10 行业估值只给 PB 当日快照）";
+                tb.title = "PB-Band 不可用：该指数没有官方 PB 日频（中证指数公司与通达信 F10 行业估值只公开 PE）；仅映射到申万行业指数的 881 有申万官方 PB";
                 return;
             }
             // 成功态会被后端 `pb_label` 覆盖；这里管的是「加载中 / 加载失败」态
@@ -11434,15 +11438,23 @@
                 pepbShowEmpty("期货不适用 PE/PB Band");
                 return;
             }
-            // 指数：官方只有 PE，PB 签置灰。若面板此刻还停在上一只个股的 PB，
-            // 先退回 PE —— 否则会拿 indexCode 去请求一个必然被拒的 kind。
+            // 指数 PB 可用性：中证系与未映射的 881 只有 PE，但 881 里映射到申万
+            // 行业指数的有官方 PB 日频（后端 payload.pb_available 是唯一事实源）。
+            // 请求发出前无法预知，按该标的**上次已见到的** pb_available 决定；未知
+            // 时指数先置灰，若此刻还停在上一只个股的 PB 先退回 PE —— 否则会拿
+            // indexCode 去请求一个必然被拒的 kind；响应/缓存命中后再按
+            // data.pb_available 校正 PB 签（点亮或置灰）。
+            // 已知表挂在**函数自身**（loadPepbData._pbAvail）而不是模块级变量：
+            // 单测 harness 只抽本函数段 + 几个辅助函数执行，模块级变量会 ReferenceError。
             // market 必须先取：PB 签的分母口径按市场写（港股=年报），而这一步
             // 发生在请求之前，取数失败后不会再有纠正机会。
             var market = meta.market || "";
-            setPepbPbEnabled(!meta.is_index, market);
-            if (meta.is_index && _pepbKind === "pb") pepbApplyKind("pe");
             var symbol = meta.symbol || "";
             var code = symbol.indexOf(market) === 0 ? symbol.slice(market.length) : symbol;
+            var pbKnown = (loadPepbData._pbAvail || {})[symbol];
+            var pbOk = (pbKnown === undefined) ? !meta.is_index : !!pbKnown;
+            setPepbPbEnabled(pbOk, market);
+            if (meta.is_index && _pepbKind === "pb" && !pbOk) pepbApplyKind("pe");
             if (!market || !code) {
                 pepbShowEmpty("无法解析当前标的代码");
                 return;
@@ -11452,6 +11464,11 @@
             var key = symbol + "|" + _pepbKind + "|" + _pepbWindow;
             var cached = _pepbCache[key];
             if (cached && (Date.now() - cached.ts) < _PEB_CACHE_TTL) {
+                if (cached.data && typeof cached.data.pb_available === "boolean") {
+                    if (!loadPepbData._pbAvail) loadPepbData._pbAvail = {};
+                    loadPepbData._pbAvail[symbol] = cached.data.pb_available;
+                    setPepbPbEnabled(cached.data.pb_available, market);
+                }
                 renderPepbChart(cached.data);
                 return;
             }
@@ -11471,12 +11488,20 @@
                     return resp.json();
                 })
                 .then(function(data) {
+                    if (data && typeof data.pb_available === "boolean") {
+                        if (!loadPepbData._pbAvail) loadPepbData._pbAvail = {};
+                        loadPepbData._pbAvail[symbol] = data.pb_available;
+                    }
                     // 缓存键带 kind：PE/PB 是两套序列，切回来直接命中
                     if (Object.keys(_pepbCache).length >= _PEB_CACHE_MAX) _pepbCache = {};
                     _pepbCache[key] = { ts: Date.now(), data: data };
                     // 请求期间用户可能已切图 / 切 tab / 切窗口：只渲染「仍然对得上」的结果
                     if (key !== ((chartData && chartData.meta && chartData.meta.symbol) || "")
                                 + "|" + _pepbKind + "|" + _pepbWindow) return;
+                    // 指数 PB 签按后端 pb_available 校正（881 映射到申万行业指数 ⇒ true）
+                    if (typeof data.pb_available === "boolean") {
+                        setPepbPbEnabled(data.pb_available, market);
+                    }
                     renderPepbChart(data);
                 })
                 .catch(function(err) {
@@ -11665,6 +11690,10 @@
                 // 近约半年日频）、点位走 7709 日线（两源按日对齐），与中证指数的
                 // 「同源同日」不同 —— 图注必须分叉说明。
                 var isTdxhy = (data.source === "tdxhy");
+                // 881 映射到申万行业指数（F1≥0.70）：估值走申万官方 PE/PB 日频、
+                // 点位仍走通达信 881 日线（两源按交易日对齐）。与 tdxhy 的差别是
+                // 历史长度（最长 10 年，部分只有约 5 年 / 3.3 年）与 PB 也可用。
+                var isSw = (data.source === "sw");
                 // PB 的口径标签由后端下发（`pb_label`）：A 股 = PB(MRQ)、港股 =
                 // PB(年报)（分母是年报净资产，实测腾讯只在 3~4 月跳一次）。
                 // 切换签跟着改，免得「港股看 PB、标签却写着 MRQ」；PB 签文案的
@@ -11680,24 +11709,28 @@
                             + pepbPbDenom(isHk ? "hk" : "") + "，台阶见底部图注）";
                     }
                 }
-                var denomLabel = isPe ? "EPS(TTM)" : (isHk ? "BPS(年报)" : "BPS(MRQ)");
+                var denomLabel = isPe ? "EPS(TTM)" : (isHk ? "BPS(年报)" : (isSw ? "BPS(LF)" : "BPS(MRQ)"));
                 // 括号里也必须按 PE / PB 分口径，不能一句话套两个指标：
                 //   PE 对应 Wind「财务匹配规则」下拉的 TTM 档（滚动 12 个月净利润）；
                 //   PB 的分母是**最新报告期净资产（MRQ）**—— 把 PB 写成「= TTM」是
                 //   错的：TTM 是流量、MRQ 是时点存量，两者不是同一件事（曾写错过）。
                 //   港股的 PB 分母是**年报**净资产，既不套 Wind 也不写 MRQ。
+                //   881→申万链：申万官方 PE（整体法 TTM）/ PB（LF，最新报告期）。
                 var caliber = isPe
                     ? (isHk ? "分母 = 滚动 12 个月净利润（TTM），非盈利预测"
                             : (isTdxhy ? "分母 = 行业成分股滚动 12 个月净利润合计（总市值加权），非盈利预测"
-                                       : "Wind 财务匹配规则 = TTM，非盈利预测"))
+                                       : (isSw ? "分母 = 申万行业成分股滚动 12 个月净利润合计（整体法），非盈利预测"
+                                               : "Wind 财务匹配规则 = TTM，非盈利预测")))
                     : (isHk ? "分母 = 最新年报每股净资产，非盈利预测"
-                            : "分母 = 最新报告期净资产 MRQ，非盈利预测");
+                            : (isSw ? "分母 = 申万行业最新报告期净资产（整体法），非盈利预测"
+                                    : "分母 = 最新报告期净资产 MRQ，非盈利预测"));
                 var idx = (data.is_index === true);
                 // 指数与个股只在「分子分母从哪来」上不同 —— 图注也必须分叉：
                 // 中证指数用官方点位（与官方 PE 同源同日），通达信行业指数用
                 // 行业指数点位（与 F10 行业 PE 两源按日对齐）；两者都**没有**台阶。
                 var priceLabel = idx ? (isTdxhy ? "价格 = 通达信行业指数点位"
-                                                : "价格 = 官方点位")
+                                                : (isSw ? "价格 = 通达信行业指数点位"
+                                                        : "价格 = 官方点位"))
                                      : (isHk ? "价格 = 港股不复权收盘" : "价格 = 不复权收盘");
                 // 数据不足窗口：按全部显示，但必须写明「请求多久 / 实际多久」，
                 // 否则用户会以为图上就是满 10 年（次新股 688981 只有 6.4 年、
@@ -11716,7 +11749,9 @@
                     + " · 带线 = 隐含" + denomLabel + "(" + fmtV(stats.current_denom) + ") × 5 档倍数（区间最低起、以区间中位数为中线、五档等距）"
                     + (idx ? (isTdxhy
                                   ? " · 指数 PE = 通达信 F10 行业估值（总市值加权滚动市盈率；官方仅保留近约半年日频，点位与 PE 按交易日对齐）"
-                                  : " · 指数 PE = 中证指数公司官方加权滚动市盈率（点位与估值同源同日）")
+                                  : (isSw
+                                     ? " · 指数估值 = 申万行业指数官方值（881 按行业成分重合度 F1≥0.70 映射到申万行业，与 881 点位按交易日对齐，仅作近似参考）"
+                                     : " · 指数 PE = 中证指数公司官方加权滚动市盈率（点位与估值同源同日）"))
                            : (isHk ? " · 台阶来自数据源按报告期切换分母（未平滑）"
                                    : " · 台阶来自报告期期末切换分母（数据源口径，非披露日；未平滑）"));
                 // 剔除项单独渲染成红色：它是「图上为什么有个洞」的唯一解释，

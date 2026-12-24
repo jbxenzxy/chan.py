@@ -561,7 +561,8 @@ def part2():
                        ("sz", "159915"), ("bj", "899050"))),
           "个股与非个股判定见 AppUtils.is_stock")
 
-    # ── 881 行业指数（板块指数2/3）：走通达信 F10 行业 PE 链，不按非个股跳过 ──
+    # ── 未映射申万的 881（F1<0.70，如 881130 酿酒）：走通达信 F10 行业 PE 链，
+    #    不按非个股跳过；映射到申万的 881 走申万链，门槛见 test_pepb_band ⑭c ──
     orig_hy = AppPEPB._fetch_tdxhy_pe_series
     orig_close_hy = AppPEPB._fetch_close_map
 
@@ -569,7 +570,7 @@ def part2():
         AppPEPB._fetch_tdxhy_pe_series = lambda code6, window: list(series)
         AppPEPB._fetch_close_map = lambda symbol: dict(close_map)
         try:
-            return AppPEPB.pepb_scan_levels("sh", "881388", "10Y")
+            return AppPEPB.pepb_scan_levels("sh", "881130", "10Y")
         finally:
             AppPEPB._fetch_tdxhy_pe_series = orig_hy
             AppPEPB._fetch_close_map = orig_close_hy

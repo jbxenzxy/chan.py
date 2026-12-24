@@ -227,7 +227,7 @@ def test_reject_paths():
         (("sz", "399001", "pe", "10Y"), "深证成指（深证系）无源必须拒绝"),
         (("sz", "399006", "pe", "10Y"), "创业板指（国证系）无源必须拒绝"),
         (("sh", "880301", "pe", "10Y"), "通达信板块指数无源必须拒绝"),
-        (("sh", "881388", "pb", "10Y"), "881 行业指数要 PB 必须拒绝（F10 只有当日快照）"),
+        (("sh", "881130", "pb", "10Y"), "未映射申万的 881 行业指数要 PB 必须拒绝（F10 只有当日快照）"),
         (("sh", "000300", "pb", "10Y"), "指数要 PB 必须拒绝（官方无 PB 日频）"),
         (("bj", "899050", "pb", "10Y"), "北证50 要 PB 必须拒绝"),
         (("hk", "HSI", "pe", "10Y"), "港股指数必须拒绝（无估值源）"),
@@ -1028,9 +1028,14 @@ def test_index_chain():
     for market, code in (("sz", "399001"), ("sz", "399317"), ("sh", "880301")):
         src, why = AppPEPB._index_pe_source(market, code)
         _check(src is None and why, f"⑭ {market}{code} 应判为无源: {(src, why)}")
-    # 881xxx（板块指数2/3 的行业指数）走通达信 F10 行业 PE 链
+    # 881xxx（板块指数2/3 的行业指数）两条链：映射到申万行业指数的走 sw
+    # （PE/PB 都有，最长 10 年），未映射 / F1 < 0.70 的走通达信 F10 行业 PE 链
     src, why = AppPEPB._index_pe_source("sh", "881388")
-    _check(src == "tdxhy" and why is None, f"⑭ sh881388 应判为 tdxhy 源: {(src, why)}")
+    _check(src == "sw" and why is None,
+           f"⑭ sh881388（映射到申万 857831 股份制银行Ⅲ）应判为 sw 源: {(src, why)}")
+    src, why = AppPEPB._index_pe_source("sh", "881130")
+    _check(src == "tdxhy" and why is None,
+           f"⑭ sh881130（酿酒 F1≈0.69 < 0.70，未映射）应判为 tdxhy 源: {(src, why)}")
 
     # ② 全链路（打桩 HTTP）
     calls = []
@@ -1080,11 +1085,11 @@ def test_index_chain():
 
 # ── ⑭b 通达信 881 行业指数链路（打桩 F10/日线，不联网）──────────────
 _TDXHY_ROWS = [
-    {"T001": "881388", "T002": "股份制银行", "T003": "2026-06-29", "T004": 10.0},
-    {"T001": "881388", "T002": "股份制银行", "T003": "2026-06-30", "T004": -2.0},  # 行业亏损 → 剔除
-    {"T001": "881388", "T002": "股份制银行", "T003": "2026-07-01", "T004": 12.0},
-    {"T001": "881388", "T002": "股份制银行", "T003": "2026-07-02", "T004": 14.0},
-    {"T001": "881388", "T002": "股份制银行", "T003": "2026-07-03", "T004": 16.0},  # 无点位 → 剔除
+    {"T001": "881130", "T002": "酿酒", "T003": "2026-06-29", "T004": 10.0},
+    {"T001": "881130", "T002": "酿酒", "T003": "2026-06-30", "T004": -2.0},  # 行业亏损 → 剔除
+    {"T001": "881130", "T002": "酿酒", "T003": "2026-07-01", "T004": 12.0},
+    {"T001": "881130", "T002": "酿酒", "T003": "2026-07-02", "T004": 14.0},
+    {"T001": "881130", "T002": "酿酒", "T003": "2026-07-03", "T004": 16.0},  # 无点位 → 剔除
 ]
 _TDXHY_CLOSE = {
     "2026-06-29": 100.0,
@@ -1122,13 +1127,13 @@ def test_tdxhy_chain():
     AppPEPB._fetch_close_map = lambda symbol: dict(_TDXHY_CLOSE)
     AppPEPB.clear_cache()
     try:
-        d = AppPEPB.call_pepb("sh", "881388", "pe", "10Y")
+        d = AppPEPB.call_pepb("sh", "881130", "pe", "10Y")
     finally:
         AppPEPB._tdxhy_client = orig_client
         AppPEPB._fetch_close_map = orig_close
         AppPEPB.clear_cache()
 
-    _check(calls == [("CWServ.skef10_hy_hydw_gzsppm", ("01", "881388", "o"))],
+    _check(calls == [("CWServ.skef10_hy_hydw_gzsppm", ("01", "881130", "o"))],
            f"⑭b F10 行业估值请求参数不对: {calls}")
     _check(d["dates"] == ["2026/06/29", "2026/07/01", "2026/07/02"],
            f"⑭b 亏损期/无点位应被剔除: {d['dates']}")
@@ -1157,7 +1162,7 @@ def test_tdxhy_chain():
     AppPEPB.clear_cache()
     try:
         try:
-            AppPEPB.call_pepb("sh", "881388", "pe", "10Y")
+            AppPEPB.call_pepb("sh", "881130", "pe", "10Y")
         except DataFetchError as exc:
             _check("行业估值网关拒绝" in str(exc) and "ErrorCode=5" in str(exc),
                    f"⑭b 网关拒绝文案不对: {exc}")
@@ -1172,6 +1177,127 @@ def test_tdxhy_chain():
     _check("_TDXHY_ENTRY" in src and "CWServ.skef10_hy_hydw_gzsppm" in src
            and "_tdxhy_client" in src, "⑭b 通达信行业链接线缺失")
     print("[PASS] ⑭b 通达信 881 行业指数链路")
+
+
+# ── ⑭c 881 → 申万行业指数链路（打桩 HTTP/日线，不联网）──────────────────
+_SW_ROWS = [
+    # 服务端按日期降序给，_fetch_sw_series 必须翻成升序
+    {"swindexcode": "801951", "swindexname": "煤炭开采", "bargaindate": "2026-07-03T08:00:00+08:00", "pe": "16.0", "pb": "1.8"},
+    {"swindexcode": "801951", "swindexname": "煤炭开采", "bargaindate": "2026-07-02T08:00:00+08:00", "pe": "14.0", "pb": "1.6"},
+    {"swindexcode": "801951", "swindexname": "煤炭开采", "bargaindate": "2026-07-01T08:00:00+08:00", "pe": "-2.0", "pb": "1.5"},  # 亏损期 → 剔除
+    {"swindexcode": "801951", "swindexname": "煤炭开采", "bargaindate": "2026-06-30T08:00:00+08:00", "pe": "10.0", "pb": None},   # PB 缺失
+    {"swindexcode": "801951", "swindexname": "Imp_计算机", "bargaindate": "2016-12-28T08:00:00+08:00", "pe": "40.0", "pb": "5.0"},  # 旧版异行业 → 剔除
+    {"swindexcode": "801951", "swindexname": "煤炭开采", "bargaindate": "2026-06-29T08:00:00+08:00", "pe": "12.0", "pb": "1.4"},   # 无点位 → 剔除
+]
+_SW_CLOSE = {
+    "2026-06-30": 100.0,
+    "2026-07-01": 120.0,
+    "2026-07-02": 140.0,
+    "2026-07-03": 160.0,
+}
+
+
+def test_sw_chain():
+    """⑭c 881→申万行业指数：降序翻升序 / Imp_ 行剔除 / PE PB 双指标 / 口径字段。"""
+    calls = []
+
+    def fake_http(params):
+        calls.append(dict(params))
+        return {"code": "200", "data": {"count": len(_SW_ROWS),
+                                        "results": [dict(r) for r in _SW_ROWS]}}
+
+    orig_http = AppPEPB._sw_http_get
+    orig_close = AppPEPB._fetch_close_map
+    AppPEPB._sw_http_get = fake_http
+    AppPEPB._fetch_close_map = lambda symbol: dict(_SW_CLOSE)
+    AppPEPB.clear_cache()
+    try:
+        pe = AppPEPB.call_pepb("sh", "881002", "pe", "10Y")
+        pb = AppPEPB.call_pepb("sh", "881002", "pb", "10Y")
+    finally:
+        AppPEPB._sw_http_get = orig_http
+        AppPEPB._fetch_close_map = orig_close
+        AppPEPB.clear_cache()
+
+    _check(len(calls) == 2 and calls[0].get("swindexcode") == "801951"
+           and calls[0].get("index_type") == "二级行业" and calls[0].get("type") == "DAY"
+           and calls[0].get("page_size") == str(AppPEPB._SW_PAGE_SIZE),
+           f"⑭c 申万请求参数不对: {calls[:1]}")
+    _check(len(calls[0].get("start_date", "")) == 10
+           and calls[0].get("start_date", "") < calls[0].get("end_date", ""),
+           f"⑭c 日期区间应为 YYYY-MM-DD 且 start<end: {calls[0]}")
+
+    _check(pe["dates"] == ["2026/06/30", "2026/07/02", "2026/07/03"],
+           f"⑭c 降序未翻正 / 剔除不对（Imp_ 行、亏损、无点位）: {pe['dates']}")
+    _check(pe["close"] == [100.0, 140.0, 160.0], f"⑭c 881 点位不对: {pe['close']}")
+    _check(pe["value"] == [10.0, 14.0, 16.0], f"⑭c 申万 PE 序列不对: {pe['value']}")
+    _check(pe["denom"] == [10.0, 10.0, 10.0], f"⑭c 隐含分母应为 点位/PE: {pe['denom']}")
+    _check(pe["mults"] == [10.0, 12.0, 14.0, 16.0, 18.0], f"⑭c PE 分档不对: {pe['mults']}")
+    _check(pe["is_index"] is True and pe["source"] == "sw",
+           f"⑭c 标的类型/取数链标注不对: {pe['is_index']}/{pe['source']}")
+    _check(pe["pb_available"] is True, "⑭c 881→申万链必须标注 pb_available=True")
+    _check(pe["indicator"] == "PE(TTM)" and pe["pb_label"] == "PB(LF)",
+           f"⑭c 口径标签不对: {pe['indicator']}/{pe['pb_label']}")
+    s = pe["stats"]
+    _check(s["dropped"] == 2 and s["dropped_reason"] == "亏损/无估值",
+           f"⑭c PE 剔除计数/措辞不对: {s['dropped']}/{s['dropped_reason']}")
+    _check(pe["coverage"]["truncated"] is True, f"⑭c 3 天数据却判成满 10Y: {pe['coverage']}")
+
+    _check(pb["dates"] == ["2026/07/01", "2026/07/02", "2026/07/03"],
+           f"⑭c PB 缺失行应剔除: {pb['dates']}")
+    _check(pb["value"] == [1.5, 1.6, 1.8], f"⑭c 申万 PB 序列不对: {pb['value']}")
+    _check(pb["indicator"] == "PB(LF)" and pb["kind"] == "pb", "⑭c PB 口径标签不对")
+    _check(pb["denom"] == [80.0, 87.5, 88.888889],
+           f"⑭c PB 隐含分母应为 点位/PB: {pb['denom']}")
+
+    # 接口 code != 200 → 领域异常（不裸抛）
+    AppPEPB._sw_http_get = lambda params: {"code": "500", "message": "boom"}
+    AppPEPB.clear_cache()
+    try:
+        try:
+            AppPEPB.call_pepb("sh", "881002", "pe", "10Y")
+        except DataFetchError as exc:
+            _check("申万行业指数接口拒绝" in str(exc) and "boom" in str(exc),
+                   f"⑭c 接口拒绝文案不对: {exc}")
+        else:
+            _check(False, "⑭c 接口 code!=200 时没有抛错")
+    finally:
+        AppPEPB._sw_http_get = orig_http
+        AppPEPB.clear_cache()
+
+    # 映射表本体：只收 F1 ≥ 0.70，881002 → 801951，881130 不在表里
+    m = AppPEPB._load_sw_map()
+    _check(len(m) == 329, f"⑭c 映射表应加载 329 条（F1≥0.70）: {len(m)}")
+    _check(m.get("881002", {}).get("sw_code") == "801951"
+           and m["881002"]["level"] == 2, f"⑭c 881002 映射不对: {m.get('881002')}")
+    _check("881130" not in m, "⑭c 881130（F1<0.70）不应进映射表")
+    _check("881388" in m and m["881388"]["level"] == 3,
+           f"⑭c 881388 应映射到申万三级: {m.get('881388')}")
+
+    # 扫描门槛：881→申万链用 _SCAN_MIN_DAYS(250)，未映射 881 仍用 60
+    from datetime import date as _date, timedelta as _td
+    end = _date.today()
+    dates100 = [(end - _td(days=99 - i)).isoformat() for i in range(100)]
+    values100 = [10.0 + (i % 7) for i in range(100)]
+    closes100 = [100.0] * 100
+    denoms100 = [round(c / v, 6) for c, v in zip(closes100, values100)]
+    fake_series = (dates100, closes100, values100, denoms100, 0,
+                   (dates100[-1], values100[-1]), {"raw": 100, "no_close": 0, "non_pos": 0})
+    orig_sw_series = AppPEPB._sw_series
+    orig_tdxhy_series = AppPEPB._tdxhy_series
+    AppPEPB._sw_series = lambda code, kind, window: fake_series
+    AppPEPB._tdxhy_series = lambda code, window: fake_series
+    try:
+        lv_sw = AppPEPB.pepb_scan_levels("sh", "881002", "10Y")
+        lv_hy = AppPEPB.pepb_scan_levels("sh", "881130", "10Y")
+    finally:
+        AppPEPB._sw_series = orig_sw_series
+        AppPEPB._tdxhy_series = orig_tdxhy_series
+    _check(lv_sw.get("eligible") is False and "250" in lv_sw.get("reason", ""),
+           f"⑭c 881→申万链扫描门槛应为 250 天: {lv_sw}")
+    _check(lv_hy.get("eligible") is True,
+           f"⑭c 未映射 881 扫描门槛应为 60 天（100 点可参评）: {lv_hy}")
+    print("[PASS] ⑭c 881→申万行业指数链路")
 
 
 # ── ⑮ 数据不足窗口（个股与指数同一口径）──────────────────────────────
@@ -1631,7 +1757,8 @@ def main():
                test_reject_paths, test_caliber_pins,
                test_frontend_contract, test_route_registered,
                test_no_persistence, test_real_render, test_label_avoidance,
-               test_index_chain, test_tdxhy_chain, test_coverage_truncation,
+               test_index_chain, test_tdxhy_chain, test_sw_chain,
+               test_coverage_truncation,
                test_hk_chain, test_hk_missing_fields):
         fn()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
