@@ -519,8 +519,8 @@
                      第二低那条），即「白线最新值 ≤ D线最新值」—— PE 轴上等价（同一
                      交易日两者同比例）。它是**唯一不加载 K 线**的模式：扫描周期与
                      「最近N根」都没有意义，勾选后两者自动置灰（见 updateScanRecentDisabled）；
-                     来源也只剩自选股/成分股/全A股（板块指数2/3 是行业指数，无个股估值）。
-                     窗口恒为 10Y，判据与口径见 App/AppPEPB.py 的 pepb_scan_levels。 -->
+                     来源全部可用（板块指数2/3 是 881xxx 行业指数，后端走通达信 F10
+                     行业估值链，历史约半年；个股 10Y 档位见 App/AppPEPB.py 的 pepb_scan_levels）。 -->
                 <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="pepb" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">PE-Band</label>
                 <label style="cursor:pointer;"><input type="radio" name="scan-mode" value="bsp" onchange="updateScanRecentDisabled()" style="accent-color:#e94560;margin-right:4px;">买/卖点</label>
                 <!-- 回测扫描：对来源内每票跑一遍与页面「回测」按钮同一套内核，

@@ -6465,7 +6465,7 @@
             if (pepb) {
                 pepb.disabled = !av.pepb;
                 pepb.title = av.pepb
-                    ? (av.is_index ? "PE-Band（指数 · 日频，中证/上证/北证50 有官方 PE；官方无 PB）"
+                    ? (av.is_index ? "PE-Band（指数 · 日频，中证/上证/北证50 与 881 行业指数有官方 PE；官方无 PB）"
                                    : (market === "hk"
                                       ? "PE/PB Band（港股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"
                                       : "PE/PB Band（个股 · 日频，窗口 5Y / 10Y 可切，默认 10Y）"))
@@ -8728,10 +8728,10 @@
         // 均线分类扫描：按最新收盘价分类，与日期无关，输入框置灰；扫描来源可用
         // 回测扫描：整条加载序列参与回测，与"最近N根"无关，输入框置灰；
         //           扫描来源与扫描周期**都可用**（回测必须知道扫谁、按什么周期扫）
-        // PE-Band 扫描：判据只吃「PE 日频序列」（窗口恒 10Y、日频），与 K 线周期
-        //           和"最近N根"都无关 —— 两者**都置灰**（用户 2026-12-06 口径）；
-        //           来源只留自选股/成分股/全A股（板块指数2/3 是行业指数，没有个股
-        //           PE 序列，选中只会扫出一片"跳过"），故一并置灰并取消勾选。
+        // PE-Band 扫描：判据只吃「PE 日频序列」（个股 10Y / 881 行业指数约半年），
+        //           与 K 线周期和"最近N根"都无关 —— 两者**都置灰**（用户 2026-12-06
+        //           口径）；扫描来源全部可用：「板块指数2/3」是 881xxx 行业指数，
+        //           后端走通达信 F10 行业估值链（AppPEPB._tdxhy_series）同样能判。
         // 买卖点/放量/连涨/RSI 扫描：需要按最近N根K线过滤，输入框可用
         function updateScanRecentDisabled() {
             var row = document.getElementById("scan-recent-row");
@@ -8783,52 +8783,11 @@
                     srcSection.style.pointerEvents = "";
                 }
             }
-            // 进入/退出 PE-Band 的跃迁沿：采快照 / 按快照回勾。退出不回勾就是
-            //   把用户勾过的来源静默丢弃（切一次模式回来必须手动重勾）。
-            //   ⚠ 状态挂在**函数自身**（`updateScanRecentDisabled._pepbSrc`）而不是模块级
-            //   变量：有 3 个测试用 node 抽段**真执行**本函数（回测 / 连涨 / PE-Band），
-            //   抽段契约是「只认入参与 DOM/window」——模块级变量会让别的 harness 直接
-            //   ReferenceError（2026-12-06 门禁实测：未打补丁的 scan_backtest /
-            //   scan_lianzhang 两项变红）。RSI 只抽函数做静态正则、不执行，故不计入。
-            //   挂函数上则无需改任何 harness。
-            //   只在 非pepb → pepb 跃迁采一次：本函数在 init 与每次模式切换都会跑，
-            //   无条件快照会把已清成 false 的值写回快照，退出时永远恢复不出 true。
-            var snap = updateScanRecentDisabled._pepbSrc || null;
-            if (isPepb && snap === null) {
-                snap = {};
-                ["tdxhy2", "tdxhy3"].forEach(function (val) {
-                    var cb = document.querySelector('input[name="scan-source"][value="' + val + '"]');
-                    if (cb) { snap[val] = !!cb.checked; }
-                });
-                updateScanRecentDisabled._pepbSrc = snap;
-            }
-            if (!isPepb && snap !== null) {
-                ["tdxhy2", "tdxhy3"].forEach(function (val) {
-                    var cb = document.querySelector('input[name="scan-source"][value="' + val + '"]');
-                    if (cb && Object.prototype.hasOwnProperty.call(snap, val)) {
-                        cb.checked = !!snap[val];
-                    }
-                });
-                updateScanRecentDisabled._pepbSrc = null;
-            }
-
-            // PE-Band 模式单独灰化「板块指数2 / 板块指数3」（行业指数没有个股 PE 序列）。
-            //   只灰这两项而非整个来源区：自选股/成分股/全A股 三个来源正是本模式要的。
-            //   取消勾选是必须的 —— 只把 pointer-events 关掉的话，用户看不见却仍提交，
-            //   后端会把 881xxx 行业指数当个股去取估值，得回一片「跳过」。
-            ["tdxhy2", "tdxhy3"].forEach(function (val) {
-                var cb = document.querySelector('input[name="scan-source"][value="' + val + '"]');
-                if (!cb) return;
-                var label = cb.closest ? cb.closest("label") : null;
-                if (isPepb) {
-                    cb.checked = false;
-                    cb.disabled = true;
-                    if (label) { label.style.opacity = "0.35"; label.style.pointerEvents = "none"; }
-                } else {
-                    cb.disabled = false;
-                    if (label) { label.style.opacity = "1"; label.style.pointerEvents = ""; }
-                }
-            });
+            // PE-Band 不再灰化「板块指数2 / 板块指数3」：881xxx 行业指数已有官方
+            //   PE 链（通达信 F10 行业估值，见 AppPEPB._tdxhy_series），PE-Band 扫描
+            //   与面板都能出结果。其余来源照旧，无需在此改勾选/禁用态。
+            //   ⚠ 本函数被多个测试用 node 抽段**真执行**（只认入参与 DOM/window，
+            //   不认模块级变量）；新增逻辑保持只读写 DOM/入参，别引模块级状态。
         }
 
         window.updateScanRecentDisabled = updateScanRecentDisabled;
@@ -10394,7 +10353,7 @@
             return '<div class="scan-summary" style="font-size:10px;color:#7a8399;">'
                 + '判据：最新 PE ≤ D 线（五档带线倒数第二低）'
                 + ' · 同一交易日「股价 ≤ D线」与「PE ≤ D」等价'
-                + ' · 亏损期 / 数据过旧 / 不足 250 个交易日 不参评（计入跳过）'
+                + ' · 亏损期 / 数据过旧 / 不足 250 个交易日（881 行业指数 60）不参评（计入跳过）'
                 + ' · 标签年限 = 正 PE 样本跨度（亏损期不计，非上市年限）'
                 + ' · 跌幅标签 = 到 E 线（五档最低）还剩多少下跌空间</div>';
         }
@@ -10403,7 +10362,7 @@
             // 空结果同样给披露行（口径不该只在有票时才出现）—— 与放量/RSI 同约定。
             _paintScanFinal('PE 低于 D 线 <span class="scan-num">' + results.length + '</span> 只',
                 _pepbCaliberHtml(results), results, _renderPepbRows,
-                "未发现 PE 低于 D 线的个股", total, skipped, interrupted);
+                "未发现 PE 低于 D 线的标的（个股 / 行业指数）", total, skipped, interrupted);
         }
 
         // ── 回测扫描（backtest 模式）────────────────────────────────────
@@ -11400,7 +11359,7 @@
                 // 「有数据、只是这里不可用」，所以统一复位成 HTML 初值 ——
                 // 否则「港股个股 → 港股指数」会残留 PB(年报)（复审 P3-B）。
                 tb.textContent = "PB(MRQ)";
-                tb.title = "PB-Band 不可用：指数没有官方 PB 日频序列（中证指数公司只公开 PE，PB 仅当日快照）";
+                tb.title = "PB-Band 不可用：指数没有官方 PB 日频序列（中证指数公司只公开 PE，通达信 F10 行业估值只给 PB 当日快照）";
                 return;
             }
             // 成功态会被后端 `pb_label` 覆盖；这里管的是「加载中 / 加载失败」态
@@ -11702,6 +11661,10 @@
             // ── 底部口径注：图上的台阶/断点必须能追溯 ──
             if (note) {
                 var isHk = (data.source === "tdxhk");
+                // 通达信 881 行业指数（板块指数2/3）：PE 走 F10 行业估值（官方只保留
+                // 近约半年日频）、点位走 7709 日线（两源按日对齐），与中证指数的
+                // 「同源同日」不同 —— 图注必须分叉说明。
+                var isTdxhy = (data.source === "tdxhy");
                 // PB 的口径标签由后端下发（`pb_label`）：A 股 = PB(MRQ)、港股 =
                 // PB(年报)（分母是年报净资产，实测腾讯只在 3~4 月跳一次）。
                 // 切换签跟着改，免得「港股看 PB、标签却写着 MRQ」；PB 签文案的
@@ -11725,13 +11688,16 @@
                 //   港股的 PB 分母是**年报**净资产，既不套 Wind 也不写 MRQ。
                 var caliber = isPe
                     ? (isHk ? "分母 = 滚动 12 个月净利润（TTM），非盈利预测"
-                            : "Wind 财务匹配规则 = TTM，非盈利预测")
+                            : (isTdxhy ? "分母 = 行业成分股滚动 12 个月净利润合计（总市值加权），非盈利预测"
+                                       : "Wind 财务匹配规则 = TTM，非盈利预测"))
                     : (isHk ? "分母 = 最新年报每股净资产，非盈利预测"
                             : "分母 = 最新报告期净资产 MRQ，非盈利预测");
                 var idx = (data.is_index === true);
                 // 指数与个股只在「分子分母从哪来」上不同 —— 图注也必须分叉：
-                // 指数用官方点位（与官方 PE 同源同日），且**没有**报告期台阶。
-                var priceLabel = idx ? "价格 = 官方点位"
+                // 中证指数用官方点位（与官方 PE 同源同日），通达信行业指数用
+                // 行业指数点位（与 F10 行业 PE 两源按日对齐）；两者都**没有**台阶。
+                var priceLabel = idx ? (isTdxhy ? "价格 = 通达信行业指数点位"
+                                                : "价格 = 官方点位")
                                      : (isHk ? "价格 = 港股不复权收盘" : "价格 = 不复权收盘");
                 // 数据不足窗口：按全部显示，但必须写明「请求多久 / 实际多久」，
                 // 否则用户会以为图上就是满 10 年（次新股 688981 只有 6.4 年、
@@ -11748,7 +11714,9 @@
                     + "（" + caliber + "）· " + span
                     + " · " + priceLabel
                     + " · 带线 = 隐含" + denomLabel + "(" + fmtV(stats.current_denom) + ") × 5 档倍数（区间最低起、以区间中位数为中线、五档等距）"
-                    + (idx ? " · 指数 PE = 中证指数公司官方加权滚动市盈率（点位与估值同源同日）"
+                    + (idx ? (isTdxhy
+                                  ? " · 指数 PE = 通达信 F10 行业估值（总市值加权滚动市盈率；官方仅保留近约半年日频，点位与 PE 按交易日对齐）"
+                                  : " · 指数 PE = 中证指数公司官方加权滚动市盈率（点位与估值同源同日）")
                            : (isHk ? " · 台阶来自数据源按报告期切换分母（未平滑）"
                                    : " · 台阶来自报告期期末切换分母（数据源口径，非披露日；未平滑）"));
                 // 剔除项单独渲染成红色：它是「图上为什么有个洞」的唯一解释，

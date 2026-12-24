@@ -15,8 +15,13 @@ App/AppPEPB.py —— PE/PB Band 功能域（A 股个股 + 港股个股 + 中证
   - **指数**（中证/上证/北证50 族）：估值与点位都走中证指数公司官网
     `perf/index-perf`（同源同日，无需对齐）；**只有 PE（官方滚动市盈率）**，
     无 PB 日频 —— 指数版的 PB 签在面板里置灰、后端也直接拒绝（见 `call_pepb`）。
-    深证系（sz 399xxx）与通达信板块指数（sh 88xxxx/99xxxx）无源，按族拒绝
-    （见 `_index_pe_source`）。
+    深证系（sz 399xxx）无源，按族拒绝（见 `_index_pe_source`）。
+  - **通达信行业指数**（sh 881xxx，即扫描来源「板块指数2/3」）：PE 走 eltdx
+    7615 F10 行业估值（page2 网关 ``CWServ.skef10_hy_hydw_gzsppm``，01 表）、
+    点位走 eltdx 7709 日线（sh881xxx），两源按日期对齐。**官方只保留最近约
+    122 个交易日（约半年）** 的行业 PE 日频，窗口参数拉不长；PB 只有当日快照
+    （02 表）没有日频历史 ⇒ 与中证系指数同口径：只有 PE，PB 签置灰、后端拒绝。
+    其余 88xxxx（880/882/886/99 等）无源，仍按族拒绝。
 
 A 股个股数据源（在线，无本地兜底）：
   - 估值序列：eltdx 7615 F10（TQLEX，HTTP POST），Entry ``HQServ.hq_nlp_gpsj``、
@@ -261,6 +266,18 @@ _INDEX_HEADERS = {
     "Referer": "https://www.csindex.com.cn/",
 }
 
+# 通达信行业指数（881xxx，板块指数2/3）：F10 行业估值（page2 网关）的「估值水平
+# 排名」表。实测 Params ["01", 881代码, "o"]：
+#   result_sets[1] = 该行业 PE 日频（T001 代码 / T002 名称 / T003 日期 /
+#   T004 市盈率，升序），**固定只有最近 122 个交易日（约半年）**，第三参换窗口
+#   取值被服务端忽略、加第四参报 -1005；result_sets[0] 为空。
+# PB 只在 02 表的行业行里给当日快照（T007），没有日频历史 ⇒ 881 指数只有 PE。
+# 口径：官方行业 PE = 成分股总市值加权滚动市盈率（实测与「Σ总市值 / Σ(总市值/PE)」
+# 重建值在 6 天窗口误差 < 0.2%），行业整体亏损时 T004 为负（进剔除账）。
+_TDXHY_PREFIX = "881"
+_TDXHY_ENTRY = "CWServ.skef10_hy_hydw_gzsppm"
+_TDXHY_PE_KIND = "01"
+
 # 指标 → eltdx indicator 参数；同时也是对外 kind 的白名单
 _KIND_TO_INDICATOR = {"pe": "0", "pb": "1"}
 _KIND_LABEL = {"pe": "PE(TTM)", "pb": "PB(MRQ)"}
@@ -288,6 +305,10 @@ _SCAN_STALE_DAYS = 20
 # 「≤ D 线」。250 ≈ 一个交易年，够撑起一条能读的通道（面板本身不设此下限 ——
 # 单看一只票时用户自己看得见起点，扫描是批量下结论，必须设门槛）。
 _SCAN_MIN_DAYS = 250
+# 行业指数（881xxx）的有效点数下限：官方 F10 行业 PE 只保留约 122 个交易日
+# （约半年），沿用 250 会让全部 881 永远「历史不足」；60 ≈ 一个季度，低于它
+# min/median 撑不起五档通道（与个股 250 同一个理由，只是数据源上限更短）。
+_SCAN_INDEX_MIN_DAYS = 60
 
 # 带线条数（价格线之外）：5 档 = 最低 / 下中 / 中位 / 上中 / 顶（五档等距）
 _BAND_COUNT = 5
@@ -691,6 +712,18 @@ def _hk_client():
     return F10Client(timeout=_F10_TIMEOUT_SEC, mg_hk_base_url=_hk_base_url_v4())
 
 
+def _tdxhy_client():
+    """通达信行业 F10 客户端（page2 网关，IPv4 直连；一个标的仅一次请求，每次新建）。
+
+    与 `_hk_client` 同一个网关（``CWServ.skef10_hy_*`` 前缀命中 eltdx 的
+    ``_MG_HK_ENTRY_PREFIXES``，走 ``mg_hk_base_url``），但单独成函数：港股链的
+    测试会打桩 `_hk_client`，两条链不互相劫持。
+    """
+    from eltdx.f10.client import F10Client
+
+    return F10Client(timeout=_F10_TIMEOUT_SEC, mg_hk_base_url=_hk_base_url_v4())
+
+
 def _wire_float(raw) -> float:
     """网关字段 → float；**缺失 / 非数值 / 非有限值统一折成 NaN**，不在这里丢行。
 
@@ -788,28 +821,140 @@ def _fetch_hk_series(code5: str, kind: str, window: str):
     return series
 
 
+def _fetch_tdxhy_pe_series(code6: str, window: str):
+    """通达信 881 行业指数 → F10 行业估值 PE 日频 ``[(YYYY-MM-DD, pe), ...]``（升序）。
+
+    一次请求取全（服务端已给 122 行，不翻页）；``02`` 表只有当日快照、没有日频
+    历史，故 PB 不走这条链。负值（行业整体亏损）**不在这里丢**：交给 `_join_series`
+    计进 ``non_pos``，扫描还要用 ``raw_series[-1]`` 判「最新一条是不是亏损期」。
+    传输层异常在这里收敛成 `DataFetchError`（与 `_hk_series` 同一手法）。
+    """
+    try:
+        client = _tdxhy_client()
+    except (ImportError, AttributeError, TypeError) as exc:
+        raise DataFetchError(
+            f"当前 eltdx 版本不支持通达信行业估值（{type(exc).__name__}: {exc}）："
+            f"{_ELTDX_HK_HINT}") from exc
+    resp = None
+    last = None
+    for attempt in range(1 + _VALUATION_RETRIES):
+        try:
+            resp = client.params(_TDXHY_ENTRY, _TDXHY_PE_KIND, code6, "o")
+        except Exception as exc:            # noqa: BLE001 —— 只收敛传输层
+            if attempt >= _VALUATION_RETRIES or not _is_retryable_transport(exc):
+                err = _as_fetch_error(exc, "通达信行业估值网关", _F10_TIMEOUT_SEC,
+                                      _VALUATION_RETRIES)
+                if err is not None:
+                    raise err from exc
+                raise
+            last = exc
+            time.sleep(_VALUATION_RETRY_BACKOFF_SEC)
+            continue
+        if attempt:
+            log.info("[PE/PB Band] 行业 %s 重试 %d 次后取到（首次: %s）",
+                     code6, attempt, last)
+        break
+    if resp is None:                        # pragma: no cover —— 循环必 break/raise
+        raise last
+    if getattr(resp, "error_code", 0):
+        raise DataFetchError(
+            f"通达信行业估值网关拒绝（{code6}，ErrorCode={resp.error_code}）——"
+            f"该行业没有 PE 日频序列")
+    tables = list(getattr(resp, "result_sets", ()) or ())
+    rows = list(getattr(tables[1], "rows", ()) or ()) if len(tables) > 1 else []
+    parsed = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        date_iso = _norm_date(row.get("T003"))
+        if len(date_iso) != 10:
+            continue
+        try:
+            value = float(row.get("T004"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        parsed.append((date_iso, value))
+    dedup = {}
+    for date_iso, value in parsed:
+        dedup[date_iso] = value
+    series = sorted(dedup.items())
+    if not series:
+        raise DataFetchError(
+            f"{code6} 没有通达信行业 PE 日频序列（F10 行业估值返回 {len(rows)} 行、"
+            f"无可用 T004）")
+    return series
+
+
+def _tdxhy_series(code: str, window: str):
+    """通达信 881 行业指数：行业 PE + 7709 指数点位对齐 → 与 `_stock_series` 同形 7 元组。
+
+    面板（`_build_tdxhy_payload`）与扫描（`pepb_scan_levels`）共用这一份对齐：
+    ``denom = 点位 / PE`` 即「点位里的每单位盈利」，与中证指数链同构。剔除仍走
+    `_join_series` 两格（缺点位 / PE ≤ 0），``drop_info`` 口径与个股链一致。
+    """
+    symbol = "sh" + code
+    try:
+        raw_series = _fetch_tdxhy_pe_series(code, window)
+    except Exception as exc:  # noqa: BLE001
+        err = _as_fetch_error(exc, "通达信行业估值网关", _F10_TIMEOUT_SEC,
+                              _VALUATION_RETRIES)
+        if err is None:
+            raise
+        raise err from exc
+    try:
+        close_map = _fetch_close_map(symbol)
+    except Exception as exc:  # noqa: BLE001
+        err = _as_fetch_error(exc, "行情网关", _BARS_TIMEOUT_SEC)
+        if err is None:
+            raise
+        raise err from exc
+
+    dates, closes, values, denoms, n_no_close, n_non_pos = _join_series(
+        raw_series, close_map)
+    drop_info = {"raw": len(raw_series), "no_close": n_no_close,
+                 "non_pos": n_non_pos}
+    return (dates, closes, values, denoms, n_no_close + n_non_pos,
+            raw_series[-1], drop_info)
+
+
+def _is_tdxhy_index(market: str, code: str) -> bool:
+    """是否通达信研究行业指数（sh 881xxx，即「板块指数2/3」的取数范围）。
+
+    族级判定，只看市场+代码段：881xxx 是通达信研究行业（一/二/三级），F10 行业
+    估值有官方 PE 日频；同段的 880/882/886/99xxxx 不是研究行业，仍按无源拒绝。
+    """
+    return (market == "sh" and len(code) == 6 and code.isdigit()
+            and code.startswith(_TDXHY_PREFIX))
+
+
 def _index_pe_source(market: str, code: str):
     """A 股指数 → 官方 PE 日频可不可得（**族级判定，先于取数**）。
 
-    返回 ``(source, reason)``：可得时 ``("csindex", None)``，否则 ``(None, 原因)``。
-    用族级判定而不是「发一次请求看 data 是否为空」的原因：深证系与板块族本来就
-    **没有**公开接口，先发请求会把「这一族没有源」误报成「取数失败」，还会让
-    拒绝路径依赖网络（离线 / 单测直接挂），错误文案也说不到点子上。
+    返回 ``(source, reason)``：可得时 ``("csindex", None)`` 或
+    ``("tdxhy", None)``，否则 ``(None, 原因)``。
+    用族级判定而不是「发一次请求看 data 是否为空」的原因：深证系与 880/882/886
+    等板块族本来就**没有**公开接口，先发请求会把「这一族没有源」误报成「取数
+    失败」，还会让拒绝路径依赖网络（离线 / 单测直接挂），错误文案也说不到点子上。
 
     - 可得：``sh 000xxx``（上证综指/上证50/上证180/科创50，以及沪深300/中证500/
       中证1000/中证全指等在中证代码段里的指数）、``ds 9xxxxx``（中证扩展指数，
       如 932000 中证2000 在软件里是 ds932000）、``bj 899xxx``（北证50）。
+    - 可得（另一条链）：``sh 881xxx``（通达信研究行业指数，F10 行业 PE 约半年）。
     - 不可得：``sz 399xxx``（深证成指/创业板指/国证2000/国证A指）—— 实测
       ``perf/index-perf`` 对 399001/399006/399303/399317 一律返回 ``data:[]``，
-      国证官网指数页无估值 tab；``sh 88xxxx / 99xxxx``（通达信自建板块指数）
-      同样无源。
+      国证官网指数页无估值 tab；``sh 88xxxx`` 中除 881xxx 外的板块指数（880/882/
+      886 等）与 ``sh 99xxxx`` 同样无源。
     """
     if market == "sh":
         if code.startswith("000"):
             return "csindex", None
+        if _is_tdxhy_index(market, code):
+            return "tdxhy", None
         return None, (
-            f"{code} 是通达信自建板块指数（88xxxx/99xxxx），没有公开的 PE 日频序列；"
-            "中证指数公司只对 sh 000xxx 段（上证/中证系列）提供")
+            f"{code} 是通达信板块指数（非 881xxx 研究行业指数），没有公开的 PE 日频序列："
+            "通达信 F10 行业估值只覆盖 881xxx 行业指数，中证指数公司只对 sh 000xxx 段提供")
     if market in ("ds", "bj"):
         return "csindex", None
     if market == "sz":
@@ -1217,6 +1362,23 @@ def _build_index_payload(market: str, code: str, kind: str, window: str):
                      f"（剔除 {dropped} 行无估值数据）"))
 
 
+def _build_tdxhy_payload(market: str, code: str, kind: str, window: str):
+    """通达信 881 行业指数：F10 行业 PE + 7709 指数点位对齐 + 反算隐含分母 + 算统计。
+
+    与中证指数的差别只在取数（两源按日对齐，不是同源同日）与数据长度：F10 行业
+    PE 官方只保留近约 122 个交易日，请求任何窗口都只有这半年，``coverage`` 会照实
+    标 ``truncated=True``；PB 无日频历史，调用前已被 `call_pepb` 拒绝。
+    """
+    dates, closes, values, denoms, dropped, _raw, drop_info = _tdxhy_series(
+        code, window)
+    empty_error = (f"{code} 在 {window} 窗口内没有可用的通达信行业 PE 序列"
+                   f"（剔除 {dropped} 天无点位/非正值 PE）")
+    return _finish_payload(
+        market, code, kind, window, dates, closes, values, denoms, dropped,
+        is_index=True, source="tdxhy", dropped_reason="亏损/无估值",
+        empty_error=empty_error)
+
+
 def _cache_get(key):
     hit = _CACHE.get(key)
     if not hit:
@@ -1251,13 +1413,16 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
     """PE/PB Band 数据（同步入口，REST 路由经 run_in_threadpool 调用）。
 
     - market/code 来自页面标的（``meta.market`` / ``meta.symbol``）。是不是指数由
-      `App.AppUtils.is_index`（页面级 SSOT）判定，这里**按判定结果走三条链**：
+      `App.AppUtils.is_index`（页面级 SSOT）判定，这里**按判定结果走四条链**：
       A 股个股 → eltdx（PE 与 PB 都有日频）；港股个股 → F10 港股 band 入口
-      （PE 与 PB 都有 10Y 日频）；指数 → 中证官网（**只有 PE**）。
+      （PE 与 PB 都有 10Y 日频）；指数 → 中证官网（只有 PE）；通达信 881xxx
+      行业指数 → F10 行业估值 + 7709 点位（**只有 PE，约半年**，见
+      `_build_tdxhy_payload`）。
     - 三道拒绝都在**取数之前**，所以都零网络开销、离线也报得准：
       ① 市场不在白名单（A 股个股沪深京 + 港股个股；指数只认 A 股指数）；
-      ② 族群本身无源（sz 399xxx / sh 88xxxx/99xxxx，见 `_index_pe_source`）；
-      ③ kind='pb' 撞上指数（官方无 PB 日频）。
+      ② 族群本身无源（sz 399xxx / sh 88xxxx 中非 881xxx / 99xxxx，见
+      `_index_pe_source`）；
+      ③ kind='pb' 撞上指数（指数无 PB 日频）。
     - kind: 'pe' / 'pb'
     - window: 1Y / 3Y / 5Y / 10Y（默认 10Y，接口上限）。数据不足窗口时按数据起点起
       **全部显示**，`coverage.truncated` 标注截短，前端图注照实写。
@@ -1302,14 +1467,15 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
         if len(code) != 6 or not code.isdigit():
             raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
 
+    source = None
     if is_idx:
         source, why = _index_pe_source(market, code)
         if source is None:
             raise DataFetchError(why)
         if kind == "pb":
             raise DataFetchError(
-                "指数不支持 PB-Band：中证指数公司只公开 PE（滚动市盈率）日频序列，"
-                "PB 只有当日快照，画不出历史通道")
+                "指数不支持 PB-Band：指数只有 PE 日频序列（中证指数公司 / 通达信 "
+                "F10 行业估值都不提供 PB 日频历史），PB 只有当日快照，画不出历史通道")
 
     key = (market, code, kind, window)
     cached = _cache_get(key)
@@ -1319,7 +1485,8 @@ def call_pepb(market: str, code: str, kind: str = "pe", window: str = _WINDOW):
 
     t0 = time.time()
     if is_idx:
-        builder = _build_index_payload
+        builder = (_build_tdxhy_payload if source == "tdxhy"
+                   else _build_index_payload)
     elif market in _HK_MARKETS:
         builder = _build_hk_payload
     else:
@@ -1392,6 +1559,12 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
         债券，见 `AppUtils.is_stock`）。非个股额外带 ``"non_stock": True``，让
         调用方把它和前三类区分开 —— 它不是「这只票判不了」，而是「这只标的
         本来就不该扫进来」，日志文案也不同（不写「取数失败」，以免读成数据故障）。
+
+        **通达信 881 行业指数例外**：它也是「指数」（`is_stock` 为假），但扫描来源
+        「板块指数2/3」就是它 —— 走 `_tdxhy_series`（与面板 `_build_tdxhy_payload`
+        同一条链、同一个 `_band_mults`），不按非个股拒绝；有效点数下限改用
+        `_SCAN_INDEX_MIN_DAYS`（官方 F10 行业 PE 只保留约 122 个交易日）。其余
+        指数 / 基金 / 债券（如 sh880008、ETF、可转债）仍按非个股跳过。
     """
     from App.AppUtils import is_stock
 
@@ -1411,16 +1584,24 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
             f"（扫描只覆盖 A 股个股：沪深京；港股可在面板查看，不参与批量扫描）")
     if len(code) != 6 or not code.isdigit():
         raise DataFetchError(f"代码格式非法: {code}（需要 6 位数字）")
-    if not is_stock(market, code):
+    is_tdxhy = _is_tdxhy_index(market, code)
+    if not is_stock(market, code) and not is_tdxhy:
         # 指数 / ETF / 可转债混进扫描来源时**不参评**，而不是报错：它们没有
         # 「每股盈利」口径，走取数只会拿到「估值序列为空」—— 日志读起来像数据
         # 故障。调用方据 ``non_stock`` 打一行「非个股」并计入跳过（不算异常）。
+        # 881 行业指数例外（来源「板块指数2/3」就是它），走下面的 `_tdxhy_series`。
         return {"ok": True, "eligible": False, "hit": False, "non_stock": True,
                 "reason": "非个股（指数 / 基金 / 债券）"}
 
     symbol = market + code
-    dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
-        _stock_series(code, symbol, "pe", window)
+    if is_tdxhy:
+        dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
+            _tdxhy_series(code, window)
+        min_days = _SCAN_INDEX_MIN_DAYS
+    else:
+        dates, _closes, values, _denoms, dropped, (raw_date, raw_pe), drop_info = \
+            _stock_series(code, symbol, "pe", window)
+        min_days = _SCAN_MIN_DAYS
 
     # ① 亏损期：看**原始序列最后一条**（不是过滤后的 values[-1] —— 那是上一个
     #    正值日，可能已是几年前）。PE ≤ 0 时「最新股价 ≤ D 线」无从定义。
@@ -1443,10 +1624,12 @@ def pepb_scan_levels(market: str, code: str, window: str = _WINDOW):
                 "end_date": end_date.strftime("%Y/%m/%d")}
 
     # ③ 历史不足：min≈median 时五档几乎重合，任何票都会「≤ D 线」。见
-    #    `_SCAN_MIN_DAYS`（面板不设此门槛 —— 单看一只票时用户看得见起点）。
-    if len(values) < _SCAN_MIN_DAYS:
+    #    `_SCAN_MIN_DAYS`（个股 250；881 行业指数用 `_SCAN_INDEX_MIN_DAYS`=60，
+    #    因为官方行业 PE 只保留约 122 个交易日；面板不设此门槛 —— 单看一只时
+    #    用户自己看得见起点）。
+    if len(values) < min_days:
         return {"ok": True, "eligible": False, "hit": False,
-                "reason": f"历史不足（{len(values)} 个交易日 < {_SCAN_MIN_DAYS}）",
+                "reason": f"历史不足（{len(values)} 个交易日 < {min_days}）",
                 "end_date": end_date.strftime("%Y/%m/%d")}
 
     mults = _band_mults(values)          # 与面板同一个分档函数

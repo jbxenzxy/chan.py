@@ -227,6 +227,7 @@ def test_reject_paths():
         (("sz", "399001", "pe", "10Y"), "深证成指（深证系）无源必须拒绝"),
         (("sz", "399006", "pe", "10Y"), "创业板指（国证系）无源必须拒绝"),
         (("sh", "880301", "pe", "10Y"), "通达信板块指数无源必须拒绝"),
+        (("sh", "881388", "pb", "10Y"), "881 行业指数要 PB 必须拒绝（F10 只有当日快照）"),
         (("sh", "000300", "pb", "10Y"), "指数要 PB 必须拒绝（官方无 PB 日频）"),
         (("bj", "899050", "pb", "10Y"), "北证50 要 PB 必须拒绝"),
         (("hk", "HSI", "pe", "10Y"), "港股指数必须拒绝（无估值源）"),
@@ -357,6 +358,9 @@ def test_frontend_contract():
     _check("_PEPB_BAND_COLORS" in js, "⑨ 带线配色表缺失")
     for token in ("_pepbKindEnabled", "setPepbPbEnabled", "pepbApplyKind"):
         _check(token in js, f"⑨ 指数 PB 置灰链路缺少 {token}")
+    _check('data.source === "tdxhy"' in js and "通达信 F10 行业估值" in js
+           and "通达信行业指数点位" in js,
+           "⑨ 881 行业指数（source=tdxhy）图注分支缺失")
     _check(".pepb-tab:disabled" in css,
            "⑨ 灰化签需要 CSS 规则（disabled 要看得出来不可点）")
 
@@ -1024,6 +1028,9 @@ def test_index_chain():
     for market, code in (("sz", "399001"), ("sz", "399317"), ("sh", "880301")):
         src, why = AppPEPB._index_pe_source(market, code)
         _check(src is None and why, f"⑭ {market}{code} 应判为无源: {(src, why)}")
+    # 881xxx（板块指数2/3 的行业指数）走通达信 F10 行业 PE 链
+    src, why = AppPEPB._index_pe_source("sh", "881388")
+    _check(src == "tdxhy" and why is None, f"⑭ sh881388 应判为 tdxhy 源: {(src, why)}")
 
     # ② 全链路（打桩 HTTP）
     calls = []
@@ -1069,6 +1076,102 @@ def test_index_chain():
     _check(d["coverage"]["truncated"] is True,
            f"⑭ 只有 3 天数据却判成满 10Y: {d['coverage']}")
     print("[PASS] ⑭ 指数链路")
+
+
+# ── ⑭b 通达信 881 行业指数链路（打桩 F10/日线，不联网）──────────────
+_TDXHY_ROWS = [
+    {"T001": "881388", "T002": "股份制银行", "T003": "2026-06-29", "T004": 10.0},
+    {"T001": "881388", "T002": "股份制银行", "T003": "2026-06-30", "T004": -2.0},  # 行业亏损 → 剔除
+    {"T001": "881388", "T002": "股份制银行", "T003": "2026-07-01", "T004": 12.0},
+    {"T001": "881388", "T002": "股份制银行", "T003": "2026-07-02", "T004": 14.0},
+    {"T001": "881388", "T002": "股份制银行", "T003": "2026-07-03", "T004": 16.0},  # 无点位 → 剔除
+]
+_TDXHY_CLOSE = {
+    "2026-06-29": 100.0,
+    "2026-06-30": 100.0,
+    "2026-07-01": 120.0,
+    "2026-07-02": 140.0,
+}
+
+
+def test_tdxhy_chain():
+    """⑭b sh881xxx（板块指数2/3）：F10 行业 PE + 日线点位对齐、剔除、口径字段。"""
+    calls = []
+
+    class _RS:
+        def __init__(self, rows):
+            self.rows = tuple(dict(r) for r in rows)
+
+    class _Resp:
+        def __init__(self, rows, err=0):
+            self.error_code = err
+            self.result_sets = (_RS([]), _RS(rows))
+
+    class _Client:
+        def params(self, entry, *params):
+            calls.append((entry, params))
+            return _Resp(_TDXHY_ROWS)
+
+    class _ErrClient:
+        def params(self, entry, *params):
+            return _Resp([], err=5)
+
+    orig_client = AppPEPB._tdxhy_client
+    orig_close = AppPEPB._fetch_close_map
+    AppPEPB._tdxhy_client = lambda: _Client()
+    AppPEPB._fetch_close_map = lambda symbol: dict(_TDXHY_CLOSE)
+    AppPEPB.clear_cache()
+    try:
+        d = AppPEPB.call_pepb("sh", "881388", "pe", "10Y")
+    finally:
+        AppPEPB._tdxhy_client = orig_client
+        AppPEPB._fetch_close_map = orig_close
+        AppPEPB.clear_cache()
+
+    _check(calls == [("CWServ.skef10_hy_hydw_gzsppm", ("01", "881388", "o"))],
+           f"⑭b F10 行业估值请求参数不对: {calls}")
+    _check(d["dates"] == ["2026/06/29", "2026/07/01", "2026/07/02"],
+           f"⑭b 亏损期/无点位应被剔除: {d['dates']}")
+    _check(d["close"] == [100.0, 120.0, 140.0],
+           f"⑭b 指数点位序列不对: {d['close']}")
+    _check(d["value"] == [10.0, 12.0, 14.0],
+           f"⑭b 行业 PE 序列不对: {d['value']}")
+    _check(d["denom"] == [10.0, 10.0, 10.0],
+           f"⑭b 隐含分母应为 点位/PE: {d['denom']}")
+    _check(d["mults"] == [10.0, 11.0, 12.0, 13.0, 14.0],
+           f"⑭b 行业指数分档不对: {d['mults']}")
+    _check(d["is_index"] is True and d["source"] == "tdxhy",
+           f"⑭b 标的类型/取数链标注不对: {d['is_index']}/{d['source']}")
+    _check(d["pb_available"] is False, "⑭b 881 行业指数必须标注 pb_available=False")
+    _check(d["indicator"] == "PE(TTM)", f"⑭b 指标标签应为 PE(TTM): {d['indicator']}")
+    s = d["stats"]
+    _check(s["dropped"] == 2 and s["dropped_reason"] == "亏损/无估值",
+           f"⑭b 剔除计数/措辞不对: {s['dropped']}/{s['dropped_reason']}")
+    _check(d["coverage"]["truncated"] is True,
+           f"⑭b 半年数据却判成满 10Y: {d['coverage']}")
+    _check(0 < d["coverage"]["actual_years"] < 0.1,
+           f"⑭b actual_years 算错: {d['coverage']}")
+
+    # 网关 ErrorCode != 0 → 领域异常（不裸抛）
+    AppPEPB._tdxhy_client = lambda: _ErrClient()
+    AppPEPB.clear_cache()
+    try:
+        try:
+            AppPEPB.call_pepb("sh", "881388", "pe", "10Y")
+        except DataFetchError as exc:
+            _check("行业估值网关拒绝" in str(exc) and "ErrorCode=5" in str(exc),
+                   f"⑭b 网关拒绝文案不对: {exc}")
+        else:
+            _check(False, "⑭b 网关 ErrorCode != 0 时没有抛错")
+    finally:
+        AppPEPB._tdxhy_client = orig_client
+        AppPEPB.clear_cache()
+
+    # 源码级：入口/前缀常量单一来源
+    src = io.open(os.path.join(REPO_ROOT, "App", "AppPEPB.py"), encoding="utf-8").read()
+    _check("_TDXHY_ENTRY" in src and "CWServ.skef10_hy_hydw_gzsppm" in src
+           and "_tdxhy_client" in src, "⑭b 通达信行业链接线缺失")
+    print("[PASS] ⑭b 通达信 881 行业指数链路")
 
 
 # ── ⑮ 数据不足窗口（个股与指数同一口径）──────────────────────────────
@@ -1528,8 +1631,8 @@ def main():
                test_reject_paths, test_caliber_pins,
                test_frontend_contract, test_route_registered,
                test_no_persistence, test_real_render, test_label_avoidance,
-               test_index_chain, test_coverage_truncation, test_hk_chain,
-               test_hk_missing_fields):
+               test_index_chain, test_tdxhy_chain, test_coverage_truncation,
+               test_hk_chain, test_hk_missing_fields):
         fn()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:

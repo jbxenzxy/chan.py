@@ -244,6 +244,16 @@ def part1():
     check("①j3 非个股**不进**跳过明细（全 A 股里指数/ETF 上千只，逐条会把真异常淹掉）",
           skips_ns == [], skips_ns)
 
+    # ── 881 行业指数（板块指数2/3）：源码前缀 "1" 映射到 sh，按正常命中行出结果 ──
+    _LV_CURRENT[0] = _lv()
+    row_hy, calls_hy = _run_pepb("881388", prefix="1")
+    check("①j4 881 行业指数 → 市场 sh、判定函数收到 ('sh','881388','10Y')、"
+          "命中行 code=sh881388 且不是跳过",
+          calls_hy == [("sh", "881388", "10Y")]
+          and row_hy.get("code") == "sh881388"
+          and row_hy.get("is_pepb") is True and not row_hy.get("skipped")
+          and "non_stock" not in row_hy, (calls_hy, row_hy))
+
     # ── 港股 / 期货代码：按不参评处理，不走估值链 ──
     _LV_CURRENT[0] = _lv()
     row_hk, calls_hk = _run_pepb("00700", prefix="hk")
@@ -551,10 +561,51 @@ def part2():
                        ("sz", "159915"), ("bj", "899050"))),
           "个股与非个股判定见 AppUtils.is_stock")
 
+    # ── 881 行业指数（板块指数2/3）：走通达信 F10 行业 PE 链，不按非个股跳过 ──
+    orig_hy = AppPEPB._fetch_tdxhy_pe_series
+    orig_close_hy = AppPEPB._fetch_close_map
+
+    def _run_hy(series, close_map):
+        AppPEPB._fetch_tdxhy_pe_series = lambda code6, window: list(series)
+        AppPEPB._fetch_close_map = lambda symbol: dict(close_map)
+        try:
+            return AppPEPB.pepb_scan_levels("sh", "881388", "10Y")
+        finally:
+            AppPEPB._fetch_tdxhy_pe_series = orig_hy
+            AppPEPB._fetch_close_map = orig_close_hy
+
+    s_hy, cm_hy = _series(23.75, n_days=122)
+    lv_hy = _run_hy(s_hy, cm_hy)
+    check("②k4 881 行业指数不按非个股跳过：走 _tdxhy_series、与个股同一个分档函数"
+          "（122 点、D=mults[1]=23.75、PE==D 命中）",
+          lv_hy.get("ok") is True and lv_hy.get("eligible") is True
+          and "non_stock" not in lv_hy and lv_hy.get("hit") is True
+          and lv_hy.get("days") == 122 and lv_hy.get("d_pe") == 23.75
+          and lv_hy.get("mults") == [20.0, 23.75, 27.5, 31.25, 35.0], lv_hy)
+    check("②k4b 881 的 years 按真实日期算、正 PE 样本跨度（约 4 个月，不是虚报 10 年）",
+          lv_hy.get("years", 99) < 1.0
+          and lv_hy.get("end_date") == date.fromisoformat(s_hy[-1][0]).strftime("%Y/%m/%d"),
+          (lv_hy.get("years"), lv_hy.get("end_date")))
+
+    s_hy_short, cm_hy_short = _series(23.0, n_days=59)
+    lv_hy_short = _run_hy(s_hy_short, cm_hy_short)
+    check("②k5 881 有效点数 < 60（下端门槛）⇒ 历史不足不参评，reason 带条数与门槛",
+          lv_hy_short.get("eligible") is False
+          and "历史不足" in lv_hy_short.get("reason", "")
+          and "59" in lv_hy_short.get("reason", "")
+          and "60" in lv_hy_short.get("reason", ""), lv_hy_short)
+    s_hy_60, cm_hy_60 = _series(23.0, n_days=60)
+    lv_hy_60 = _run_hy(s_hy_60, cm_hy_60)
+    check("②k5b 881 恰好 60 点 ⇒ 可参评（门槛是 ≥ 60，不是 > 60）",
+          lv_hy_60.get("eligible") is True, lv_hy_60)
+
     check("②l 不参评的三个阈值都是模块常量（单一来源，且有注释说明来由）",
           isinstance(AppPEPB._SCAN_STALE_DAYS, int) and AppPEPB._SCAN_STALE_DAYS > 0
-          and isinstance(AppPEPB._SCAN_MIN_DAYS, int) and AppPEPB._SCAN_MIN_DAYS >= 120,
-          (AppPEPB._SCAN_STALE_DAYS, AppPEPB._SCAN_MIN_DAYS))
+          and isinstance(AppPEPB._SCAN_MIN_DAYS, int) and AppPEPB._SCAN_MIN_DAYS >= 120
+          and isinstance(AppPEPB._SCAN_INDEX_MIN_DAYS, int)
+          and 0 < AppPEPB._SCAN_INDEX_MIN_DAYS < AppPEPB._SCAN_MIN_DAYS,
+          (AppPEPB._SCAN_STALE_DAYS, AppPEPB._SCAN_MIN_DAYS,
+           AppPEPB._SCAN_INDEX_MIN_DAYS))
 
     # ── 网关超时：单票最坏耗时 = 地址数 × 超时（IPv4-first 逐地址各给一次）──
     #    实测 DNS 给 1 个 IPv6 + 1 个 IPv4、IPv6 恒不可达 ⇒ 15s 超时 = 单票 30s。
@@ -807,7 +858,7 @@ def part3():
           "PE 低于 D 线" in kv["FIN"] and "3</span> 只" in kv["FIN"]
           and "最新 PE ≤ D 线" in kv["FIN"] and "上海" in kv["FIN"], kv["FIN"][:400])
     check("③k 空结果态：给出空文案 + 口径行（口径不该只在有票时才出现）",
-          "未发现 PE 低于 D 线的个股" in kv["EMPTY"]
+          "未发现 PE 低于 D 线的标的" in kv["EMPTY"]
           and "最新 PE ≤ D 线" in kv["EMPTY"], kv["EMPTY"][:300])
     check("③l 空列表渲染出空串（不写半截行）", kv["EMPTYROWS"] == "", kv["EMPTYROWS"])
 
@@ -843,9 +894,11 @@ def part4():
           "未并入置灰条件")
     check("④f pepb ⇒ 「扫描周期」也置灰（isAnn || isPepb 同一分支）",
           re.search(r"if \(isAnn \|\| isPepb\)", fn) is not None, "周期未置灰")
-    check("④g pepb ⇒ 板块指数2/3 两个来源灰化**并取消勾选**（行业指数没有个股 PE）",
-          "tdxhy2" in fn and "tdxhy3" in fn and "cb.checked = false" in fn
-          and "isPepb" in fn, "来源未处理")
+    check("④g pepb **不再**灰化/取消勾选「板块指数2/3」（881 行业指数已有通达信 F10 "
+          "行业 PE 链，PE-Band 扫描与面板都可用）",
+          "tdxhy2" not in fn and "tdxhy3" not in fn
+          and "cb.checked = false" not in fn
+          and "cb.disabled = true" not in fn, "来源仍被灰化")
 
     # ── 标题 / 持久化 / 分流 ──
     check("④h `_SCAN_TITLE` 收录 pepb 且 window:false（不带「最新 N 根」）",
@@ -937,17 +990,9 @@ def part4():
 
 
 
-    # ── ④v 跃迁快照：进入 pepb 清勾、退出按快照回勾（2026-12-06 处置清单第 2 项）──
-    #   ④d~④g 只钉静态文本，不验行为。这里两层：静态钉「状态挂在函数自身、不引入
-    #   模块级绑定」（本函数被多个 harness 抽段独立执行，模块级变量会让它们
-    #   ReferenceError —— 2026-12-06 门禁实测红过 3 项）；node 真函数钉跃迁行为。
-    #   node 不在位时行为 3 条降级为 1 条 SKIP（与 ③ 段同约定）。
-    pepb_fn = _extract_fn(appjs, "updateScanRecentDisabled")
-    check("④v1 快照状态挂函数自身（`_pepbSrc`）、不引入模块级变量"
-          "（`_pepbSrcSnapshot` 这个名字整体禁用：模块级声明会让其它 harness"
-          " 抽段执行必 ReferenceError）",
-          "_pepbSrc" in pepb_fn and not re.search(r"\b_pepbSrcSnapshot\b", appjs),
-          "状态位置不对")
+    # ── ④v 模式切换行为：进入/退出 pepb 不得改动「板块指数2/3」的勾选与禁用态 ──
+    #   881xxx 行业指数已有通达信 F10 行业 PE 链（AppPEPB._tdxhy_series），
+    #   PE-Band 扫描来源照常可用；节点 harness 真执行 `updateScanRecentDisabled`。
     node = shutil.which("node")
     if node:
         stub = (
@@ -969,17 +1014,13 @@ def part4():
             "var out = [];\n"
         )
         driver = (
-            "var S = function () { return updateScanRecentDisabled._pepbSrc; };\n"
-            "updateScanRecentDisabled();   // lianzhang：不动勾选，快照仍 null\n"
-            "out.push('S0=' + JSON.stringify([cb2.checked, cb2.disabled, S()]));\n"
-            "MODE.v = 'pepb'; updateScanRecentDisabled();   // 进入：采快照 + 清勾\n"
-            "out.push('S1=' + JSON.stringify([cb2.checked, cb2.disabled, S()]));\n"
-            "updateScanRecentDisabled();   // pepb 内重复调用：快照不得被覆盖\n"
-            "out.push('S2=' + JSON.stringify([cb2.checked, S()]));\n"
-            "MODE.v = 'lianzhang'; updateScanRecentDisabled();   // 退出：回勾 + 快照清空\n"
-            "out.push('S3=' + JSON.stringify([cb2.checked, cb2.disabled, S()]));\n"
-            "MODE.v = 'pepb'; updateScanRecentDisabled();   // 重入：重新采（此刻 cb2 已回勾）\n"
-            "out.push('S4=' + JSON.stringify(S()));\n"
+            "var snap = function () { return [cb2.checked, cb2.disabled, cb3.checked, cb3.disabled]; };\n"
+            "var s0 = snap();\n"
+            "MODE.v = 'pepb'; updateScanRecentDisabled();\n"
+            "var s1 = snap();\n"
+            "MODE.v = 'lianzhang'; updateScanRecentDisabled();\n"
+            "var s2 = snap();\n"
+            "out.push('V=' + JSON.stringify([s0, s1, s2]));\n"
             "console.log(out.join('\\n'));\n"
         )
         harness = (stub + _extract_fn(appjs, "updateScanRecentDisabled") + "\n" + driver)
@@ -999,21 +1040,14 @@ def part4():
                     kv[k] = json.loads(v)
         else:
             kv["_err"] = proc.stderr
-        check("④v2 进入 pepb：勾选被清（checked=false + disabled=true），"
-              "快照采到进入前的用户态 {tdxhy2:true, tdxhy3:false}",
-              kv.get("S1") == [False, True, {"tdxhy2": True, "tdxhy3": False}],
-              kv.get("S1") or kv.get("_err"))
-        check("④v3 pepb 内重复调用：快照不被已清的 false 覆盖"
-              "（覆盖 ⇒ 退出永远恢复不出 true）",
-              kv.get("S2") == [False, {"tdxhy2": True, "tdxhy3": False}],
-              kv.get("S2") or kv.get("_err"))
-        check("④v4 退出 pepb：按快照回勾（checked=true + disabled=false）、快照清空，"
-              "重入重新采",
-              kv.get("S3") == [True, False, None]
-              and kv.get("S4") == {"tdxhy2": True, "tdxhy3": False},
-              (kv.get("S3"), kv.get("S4"), kv.get("_err")))
+        check("④v1 进入 pepb：板块指数2/3 的勾选与禁用态保持不变（不再取消勾选/灰化）；"
+              "退出 pepb 同样不变",
+              kv.get("V") == [[True, False, False, False],
+                              [True, False, False, False],
+                              [True, False, False, False]],
+              kv.get("V") or kv.get("_err"))
     else:
-        check("node 不在位，④v2~④v4 跃迁行为层 SKIP", True)
+        check("node 不在位，④v 模式切换行为层 SKIP", True)
 
 # ⑤ v5：IPv4 直连 + 传输异常收敛 + 熔断提示跨进程去噪
 def part5():
