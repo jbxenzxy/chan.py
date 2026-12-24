@@ -24,10 +24,15 @@
 一律钳成回实时，已交割合约的 D 根本到不了后端（IF2409 1m + 日历 2024-09-23：图不变、
 日历跳回末根、无提示）。修法两处：前端 wantLive 加合取项「D ≥ 今天」；后端晚向加
 `_futures_series_stale` 守卫（放行后「查上周六」不得误报 A′）。见 [6]。
+2026-12-24：**日内期货同日二次复盘被打回实时**（IF2703 1m：live 14:59 → 复盘 10:41 OK →
+再改 10:42 跳回 14:59）。复盘态 wantLive 用 `isToday` 做日期级判断，日内期货复盘点本来
+就在今天 ⇒ 任何同日更早时刻都被当成回实时；「今天」启发式也把同日改时分当点今天改 23:59。
+修法：复盘态 wantLive 改时间级（≥ 当前分钟 / 未来日期才算回实时）；三处「今天」兜底
+限定为「日期段从别的日期变成今天」。见 [4] E。
 
 分层：[1] 合约推荐纯函数 / [2] 四类诊断（FakeSrc）/ [3] 源码契约
      / [5] init 晚向接线 / [6] 晚向守卫（休市 vs 停更）
-     / [4] 真浏览器（tq_10000 切换合约、way_c 仅提示）。
+     / [4] 真浏览器（tq_10000 切换合约、way_c 仅提示、日内同日二次复盘）。
 运行：python Test/test_futures_goto_earlier.py
 """
 import contextlib
@@ -958,6 +963,30 @@ def _payload(end_day, is_replay=False):
     }
 
 
+def _payload_intraday(last_hm, is_replay=False, symbol="CFFEX.IF2703"):
+    """日内 1m 期货快照：日期取运行当天（同日复盘场景依赖「今天」）。"""
+    day = datetime.now().strftime("%Y/%m/%d")
+    klines = []
+    for hm in ("09:30", "10:00", "10:41", "10:42", "10:43", "14:59"):
+        if hm > last_hm:
+            break
+        klines.append({
+            "date": "%s %s" % (day, hm), "timestamp": 0,
+            "open": 4000.0, "high": 4001.0, "low": 3999.0, "close": 4000.5,
+            "vol": 100, "amount": 0, "dif": 0, "dea": 0, "macd": 0, "rsi": 50,
+        })
+    return {
+        "meta": {"symbol": symbol, "name": symbol, "freq": "1分钟",
+                 "kline_count": len(klines), "bi_count": 0, "fx_count": 0,
+                 "zs_count": 0, "seg_count": 0, "bsp_count": 0,
+                 "generated_at": klines[-1]["date"], "is_realtime": True,
+                 "is_replay": bool(is_replay), "market": "futures",
+                 "saved_selection_date": ""},
+        "klines": klines, "bis": [], "fxs": [], "segs": [], "zs": [],
+        "zs_stars": [], "bsps": [], "white_hline": None,
+    }
+
+
 FAKE_ES_JS = r"""
 window.__esUrls = [];
 window.__autoPayload = {};
@@ -1090,6 +1119,7 @@ def test_browser():
                     "() => ({es: window.__esUrls,"
                     " symbol: window.ChanApp.state.chartData.meta.symbol,"
                     " last: window.ChanApp.state.chartData.klines.slice(-1)[0].date,"
+                    " replay: window.ChanApp.state.chartData.meta.is_replay,"
                     " value: document.getElementById('goto-date-input').value,"
                     " dialog: (() => { const d = document.getElementById('alert-dialog');"
                     "   return d ? d.innerText : ''; })(),"
@@ -1234,6 +1264,72 @@ def test_browser():
             assert all("live=1" not in u for u in sD["es"]), \
                 f"D「取消复盘」不得带 live=1：{sD['es']}"
 
+            # ── E：日内期货同日二次复盘（2026-12-24 用户现场：IF2703） ──
+            # 首屏 live 14:59 → 复盘 10:41 成功 → 再改 10:42 必须仍带 end_time 复盘到 10:42；
+            # 旧 wantLive 复盘分支用 isToday，把「今天 10:42」判成回实时（不带 end_time，
+            # 末根跳回 14:59）。鼠标/picker（input+change）与键盘 Enter 两条路都要过；
+            # 复盘后仅聚焦再失焦也不得被「今天」兜底强制 23:59 回实时。
+            _today = datetime.now().strftime("%Y-%m-%d")
+            page.evaluate(
+                "(p) => { window.__autoPayload = p; window.__liveFail = null;"
+                " window.__failNext = null; window.__esUrls.length = 0;"
+                " document.getElementById('stock-code-input').value = 'CFFEX.IF2703';"
+                " window.loadStock(); }",
+                {"initial": _payload_intraday("14:59"),
+                 "replay": _payload_intraday("10:41", is_replay=True)})
+            page.wait_for_function(
+                "() => window.ChanApp.state.chartData"
+                " && window.ChanApp.state.chartData.meta.symbol === 'CFFEX.IF2703'"
+                " && window.ChanApp.state.chartData.meta.is_replay === false", timeout=20000)
+            page.wait_for_timeout(300)
+            assert state()["last"].endswith("14:59"), f"E 首屏末根应为 14:59：{state()}"
+
+            enter_with(_today + "T10:41")
+            sE1 = state()
+            assert sE1["last"].endswith("10:41") and sE1["replay"], \
+                f"E 首次复盘 10:41 未生效：{sE1}"
+            assert any("end_time=" in u and "10%3A41" in u for u in sE1["es"]), \
+                f"E 首次复盘必须带 end_time=10:41：{sE1['es']}"
+
+            page.evaluate("(p) => { window.__autoPayload.replay = p; }",
+                          _payload_intraday("10:42", is_replay=True))
+            enter_with(_today + "T10:42")
+            sE2 = state()
+            assert sE2["last"].endswith("10:42") and sE2["replay"], \
+                f"E 同日第二次复盘 10:42 被打回实时：{sE2}"
+            assert sE2["value"] == _today + "T10:42", f"E 日历应显示 10:42：{sE2}"
+            _last_es = sE2["es"][-1]
+            assert "end_time=" in _last_es and "10%3A42" in _last_es and "live=1" not in _last_es, \
+                f"E 第二次复盘必须走 end_time=10:42（不得 live=1）：{_last_es}"
+
+            # 鼠标/picker 路径：input 不再被「今天」启发式改写 23:59，change 后复盘 10:43
+            page.evaluate("(p) => { window.__autoPayload.replay = p; }",
+                          _payload_intraday("10:43", is_replay=True))
+            page.evaluate(
+                "(v) => { const i = document.getElementById('goto-date-input'); i.focus();"
+                " i.value = v; i.dispatchEvent(new Event('input', {bubbles: true}));"
+                " i.dispatchEvent(new Event('change', {bubbles: true})); }",
+                _today + "T10:43")
+            page.wait_for_timeout(700)
+            sE3 = state()
+            assert sE3["last"].endswith("10:43") and sE3["replay"], \
+                f"E 鼠标/picker 同日复盘 10:43 被打回实时：{sE3}"
+            _last_es3 = sE3["es"][-1]
+            assert "end_time=" in _last_es3 and "10%3A43" in _last_es3 and "live=1" not in _last_es3, \
+                f"E picker 路径必须走 end_time=10:43（不得被改写成 23:59）：{_last_es3}"
+
+            # 复盘后仅聚焦再失焦：blur 兜底不得把同日复盘当成点「今天」
+            _es_n = len(sE3["es"])
+            page.evaluate(
+                "() => { const i = document.getElementById('goto-date-input');"
+                " i.focus(); i.blur(); }")
+            page.wait_for_timeout(500)
+            sE4 = state()
+            assert sE4["last"].endswith("10:43") and sE4["replay"], \
+                f"E 复盘后失焦不得退出复盘：{sE4}"
+            assert len(sE4["es"]) == _es_n, \
+                f"E 复盘后失焦不得发起重连：{sE4['es'][_es_n:]}"
+
             assert not errors, f"页面报错：{errors[:2]}"
             browser.close()
     finally:
@@ -1241,7 +1337,8 @@ def test_browser():
     print("[PASS] [4] 真浏览器：10000 根 → 「切换」到 IF2405 并以 04-22 为右端加载；"
           "方式C → 仅提示「请加载更多数据」，不动窗口、不重连；"
           "已交割合约点「今天」→ live=1 + A″ 提示 + 切到今日主力（实时）；"
-          "「取消复盘」→ 不带 live=1、无 A″、回到该合约末根")
+          "「取消复盘」→ 不带 live=1、无 A″、回到该合约末根；"
+          "日内期货同日二次复盘（键盘/picker）保持复盘、失焦不掉回实时")
 
 
 # ═══════════════ [6] 晚向守卫：休市 vs 停更（v1.19） ═══════════════

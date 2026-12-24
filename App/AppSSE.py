@@ -524,7 +524,7 @@ def _late_boundary_is_live(end_time, end_dt, series_last_dt):
     误冻结可由前端「回实时」按钮纠正，误实时是错乱图，两害取其轻。
 
     ⚠️ 今天的边界不走此路（保持冻结）：用户可能就想看「今天早些时候」。
-    前端 `isToday` 已把它导向回实时，本条只对 API 直调生效。
+    前端复盘态按「输入 ≥ 当前分钟」判回实时，今天更早的时刻带 end_time 进来，由本条保持冻结。
     """
     if not end_time or end_dt is None or series_last_dt is None:
         return False

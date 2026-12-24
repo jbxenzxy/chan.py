@@ -6798,16 +6798,19 @@
             const min15 = function(s) { return s.slice(0, 16); }; // 分钟粒度：15s周期首根含秒，避免秒位差异误判
             const isFutureDate = dateStr.slice(0, 10) > todayStr; // 输入框格式YYYY-MM-DD前缀，字典序即时间序
             // 回实时/回最新钳位：非复盘态末根=数据源最新，≥末根即回；
-            // 复盘态末根=复盘点<最新，只拦今天/未来（回实时），(复盘点,最新) 内放行往右复盘
+            // 复盘态末根=复盘点，不能拿它比，也不能只看日期：日内期货的复盘点本来就在
+            // 今天，「今天 10:42」仍是复盘，只有输入 ≥ 当前分钟（或未来日期）才是回实时。
             // ⚠️ 「末根=数据源最新」只对**仍在更新**的序列成立。已交割/长期停牌的序列末根 =
             //    该合约最后交易日，右端早在过去，右侧其实有路（换到该日主力合约）。
             //    故非复盘态再加合取项「D ≥ 今天」：只有 D ≥ 末根 **且** D ≥ 今天，才是
             //    「R 已在最右、右侧无处可去」；D < 今天 且 D ≥ 末根 ⇒ 该序列已停更 ⇒
             //    放行给后端晚向诊断（A′ → 「切换」按钮），否则会被静默重连吞掉
             //    （图不变、日历跳回末根、无任何提示）。
+            const nowMinuteInput = todayStr + 'T' + String(now.getHours()).padStart(2, '0')
+                + ':' + String(now.getMinutes()).padStart(2, '0');
             const wantLive = isFutures && (!replayMode
                 ? (dateStr >= lastKlineInput && dateStr.slice(0, 10) >= todayStr)
-                : (isToday || isFutureDate));
+                : (isFutureDate || dateStr >= nowMinuteInput));
             if (wantLive) {
                 // 复盘态回实时 = 取消复盘：引擎运行中拦截（四类拦截之一）
                 if (autoOrderRunning && isFuturesMode()) {
@@ -6954,17 +6957,19 @@
             // input 已处理（datetime-local "今天"），change 跳过避免重复
             if (_dateInputTriggered) { _dateInputTriggered = false; return; }
             // datetime-local 正常完成（用户选完日期+小时+分钟，picker关闭）→ 触发
+            var _origDateBefore = (_dateFocusOriginal || "").split("T")[0];
             _dateFocusOriginal = "";
             _datePickerInteracted = false;
             _datePickerInputCount = 0;
-            // 期货兜底：Edge点击日历"今天"时handleDateInput的检测可能未触发，
-            // 此时dateStr的日期=今天但时间未变，wantLive可能为false，应强制设为23:59再判断
+            // 期货兜底：Edge点击日历"今天"时handleDateInput的检测可能未触发（只改日期段、
+            // 时间保持原值），且 wantLive 按时间比较（今天早些时候仍是复盘），这里把
+            // 「从别的日期切到今天」归一成 23:59；原值日期已经是今天、只改时分不得改写。
             if (chartData && chartData.meta && chartData.meta.market === 'futures') {
                 var input2 = document.getElementById("goto-date-input");
                 if (input2.type === "datetime-local") {
                     var now3 = new Date();
                     var ts3 = now3.getFullYear() + '-' + String(now3.getMonth()+1).padStart(2,'0') + '-' + String(now3.getDate()).padStart(2,'0');
-                    if (input2.value.startsWith(ts3)) {
+                    if (input2.value.startsWith(ts3) && _origDateBefore && _origDateBefore !== ts3) {
                         input2.value = ts3 + 'T23:59';
                     }
                 }
@@ -6980,14 +6985,17 @@
             //    重发一次并弹出 A″，用户再也退不出复盘态（2026-10-21 实测）。
             if (input.disabled) return;
             var v = input.value;
-            // 期货兜底：复盘后点击日历"今天"，Edge的step="15"输入框可能不触发input/change事件
-            // 在blur时检测：如果当前处于复盘状态(chartData.meta.is_replay)且日期=今天 → 强制设23:59并触发gotoDate
+            // 期货兜底：复盘后点击日历"今天"（日期段从别的日期切到今天），Edge的step="15"
+            // 输入框可能不触发input/change事件 → blur时强制设23:59并触发gotoDate。
+            // 原值日期已经是今天时无法区分「点今天」与「普通失焦」（值不变），一律不动，
+            // 否则日内期货同日复盘后点一下输入框再点开就会掉回实时。
             if (chartData && chartData.meta && chartData.meta.market === 'futures'
                 && chartData.meta.is_replay && input.type === "datetime-local") {
                 var nowB = new Date();
                 var tsB = nowB.getFullYear() + '-' + String(nowB.getMonth()+1).padStart(2,'0') + '-' + String(nowB.getDate()).padStart(2,'0');
                 var datePart = v.split('T')[0] || "";
-                if (datePart === tsB) {
+                var origDateB = (_dateFocusOriginal || "").split("T")[0];
+                if (datePart === tsB && origDateB && origDateB !== tsB) {
                     // 用户点了"今天"但input/change未触发 → 直接恢复实时
                     input.value = tsB + 'T23:59';
                     _dateFocusOriginal = "";
@@ -7051,7 +7059,8 @@
             if (_dateManualTyping || _dateKeyEnter || _dateKeyArrow) return;
             // datetime-local 日历交互：
             // - 用户选了日期/时间 → 标记 _datePickerInteracted，blur 时不再恢复原始值
-            // - 第1次交互，日期=今天 且 时间≠原始时间 → "今天"按钮，立即触发
+            // - 第1次交互，日期段从别的日期变成今天 → "今天"按钮，立即触发
+            // - 原值日期本来就是今天、只改时分（日内期货同日复盘）→ 不触发，等 change
             // - 其他情况：不触发，等 change（正常完成选日期+小时+分钟后触发）
             if (input.type === "datetime-local" && _dateFocusOriginal) {
                 _datePickerInteracted = true;
@@ -7061,8 +7070,8 @@
                     var origParts = _dateFocusOriginal.split('T');
                     var now2 = new Date();
                     var todayStr = now2.getFullYear() + '-' + String(now2.getMonth()+1).padStart(2,'0') + '-' + String(now2.getDate()).padStart(2,'0');
-                    if (curParts.length === 2 && origParts.length === 2 && curParts[0] === todayStr && curParts[1] !== origParts[1]) {
-                        // "今天"按钮：日期=今天 且 时间变了 → 设为 23:59，立即触发
+                    if (curParts.length === 2 && origParts.length === 2 && curParts[0] === todayStr && origParts[0] !== todayStr) {
+                        // "今天"按钮：日期段变成今天 → 设为 23:59，立即触发
                         input.value = curParts[0] + 'T23:59';
                         _dateFocusOriginal = "";
                         _datePickerInteracted = false;
