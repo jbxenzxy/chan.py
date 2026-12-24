@@ -28,7 +28,8 @@
 再改 10:42 跳回 14:59）。复盘态 wantLive 用 `isToday` 做日期级判断，日内期货复盘点本来
 就在今天 ⇒ 任何同日更早时刻都被当成回实时；「今天」启发式也把同日改时分当点今天改 23:59。
 修法：复盘态 wantLive 改时间级（≥ 当前分钟 / 未来日期才算回实时）；三处「今天」兜底
-限定为「日期段从别的日期变成今天」。见 [4] E。
+限定为「日期段从别的日期变成今天」。见 [4] E（页面 `Date` 冻结在当天 11:00，与运行时刻解耦：
+样本 10:41/10:42/10:43 必须早于「当前分钟」，否则本地 10:44 前跑会假红）。
 
 分层：[1] 合约推荐纯函数 / [2] 四类诊断（FakeSrc）/ [3] 源码契约
      / [5] init 晚向接线 / [6] 晚向守卫（休市 vs 停更）
@@ -1269,7 +1270,24 @@ def test_browser():
             # 旧 wantLive 复盘分支用 isToday，把「今天 10:42」判成回实时（不带 end_time，
             # 末根跳回 14:59）。鼠标/picker（input+change）与键盘 Enter 两条路都要过；
             # 复盘后仅聚焦再失焦也不得被「今天」兜底强制 23:59 回实时。
-            _today = datetime.now().strftime("%Y-%m-%d")
+            # 时钟解耦：E 的样本时刻 10:41/10:42/10:43 必须早于 wantLive 的「当前分钟」，
+            # 否则本地 10:44 前跑会把同日更早时刻判成回实时而假红（评审 P3-2）。
+            # 只替换页面 window.Date（冻结为今天 11:00），setTimeout/SSE 等仍走真实时钟；
+            # `_today` 取页面冻结后的日期，避免 Python 侧与浏览器跨零点不一致。
+            _today = page.evaluate(
+                """(hm) => {
+                    const R = window.__RealDate || window.Date;
+                    window.__RealDate = R;
+                    const n = new R();
+                    const y = n.getFullYear(), mo = n.getMonth(), d = n.getDate();
+                    const ms = new R(y, mo, d, hm[0], hm[1], 0, 0).getTime();
+                    class FakeDate extends R {
+                        constructor(...a) { if (a.length === 0) super(ms); else super(...a); }
+                        static now() { return ms; }
+                    }
+                    window.Date = FakeDate;
+                    return y + '-' + String(mo + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+                }""", [11, 0])
             page.evaluate(
                 "(p) => { window.__autoPayload = p; window.__liveFail = null;"
                 " window.__failNext = null; window.__esUrls.length = 0;"
@@ -1330,6 +1348,8 @@ def test_browser():
             assert len(sE4["es"]) == _es_n, \
                 f"E 复盘后失焦不得发起重连：{sE4['es'][_es_n:]}"
 
+            # E 结束：还原页面 Date（E 是 [4] 最后一段；后续若加场景不受冻结时钟影响）
+            page.evaluate("() => { if (window.__RealDate) window.Date = window.__RealDate; }")
             assert not errors, f"页面报错：{errors[:2]}"
             browser.close()
     finally:
