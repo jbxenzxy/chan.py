@@ -441,6 +441,21 @@
 
         let _datePickerInputCount = 0;     // datetime-local picker 打开后真实交互次数
 
+        // ── 原生 picker「今天」观测（2026-12-24：同日复盘点今天回实时）────────────
+        // 同日复盘时输入框值已是今天（如 10:41）：Chromium 的 datetime-local picker
+        // 点「今天」只改日期段 ⇒ 选中的值与当前值相同；Blink `InputType::SetValue` 在
+        // value_changed=false 时直接 return（不派发 input/change），blur 也与普通失焦
+        // 无差别 ⇒ 值层面无从区分。唯一可观测的差异是 picker 的打开态：`:open`
+        // （Blink 侧 = input->IsPickerVisible()，打开→关闭全程输入框保持焦点）。
+        // 判据：焦点期间 `:open` 打开过 → 关闭后仍聚焦 → 值未变 → 非 Esc 取消 →
+        // 原值日期=今天 ⇒ 用户选中的就是今天（「今天」按钮 / 今天日期格）⇒ 归一成
+        // 23:59 走 wantLive 回实时。非 Chromium 不暴露 input:open（matches 抛错）⇒
+        // 静默退回，不影响既有路径。
+        let _datePickerOpened = false;      // 本次聚焦期间 picker 曾打开（:open=true）
+        let _datePickerDismissed = false;   // picker 被 Esc 取消（非选值关闭）
+        let _datePickerWatchId = 0;         // rAF 轮询句柄（仅聚焦期间运行）
+        let _datePickerCloseTimer = 0;      // 关闭后延迟判定（等 Esc 的 keyup 先到）
+
         // 「取消复盘」意图：与日历「今天」走**同一条** wantLive 路径（都是重连不带 end_time），
         // 但语义不同 —— 要的是「退出复盘、看该合约最新一根」，不是「今天的行情」。
         // 已交割合约（如 CFFEX.IF2410）上两者必须分开：前者静默回到该合约末根是对的，
@@ -6290,8 +6305,86 @@
             return inputVal.slice(0, 10).replace(/-/g, "/");
         }
 
+        function _stopDatePickerWatch() {
+            if (_datePickerWatchId && typeof cancelAnimationFrame === "function") {
+                cancelAnimationFrame(_datePickerWatchId);
+            }
+            _datePickerWatchId = 0;
+            if (_datePickerCloseTimer) clearTimeout(_datePickerCloseTimer);
+            _datePickerCloseTimer = 0;
+            _datePickerOpened = false;
+            _datePickerDismissed = false;
+        }
+
+        // picker 关闭且输入框仍聚焦、值未变：期货复盘态下判定为「点今天」→ 回实时。
+        // 原值不是今天 / 值已变（input/change 已接管）/ 非复盘态一律不动。
+        function _onDatePickerClosedUnchanged() {
+            const input = document.getElementById("goto-date-input");
+            if (!input || input.disabled) return;
+            if (_datePickerDismissed) { _datePickerDismissed = false; return; }
+            if (document.activeElement !== input) return;
+            // 窗口失焦（Alt+Tab 等）也会关弹层，那不是选值（document.hasFocus 在真实
+            // Edge 打开 picker 期间仍为 true，见 2026-12-24 实测）
+            if (typeof document.hasFocus === "function" && !document.hasFocus()) return;
+            if (!chartData || !chartData.meta || chartData.meta.market !== 'futures') return;
+            if (!chartData.meta.is_replay) return;
+            const orig = _dateFocusOriginal;
+            if (!orig || input.value !== orig) return;
+            const now = new Date();
+            const today = now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2,'0')
+                + '-' + String(now.getDate()).padStart(2,'0');
+            if ((orig.split('T')[0] || '') !== today) return;
+            // 选中的就是今天（「今天」按钮 / 今天日期格，值不变）⇒ 与「从别的日期点今天」同口径
+            input.value = today + 'T23:59';
+            _dateFocusOriginal = "";
+            _datePickerInteracted = false;
+            _datePickerInputCount = 0;
+            gotoDate();
+        }
+
+        function _watchDatePicker() {
+            _datePickerWatchId = 0;
+            const input = document.getElementById("goto-date-input");
+            if (!input || input.disabled || document.activeElement !== input) {
+                _datePickerOpened = false;
+                return;
+            }
+            let open = false;
+            try {
+                open = input.matches(":open");
+            } catch (e) {
+                return; // 不支持 :open 的浏览器：停用观测（其它路径不受影响）
+            }
+            if (open) {
+                if (_datePickerCloseTimer) { clearTimeout(_datePickerCloseTimer); _datePickerCloseTimer = 0; }
+                if (!_datePickerOpened) _datePickerDismissed = false; // 新一轮打开清掉旧的 Esc
+                _datePickerOpened = true;
+            } else if (_datePickerOpened) {
+                _datePickerOpened = false;
+                // 窗口失焦（Alt+Tab 等）关弹层不是选值：不排判定，继续观察
+                if (typeof document.hasFocus === "function" && !document.hasFocus()) {
+                    _datePickerWatchId = requestAnimationFrame(_watchDatePicker);
+                    return;
+                }
+                // 延后一拍：Chromium 把 Esc 的 keydown 吞在弹层里，只在输入框上回发 keyup，
+                // 等 keyup 落下 _datePickerDismissed 再判定（否则 Esc 取消会被当成点今天）
+                if (_datePickerCloseTimer) clearTimeout(_datePickerCloseTimer);
+                _datePickerCloseTimer = setTimeout(function() {
+                    _datePickerCloseTimer = 0;
+                    const inp = document.getElementById("goto-date-input");
+                    if (!inp || document.activeElement !== inp) return;
+                    let stillOpen = false;
+                    try { stillOpen = inp.matches(":open"); } catch (e) {}
+                    if (stillOpen) return;
+                    _onDatePickerClosedUnchanged();
+                }, 40);
+            }
+            _datePickerWatchId = requestAnimationFrame(_watchDatePicker);
+        }
+
         // 切换输入框 type 属性（date ↔ datetime-local）
         function updateDateInputType() {
+            _stopDatePickerWatch();
             var input = document.getElementById("goto-date-input");
             var weekday = document.getElementById("date-weekday");
             var isIntra = isIntradayFreq(currentFreq);
@@ -6331,12 +6424,22 @@
                 input.onfocus = function() {
                     var v = input.value;
                     if (!v) return;
+                    _stopDatePickerWatch();
                     _datePickerInteracted = false;
                     _datePickerInputCount = 0;
                     _dateFocusOriginal = v;
+                    // 聚焦期间观察 picker 打开态（同日复盘「今天」值不变时唯一可观测信号）
+                    if (typeof requestAnimationFrame === "function") {
+                        _datePickerWatchId = requestAnimationFrame(_watchDatePicker);
+                    }
+                };
+                // Esc 关闭 picker：Chromium 把 keydown 吞在弹层里，只回发 keyup
+                input.onkeyup = function(e) {
+                    if (e.key === 'Escape') _datePickerDismissed = true;
                 };
             } else {
                 input.onfocus = null;
+                input.onkeyup = null;
             }
         }
 
@@ -6769,6 +6872,7 @@
             // 本次输入值已被 gotoDate 消费：清掉 onfocus 快照，否则后续 input.disabled=true
             // 触发的 blur（handleDateBlur）会把刚提交的日期回滚成原值。
             _dateFocusOriginal = "";
+            _stopDatePickerWatch();
             if (!chartData) return;
             const code = chartData.meta.symbol;
             const freq = currentFreq;
@@ -6940,6 +7044,8 @@
 
         window.handleDateKeydown = function(e) {
             if (e.key === 'Enter') { _dateKeyEnter = true; gotoDate(); return; }
+            // Esc 取消 picker：标记后 picker 关闭时不得被判成「点今天」
+            if (e.key === 'Escape') { _datePickerDismissed = true; return; }
             // 键盘改动同样算「用户已交互」：方向键/手输时 handleDateInput 会提前 return，
             // _datePickerInteracted 若一直为 false，handleDateBlur 会误判成「picker 开了没动」
             // 把刚调好的日期回滚成原值（实测：方向键调到 2022-10-20 回车后输入框退回
@@ -6956,6 +7062,13 @@
             if (_dateManualTyping) { _dateManualTyping = false; return; }
             // input 已处理（datetime-local "今天"），change 跳过避免重复
             if (_dateInputTriggered) { _dateInputTriggered = false; return; }
+            var _changeInput = document.getElementById("goto-date-input");
+            // 输入框已禁用（gotoDate 已发起加载）→ 迟到的 change 不得再次触发
+            if (_changeInput && _changeInput.disabled) return;
+            // 值未变：picker 点「今天」/今天格/取消关闭时 Chromium 仍可能补发 change
+            // （DidEndChooser→EnqueueChangeEvent，手输过再点今天时 value_before_first_user_edit_
+            //  与当前值不同就会入队）。这不是改时间，交 :open 观测判定，别在此重连。
+            if (_dateFocusOriginal && _changeInput && _changeInput.value === _dateFocusOriginal) return;
             // datetime-local 正常完成（用户选完日期+小时+分钟，picker关闭）→ 触发
             var _origDateBefore = (_dateFocusOriginal || "").split("T")[0];
             _dateFocusOriginal = "";
@@ -6984,11 +7097,13 @@
             // ② 意图已在上一轮消费掉 ——「取消复盘」（已交割合约上）会被当成「今天」
             //    重发一次并弹出 A″，用户再也退不出复盘态（2026-10-21 实测）。
             if (input.disabled) return;
+            _stopDatePickerWatch();
             var v = input.value;
             // 期货兜底：复盘后点击日历"今天"（日期段从别的日期切到今天），Edge的step="15"
             // 输入框可能不触发input/change事件 → blur时强制设23:59并触发gotoDate。
-            // 原值日期已经是今天时无法区分「点今天」与「普通失焦」（值不变），一律不动，
-            // 否则日内期货同日复盘后点一下输入框再点开就会掉回实时。
+            // 原值日期已是今天（同日复盘）不在这里判：值不变与普通失焦无差别，改由
+            // `:open` 观测在 picker 关闭且仍聚焦时判定（_onDatePickerClosedUnchanged）；
+            // 这里值不变时不动作，否则复盘后点一下输入框再失焦就会掉回实时。
             if (chartData && chartData.meta && chartData.meta.market === 'futures'
                 && chartData.meta.is_replay && input.type === "datetime-local") {
                 var nowB = new Date();
@@ -7061,6 +7176,8 @@
             // - 用户选了日期/时间 → 标记 _datePickerInteracted，blur 时不再恢复原始值
             // - 第1次交互，日期段从别的日期变成今天 → "今天"按钮，立即触发
             // - 原值日期本来就是今天、只改时分（日内期货同日复盘）→ 不触发，等 change
+            // - 值完全没变（同日复盘点「今天」/今天格）→ 无 input 事件，由
+            //   _onDatePickerClosedUnchanged 在 picker 关闭时接管（:open 观测）
             // - 其他情况：不触发，等 change（正常完成选日期+小时+分钟后触发）
             if (input.type === "datetime-local" && _dateFocusOriginal) {
                 _datePickerInteracted = true;

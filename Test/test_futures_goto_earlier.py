@@ -29,10 +29,15 @@
 就在今天 ⇒ 任何同日更早时刻都被当成回实时；「今天」启发式也把同日改时分当点今天改 23:59。
 修法：复盘态 wantLive 改时间级（≥ 当前分钟 / 未来日期才算回实时）；三处「今天」兜底
 限定为「日期段从别的日期变成今天」。见 [4] E。
+2026-12-24 补：**同日复盘点原生 picker「今天」仍要能回实时**（30m/15m/5m/1m/15s 全周期）。
+值不变时 Blink 不派发 input/change（`InputType::SetValue` 在 value_changed=false 直接 return），
+改由 picker 打开态 `:open`（input->IsPickerVisible）观测：打开过→关闭后仍聚焦→值未变→
+非 Esc 取消→原值日期=今天 ⇒ 点今天，归一 23:59 走 wantLive（`_onDatePickerClosedUnchanged`）。
+见 [4] E（E5 同日点今天 / E6 五周期 / E7 真 picker + Esc 取消）。
 
 分层：[1] 合约推荐纯函数 / [2] 四类诊断（FakeSrc）/ [3] 源码契约
      / [5] init 晚向接线 / [6] 晚向守卫（休市 vs 停更）
-     / [4] 真浏览器（tq_10000 切换合约、way_c 仅提示、日内同日二次复盘）。
+     / [4] 真浏览器（tq_10000 切换合约、way_c 仅提示、日内同日二次复盘、同日点今天回实时）。
 运行：python Test/test_futures_goto_earlier.py
 """
 import contextlib
@@ -963,11 +968,21 @@ def _payload(end_day, is_replay=False):
     }
 
 
-def _payload_intraday(last_hm, is_replay=False, symbol="CFFEX.IF2703"):
-    """日内 1m 期货快照：日期取运行当天（同日复盘场景依赖「今天」）。"""
+_INTRADAY_BAR_SETS = {
+    "1m": ("1分钟", ("09:30", "10:00", "10:41", "10:42", "10:43", "14:59")),
+    "30m": ("30分钟", ("09:30", "10:00", "10:30", "11:00", "14:30", "15:00")),
+    "15m": ("15分钟", ("09:30", "10:00", "10:15", "10:30", "14:45", "15:00")),
+    "5m": ("5分钟", ("09:30", "10:00", "10:40", "10:45", "14:55", "15:00")),
+    "15s": ("15秒", ("09:30:00", "10:00:00", "10:41:00", "10:41:15", "10:41:30", "14:59:45")),
+}
+
+
+def _payload_intraday(last_hm, is_replay=False, symbol="CFFEX.IF2703", freq="1m"):
+    """日内期货快照：日期取运行当天（同日复盘场景依赖「今天」）；freq 决定 bar 集合与 meta.freq。"""
+    label, bar_set = _INTRADAY_BAR_SETS[freq]
     day = datetime.now().strftime("%Y/%m/%d")
     klines = []
-    for hm in ("09:30", "10:00", "10:41", "10:42", "10:43", "14:59"):
+    for hm in bar_set:
         if hm > last_hm:
             break
         klines.append({
@@ -976,7 +991,7 @@ def _payload_intraday(last_hm, is_replay=False, symbol="CFFEX.IF2703"):
             "vol": 100, "amount": 0, "dif": 0, "dea": 0, "macd": 0, "rsi": 50,
         })
     return {
-        "meta": {"symbol": symbol, "name": symbol, "freq": "1分钟",
+        "meta": {"symbol": symbol, "name": symbol, "freq": label,
                  "kline_count": len(klines), "bi_count": 0, "fx_count": 0,
                  "zs_count": 0, "seg_count": 0, "bsp_count": 0,
                  "generated_at": klines[-1]["date"], "is_realtime": True,
@@ -1134,6 +1149,26 @@ def test_browser():
                     " i.value = v; i.dispatchEvent(new Event('input', {bubbles: true})); }", date_input)
                 page.keyboard.press("Enter")
                 page.wait_for_timeout(650)
+
+            def picker_today_click():
+                """模拟原生 picker 打开后点「今天」：值已是今天时 Blink 不派发任何事件
+                （InputType::SetValue 在 value_changed=false 直接 return），唯一可观测信号
+                是 :open 打开→关闭且输入框保持焦点。这里只复现这一信号。"""
+                page.evaluate(
+                    "() => { const i = document.getElementById('goto-date-input'); i.focus();"
+                    " window.__pickerOpen = true;"
+                    " i.matches = function(sel) { if (sel === ':open') return window.__pickerOpen;"
+                    "   return Element.prototype.matches.call(i, sel); }; }")
+                page.wait_for_timeout(120)
+                # Chromium DidEndChooser→EnqueueChangeEvent：手输过再点今天时仍可能补发 change
+                # （值未变）。同步补发一次，验证 handleDateChange 不会把今天当改时间重连。
+                page.evaluate(
+                    "() => { window.__pickerOpen = false;"
+                    " const i = document.getElementById('goto-date-input');"
+                    " i.dispatchEvent(new Event('change', {bubbles: true})); }")
+                page.wait_for_timeout(900)
+                page.evaluate(
+                    "() => { const i = document.getElementById('goto-date-input'); delete i.matches; }")
 
             # ── A：天勤 10000 根 → 「切换」到 IF2405 → 直接以 04-22 为右端加载 ──
             reset_to_if2409()
@@ -1330,6 +1365,107 @@ def test_browser():
             assert len(sE4["es"]) == _es_n, \
                 f"E 复盘后失焦不得发起重连：{sE4['es'][_es_n:]}"
 
+            # ── E5：同日复盘后点原生 picker「今天」（值不变）→ 回实时 ──
+            # 值已是今天时点「今天」选中的就是原值 ⇒ Blink 不派发 input/change；
+            # 靠 :open 观测（打开过→关闭后仍聚焦→值未变→非 Esc）判为点今天 → 23:59 → live=1。
+            _es_t0 = len(state()["es"])
+            picker_today_click()
+            sE5 = state()
+            assert sE5["last"].endswith("14:59") and not sE5["replay"], \
+                f"E 同日复盘点「今天」未回实时：{sE5}"
+            assert sE5["value"] == _today + "T14:59", \
+                f"E 点「今天」回实时后日历应显示实时末根 14:59：{sE5['value']}"
+            _es5 = sE5["es"][-1]
+            assert "live=1" in _es5 and "end_time=" not in _es5, \
+                f"E 点「今天」必须走 live=1（不得带 end_time）：{_es5}"
+            assert len(sE5["es"]) == _es_t0 + 1, \
+                f"E 点「今天」只许重连一次：{sE5['es'][_es_t0:]}"
+            # 实时态再点「今天」不得重连（非复盘态直接忽略）
+            _es_live0 = len(sE5["es"])
+            picker_today_click()
+            assert len(state()["es"]) == _es_live0, \
+                f"E 实时态点「今天」不得重连：{state()['es'][_es_live0:]}"
+
+            # ── E6：五周期同口径（30m / 15m / 5m / 1m / 15s）──
+            # 各周期 bar 时间/输入框格式不同（15s 值带秒），机制与周期无关：
+            # 同日复盘（Enter 带 end_time）→ 点今天（:open 开→关、值不变）→ live=1、末根=该周期最新根。
+            for _fq, _rhm, _lhm in (("30m", "10:00", "15:00"), ("15m", "10:00", "15:00"),
+                                    ("5m", "10:00", "15:00"), ("1m", "10:41", "14:59"),
+                                    ("15s", "10:41:15", "14:59:45")):
+                _label = _INTRADAY_BAR_SETS[_fq][0]
+                page.evaluate(
+                    "(p) => { window.__autoPayload = {initial: p.live, replay: p.rep};"
+                    " window.__liveFail = null; window.__failNext = null;"
+                    " window.__esUrls.length = 0; window.switchFreq(p.freq); }",
+                    {"live": _payload_intraday(_lhm, False, freq=_fq),
+                     "rep": _payload_intraday(_rhm, True, freq=_fq), "freq": _fq})
+                page.wait_for_function(
+                    "() => window.ChanApp.state.chartData"
+                    " && window.ChanApp.state.chartData.meta.freq === '%s'"
+                    " && window.ChanApp.state.chartData.meta.is_replay === false" % _label,
+                    timeout=20000)
+                page.wait_for_timeout(250)
+                enter_with(_today + "T" + _rhm)
+                sR = state()
+                assert sR["last"].endswith(" " + _rhm) and sR["replay"], \
+                    f"E6[{_fq}] 同日复盘 {_rhm} 未生效：{sR}"
+                _esR = sR["es"][-1]
+                assert "end_time=" in _esR and "live=1" not in _esR, \
+                    f"E6[{_fq}] 复盘必须带 end_time 且不得 live=1：{_esR}"
+                _n_before = len(sR["es"])
+                picker_today_click()
+                sT = state()
+                assert sT["last"].endswith(" " + _lhm) and not sT["replay"], \
+                    f"E6[{_fq}] 点「今天」未回实时（应到 {_lhm}）：{sT}"
+                assert sT["value"] == _today + "T" + _lhm, \
+                    f"E6[{_fq}] 回实时后日历应显示 {_lhm}：{sT['value']}"
+                _esT = sT["es"][-1]
+                assert "live=1" in _esT and "end_time=" not in _esT, \
+                    f"E6[{_fq}] 点「今天」必须走 live=1：{_esT}"
+                assert len(sT["es"]) == _n_before + 1, \
+                    f"E6[{_fq}] 点「今天」只许重连一次：{sT['es'][_n_before:]}"
+
+            # ── E7：真实 picker 打开 + Esc 取消 → 不得被当成点「今天」──
+            # 先确认 :open 在测试浏览器可用（观测机制的前提），再走真实弹层 Esc。
+            page.evaluate(
+                "(p) => { window.__autoPayload = p; window.__liveFail = null; window.__failNext = null;"
+                " window.__esUrls.length = 0; window.switchFreq('1m'); }",
+                {"initial": _payload_intraday("14:59", False),
+                 "replay": _payload_intraday("10:41", True)})
+            page.wait_for_function(
+                "() => window.ChanApp.state.chartData"
+                " && window.ChanApp.state.chartData.meta.freq === '1分钟'"
+                " && window.ChanApp.state.chartData.meta.is_replay === false", timeout=20000)
+            page.wait_for_timeout(250)
+            enter_with(_today + "T10:41")
+            _es_esc0 = len(state()["es"])
+            _box = page.locator("#goto-date-input").bounding_box()
+            page.mouse.click(_box["x"] + _box["width"] - 10,
+                             _box["y"] + _box["height"] / 2)
+            page.wait_for_timeout(250)
+            _picker_open = page.evaluate(
+                "() => { try { return document.getElementById('goto-date-input').matches(':open'); }"
+                " catch (e) { return false; } }")
+            assert _picker_open, "E7 原生 picker 未打开（:open 观测前提失效）"
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(700)
+            sE7 = state()
+            assert sE7["last"].endswith("10:41") and sE7["replay"], \
+                f"E7 Esc 取消 picker 被误判成点今天：{sE7}"
+            assert len(sE7["es"]) == _es_esc0, \
+                f"E7 Esc 取消 picker 不得重连：{sE7['es'][_es_esc0:]}"
+            # 打开 picker 后点空白处（blur 关弹层）同样不得被判成点今天
+            page.mouse.click(_box["x"] + _box["width"] - 10,
+                             _box["y"] + _box["height"] / 2)
+            page.wait_for_timeout(250)
+            page.mouse.click(5, 400)
+            page.wait_for_timeout(500)
+            sE8 = state()
+            assert sE8["last"].endswith("10:41") and sE8["replay"], \
+                f"E7 打开 picker 后点空白处被误判成点今天：{sE8}"
+            assert len(sE8["es"]) == _es_esc0, \
+                f"E7 打开 picker 后点空白处不得重连：{sE8['es'][_es_esc0:]}"
+
             assert not errors, f"页面报错：{errors[:2]}"
             browser.close()
     finally:
@@ -1338,7 +1474,9 @@ def test_browser():
           "方式C → 仅提示「请加载更多数据」，不动窗口、不重连；"
           "已交割合约点「今天」→ live=1 + A″ 提示 + 切到今日主力（实时）；"
           "「取消复盘」→ 不带 live=1、无 A″、回到该合约末根；"
-          "日内期货同日二次复盘（键盘/picker）保持复盘、失焦不掉回实时")
+          "日内期货同日二次复盘（键盘/picker）保持复盘、失焦不掉回实时；"
+          "同日复盘点「今天」（:open 开→关、值不变）→ live=1 回实时（30m/15m/5m/1m/15s）；"
+          "真实 picker + Esc 取消不误判")
 
 
 # ═══════════════ [6] 晚向守卫：休市 vs 停更（v1.19） ═══════════════
