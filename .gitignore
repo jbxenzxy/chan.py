@@ -35,6 +35,13 @@ Script/.sync_tdx_config
 # 运行时缓存（stock_names / stock_pettm_index / stock_float_mc / last_code_freq
 # 等联网刷新产生的易变 json，不入库，避免无意义 diff 与合并冲突）
 App/*.json
+# 881→申万行业指数映射表（App/tdxhy_sw_map.json，F1≥0.70 的 329 条）是**随包发布的
+# 只读数据文件**（`AppPEPB._load_sw_map` 启动时读取），不是上面说的联网刷新缓存，
+# 必须入库。上面的 `App/*.json` 宽规则会连它一起挡掉（漏提交 → 干净树上申万链整体
+# 退化成通达信 F10 半年链、test_pepb_band 变红），故在此取反；git 按最后匹配优先，
+# 本行必须排在宽规则之后（与 `!App/double_click_dt.csv` 同款钉子）。
+# 若本地已被忽略：`git add -f App/tdxhy_sw_map.json` 随下次提交落库。
+!App/tdxhy_sw_map.json
 # 回测实验的 K 线缓存（Backtest/Exp/*/.kcache，约 60MB / 800 只；删掉会自动重抓）。
 # 与上方同属「易变产物不入库」，避免无意义 diff 与合并冲突；
 # 只入库 Backtest/Exp/*/.kcache/_universe.json —— 那是复现同一股票池的凭据（见下方取反规则）。

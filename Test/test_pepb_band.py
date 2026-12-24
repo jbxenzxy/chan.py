@@ -1274,6 +1274,17 @@ def test_sw_chain():
     _check("881388" in m and m["881388"]["level"] == 3,
            f"⑭c 881388 应映射到申万三级: {m.get('881388')}")
 
+    # 数据文件必须能入库：`.gitignore` 的 `App/*.json` 宽规则会把它一并挡下，
+    # 必须有排在该宽规则之后的取反行（否则干净克隆缺文件、申万链整体退化）。
+    gi_lines = io.open(os.path.join(REPO_ROOT, ".gitignore"),
+                       encoding="utf-8").read().splitlines()
+    wide = [i for i, s in enumerate(gi_lines) if s.strip() == "App/*.json"]
+    neg = [i for i, s in enumerate(gi_lines)
+           if s.strip() == "!App/tdxhy_sw_map.json"]
+    _check(bool(wide) and bool(neg) and neg[-1] > wide[-1],
+           f"⑭c .gitignore 缺 !App/tdxhy_sw_map.json 或排位在 App/*.json 之前: "
+           f"wide={wide}, neg={neg}")
+
     # 扫描门槛：881→申万链用 _SCAN_MIN_DAYS(250)，未映射 881 仍用 60
     from datetime import date as _date, timedelta as _td
     end = _date.today()
