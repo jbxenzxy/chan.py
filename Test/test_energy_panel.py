@@ -67,6 +67,12 @@ v3（2026-11-26，评审 P2）：`pre`/`closed` 在本地 09:15~15:05 窗口内�
      这一条是**变异自证**的前提：只放早盘无量的日子会让断言恒真（短切片下中位同步
      下降，偏差反而只有 4.1pp，够不到 8pp 下限）
 
+共享行情连接（2026-12-25，防「7709 response timed out during response」）：
+ ㉑ 全进程单个 TdxClient（旧 thread-local 每个新线程都要重翻 ~38 页 0x044d 代码表
+     加载价格精度）；传输异常丢弃重建一次；重试仍失败时把第二只 client 也丢弃
+     （实测超时后的 client 下次直接 ConnectionClosedError「runtime command channel
+     is closed」）并收敛成 DataFetchError（502 结构化 JSON）；非传输异常不重试不丢连接
+
 运行：python Test/test_energy_panel.py
 """
 import os
@@ -75,6 +81,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from datetime import datetime
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -807,11 +814,205 @@ def test_energy_behavior():
 
 
 # ═══════════════════════════════════════════════════════════════════════
+def test_shared_client_connection():
+    """[㉑] 共享行情连接 / 失败重建 / 错误收敛（2026-12-25）"""
+    from App import AppEnergy as E
+
+    print("[㉑] 共享行情连接：全进程单 client、失败丢弃重建、错误收敛成 DataFetchError")
+
+    class ResponseTimeoutError(Exception):
+        """与 eltdx.exceptions.ResponseTimeoutError 同名（按类名识别，不依赖 eltdx）"""
+
+    class ConnectionClosedError(ResponseTimeoutError):
+        pass
+
+    class FakeClient:
+        def __init__(self, tag):
+            self.tag = tag
+            self.closed = False
+            self.close_raises = False
+
+        def close(self):
+            if self.close_raises:
+                raise ResponseTimeoutError("7709 response timed out during connect")
+            self.closed = True
+
+    orig_new, orig_client = E._new_client, E._CLIENT
+    made = []
+
+    def _install():
+        """每个子用例复位：新的假 client 工厂 + 空连接池"""
+        del made[:]
+        E._CLIENT = None
+        def _fake_new():
+            c = FakeClient(len(made) + 1)
+            made.append(c)
+            return c
+        E._new_client = _fake_new
+
+    try:
+        # ① 连续调用复用同一个 client（不再是 thread-local 每线程一个）
+        _install()
+        seen = []
+        E._call(lambda c: seen.append(c.tag))
+        E._call(lambda c: seen.append(c.tag))
+        check(len(made) == 1 and seen == [1, 1],
+              "连续两次 _call 复用同一 client（单例）",
+              f"made={len(made)} seen={seen}")
+
+        # ② 多线程并发：6 线程同时进只会创建 1 个 client，且都跑通
+        _install()
+        barrier = threading.Barrier(6)
+        tags = []
+
+        def _worker():
+            barrier.wait()
+            tags.append(E._call(lambda c: c.tag))
+
+        threads = [threading.Thread(target=_worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        check(len(made) == 1 and tags == [1] * 6,
+              "6 线程并发只建 1 个 client（串行复用，不各翻一遍代码表）",
+              f"made={len(made)} tags={tags}")
+
+        # ③ 传输异常 → 丢弃坏 client、重建一次成功
+        _install()
+        calls = []
+
+        def _flaky(c):
+            calls.append(c.tag)
+            if c.tag == 1:
+                raise ResponseTimeoutError("7709 response timed out during response")
+            return "ok"
+
+        r = E._call(_flaky)
+        check(r == "ok" and calls == [1, 2] and made[0].closed and E._CLIENT is made[1],
+              "传输异常 ⇒ 弃旧建新重试成功（旧 client 已 close）",
+              f"r={r} calls={calls} closed={made[0].closed} "
+              f"cur={E._CLIENT and E._CLIENT.tag}")
+
+        # ④ 子类名异常也按 MRO 命中（ConnectionClosedError 是 ResponseTimeoutError 子类）
+        _install()
+        calls = []
+
+        def _closed(c):
+            calls.append(c.tag)
+            if c.tag == 1:
+                raise ConnectionClosedError("7709 runtime command channel is closed")
+            return "ok2"
+
+        r = E._call(_closed)
+        check(r == "ok2" and calls == [1, 2],
+              "MRO 类名命中：ConnectionClosedError 也触发重建重试",
+              f"r={r} calls={calls}")
+
+        # ⑤ 两次都失败 → DataFetchError（502），第二只 client 也被丢弃（不留毒 client）
+        _install()
+        calls = []
+
+        def _always_down(c):
+            calls.append(c.tag)
+            raise ResponseTimeoutError("7709 response timed out during connect")
+
+        err = None
+        try:
+            E._call(_always_down)
+        except Exception as exc:      # 宽捕获：类型不对也要落到 check 出 [FAIL]
+            err = exc
+        check(isinstance(err, E.DataFetchError) and "重建重试后仍失败" in str(err)
+              and "timed out during connect" in str(err),
+              "两次都失败 ⇒ 收敛成 DataFetchError（带原始原因）",
+              f"err={err!r}")
+        check(len(made) == 2 and calls == [1, 2] and all(c.closed for c in made)
+              and E._CLIENT is None,
+              "重试失败的 client 不留守：两只都 close、_CLIENT 置 None",
+              f"made={len(made)} calls={calls} closed={[c.closed for c in made]} "
+              f"cur={E._CLIENT}")
+        # 下一个请求应当拿到全新的 client（不是上一只已失效的）
+        r = E._call(lambda c: c.tag)
+        check(r == 3 and len(made) == 3,
+              "下一次请求新建第 3 只 client（不复用失效的第 2 只）",
+              f"r={r} made={len(made)}")
+
+        # ⑥ 失效 client 的 close() 再抛超时被吞掉，不挡重建
+        _install()
+        closer = E._new_client()
+        closer.close_raises = True
+        E._CLIENT = closer
+        calls = []
+
+        def _flaky2(c):
+            calls.append(c.tag)
+            if c.tag == 1:
+                raise ResponseTimeoutError("x")
+            return "ok3"
+
+        r = E._call(_flaky2)
+        check(r == "ok3" and calls == [1, 2],
+              "失效 client 的 close() 再抛超时不影响重建",
+              f"r={r} calls={calls}")
+
+        # ⑦ 非传输异常（真 bug）不重试、不丢连接，原样上抛
+        _install()
+        calls = []
+
+        def _bug(c):
+            calls.append(c.tag)
+            raise ValueError("bug")
+
+        raised = None
+        try:
+            E._call(_bug)
+        except Exception as exc:      # 宽捕获：被包成别的异常也要落到 check
+            raised = exc
+        check(type(raised) is ValueError and calls == [1] and len(made) == 1
+              and E._CLIENT is made[0] and not made[0].closed,
+              "非传输异常不重试不丢连接（ValueError 原样上抛）",
+              f"raised={raised!r} calls={calls} made={len(made)} "
+              f"cur={E._CLIENT and E._CLIENT.tag}")
+
+        # ⑧ 数据源领域异常不重试、原样穿透（不包成「连接不可用」）
+        _install()
+        calls = []
+
+        def _empty(c):
+            calls.append(c.tag)
+            raise E.DataFetchError("eltdx 未返回分钟线: sh000001")
+
+        raised = None
+        try:
+            E._call(_empty)
+        except Exception as exc:
+            raised = exc
+        check(type(raised) is E.DataFetchError and "未返回分钟线" in str(raised)
+              and calls == [1],
+              "DataFetchError 不重试、原样穿透（不误包成连接故障）",
+              f"raised={raised!r} calls={calls}")
+
+        # ⑨ 静态契约：不再用 thread-local、共享 client 有 Lock、eltdx 仍惰性 import
+        src = read(os.path.join(REPO_ROOT, "App", "AppEnergy.py"))
+        check("threading.local" not in src and "_LOCAL" not in src,
+              "AppEnergy 不再使用 thread-local client")
+        check("_CLIENT_LOCK = threading.Lock()" in src
+              and "with _CLIENT_LOCK:" in src,
+              "共享 client 由模块级 _CLIENT_LOCK 串行化")
+        check(re.search(r"^from eltdx import", src, re.M) is None,
+              "eltdx 仍是函数内惰性 import（缺包不影响 App 启动）")
+    finally:
+        E._new_client = orig_new
+        E._CLIENT = orig_client
+
+
+# ═══════════════════════════════════════════════════════════════════════
 def main():
     print("===== 盘中量能面板契约护栏 =====")
     test_static()
     test_real_render()
     test_energy_behavior()
+    test_shared_client_connection()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:
         for f in _FAILURES:

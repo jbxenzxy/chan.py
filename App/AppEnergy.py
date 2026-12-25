@@ -9,7 +9,11 @@ App/AppEnergy.py —— 预测量能功能域（沪深京盘中预测量能）
 本模块是**盘中实时**口径，数据全部来自 eltdx 7709 行情通道。
 
 数据源（在线，无本地兜底）：
-  - eltdx TdxClient（项目已要求 eltdx>=3.3.2，与 AppMargin 同一条依赖）
+  - eltdx TdxClient（项目已要求 eltdx>=3.3.2，与 AppMargin 同一条依赖）。
+    ⚠️ 每个 client 的**首次行情请求**会先拉 0x044d 全市场代码表加载价格精度
+    （`_ensure_decimals → codes.all`：sh 19 页 / sz 17 页 / bj 2 页，整组页
+    共用一个请求 deadline）⇒ 全进程只留一个 client、串行复用（见「共享行情
+    连接」节）。2026-12-25 实测：冷启动 2.65s、热快照 0.07s。
   - 实时累计成交额：quotes.get_snapshots(["sh000001","sz399001","bj899050"])
     三只指数的 QuoteSnapshot.amount（元）相加 = 沪深京合计成交额。
   - 当日/历史分钟成交额：bars.get(code, period="1m", count=..., all_pages=True)
@@ -46,9 +50,11 @@ r 表缓存：落 {app_data_dir}/energy_ratio.json，每天收盘后首次请求
 （重建走全量翻页：三只各约 3~4s、合计约 10s，不能每请求都拉）。
 实时快照 2s TTL、当日分钟线 60s TTL，避免前端轮询打穿行情主站。
 
-锁：本模块**无锁**。只读在线行情 + 算统计，不进 CChan 引擎、不写共享状态；
-缓存是模块级 dict 的键级赋值 / 整体替换（GIL 下单键写原子），不做「读-改-写」
-序列、也不原地 append —— 读方最坏读到「新 cum 配旧 ts」，多拉一次行情。
+锁：`_CLIENT_LOCK` 只保护 eltdx 行情连接（共享 client 的创建 / 重建与调用
+串行化，见下方「共享行情连接」节）。其余只读在线行情 + 算统计，不进 CChan
+引擎、不写共享状态；缓存是模块级 dict 的键级赋值 / 整体替换（GIL 下单键写
+原子），不做「读-改-写」序列、也不原地 append —— 读方最坏读到「新 cum 配旧
+ts」，多拉一次行情。
 """
 import json
 import os
@@ -89,8 +95,11 @@ _RATIO_HALFLIFE = 10.0
 _RATIO_OUTLIER_MAD = 4.0
 _RATIO_OUTLIER_MIN = 0.08
 
-# eltdx 连接超时（秒）。主站握手 + 一条请求的保守上限
-_TDX_TIMEOUT_SEC = 8.0
+# eltdx 单请求端到端 deadline（秒；覆盖排队 / 连接 / 握手 / 发送 / 响应）。
+# 首次行情请求要在一个请求里翻完 0x044d 代码表（sh 19 页 / sz 17 页 / bj 2 页，
+# 整组页共用一个 deadline）：2026-12-25 实测冷启动 2.65s、热快照 0.07s。
+# 8s 只给到 ~350ms/页，主站一慢就把冷启动打成 ResponseTimeout；留 12s。
+_TDX_TIMEOUT_SEC = 12.0
 
 # 行情主站快照实测约 1.3 秒刷新一次（2026-11-26 13:00 盘中 60s 窗口、0.45s
 # 轮询分辨率下检出 45 次变化，间隔中位 1.37s）。TTL 取 2s：既贴身跟随主站，
@@ -140,40 +149,82 @@ def _new_client():
     return TdxClient(timeout=_TDX_TIMEOUT_SEC)
 
 
-# 线程内常驻连接（thread-local，不跨线程共享 ⇒ 无需锁）。
-# 为什么必须复用：eltdx 首次请求要建 TCP + 7709 握手，实测 3.2s；握手完成后
-# 单次快照只要 0.05s。若每个请求都新建，前端 3s 轮询会退化成「每次 3 秒」，
-# 还会反复占用主站握手名额。thread-local 让每个线程各持一条，既无共享状态，
-# 又不用把连接生命周期挂到调用方身上。
-_LOCAL = threading.local()
+# ── 共享行情连接（全进程一个 TdxClient，`_CLIENT_LOCK` 串行化）──────────
+# 为什么共享：eltdx 对**每个 client 的首次行情请求**会先翻 0x044d 全市场代码
+# 表加载价格精度（`_ensure_decimals → codes.all`，sh 19 页 / sz 17 页 / bj 2
+# 页，整组页共用一个 deadline；2026-12-25 实测冷启动 2.65s、热快照 0.07s）。
+# 旧写法按线程各持一个（thread-local）⇒ 每个新工作线程都要重付这份全市场
+# 代码表；并发轮询 / 超时重试时多个 client 同时翻页，把一次抖动放大成连续
+# ResponseTimeout。
+# 为什么串行：eltdx client 在任一次请求超时/失败后即失效（实测下一次直接抛
+# ConnectionClosedError「7709 runtime command channel is closed」，连 close()
+# 都会再抛超时）⇒ 失败后只能整只丢弃重建；重建要 close 旧 client，若还有别
+# 的线程在途会把它也打成 channel closed。本模块热路径 0.07s、轮询 ≥3s，串行
+# 无代价。
+_CLIENT_LOCK = threading.Lock()
+_CLIENT = None
 
 
-def _client():
-    cli = getattr(_LOCAL, "cli", None)
-    if cli is None:
-        cli = _new_client()
-        _LOCAL.cli = cli
-    return cli
+def _client_locked():
+    """取共享 client（须持 `_CLIENT_LOCK`）"""
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = _new_client()
+    return _CLIENT
 
 
-def _drop_client():
-    cli = getattr(_LOCAL, "cli", None)
-    _LOCAL.cli = None
+def _drop_client_locked():
+    """丢弃并关闭共享 client（须持 `_CLIENT_LOCK`）；失效 client 的 close 会再抛超时"""
+    global _CLIENT
+    cli, _CLIENT = _CLIENT, None
     if cli is not None:
         try:
             cli.close()
-        except Exception:      # noqa: BLE001 —— 关闭失败不影响重建
+        except Exception:      # noqa: BLE001 —— 已失效的 client close() 会再抛超时
             pass
 
 
+# eltdx 传输层异常（按**类名**识别，不 import eltdx —— 缺包 / 旧版也要能跑）。
+# 命中任一 MRO 类名才算「行情连接异常」；真 bug（TypeError 等）原样穿透、不重试。
+_TRANSPORT_EXC_NAMES = frozenset({
+    "TransportError", "ResponseTimeoutError", "ConnectionClosedError",
+    "PoolBusyError", "PushOverflowError", "TransportCloseTimeoutError",
+    "ProtocolError",
+})
+
+
+def _is_transport_exc(exc) -> bool:
+    if isinstance(exc, OSError):
+        return True
+    return any(cls.__name__ in _TRANSPORT_EXC_NAMES for cls in type(exc).__mro__)
+
+
 def _call(fn):
-    """在当前线程的常驻连接上执行 fn(client)；连接失效时重建一次重试。"""
-    try:
-        return fn(_client())
-    except Exception as exc:   # noqa: BLE001 —— 主站断连/超时统一在此重建
-        log.warning(f"[预测量能] 行情连接异常，重建后重试: {exc}")
-        _drop_client()
-        return fn(_client())
+    """在共享行情连接上执行 fn(client)；连接异常时丢弃重建一次重试。
+
+    重试仍失败 ⇒ 把重试用的 client 也丢弃（它同样已失效，留着只会让下一个
+    请求再吃一次「runtime command channel is closed」），并把异常收敛成
+    DataFetchError（502 结构化 JSON，不再让 FrontAPI 兜底打整屏 traceback）。
+    非传输异常（真 bug）不重试、不丢连接，原样上抛。
+    """
+    with _CLIENT_LOCK:
+        try:
+            return fn(_client_locked())
+        except Exception as exc:
+            if not _is_transport_exc(exc):
+                raise
+            log.warning(f"[预测量能] 行情连接异常，重建后重试: {exc}")
+            _drop_client_locked()
+            try:
+                return fn(_client_locked())
+            except Exception as retry_exc:
+                _drop_client_locked()
+                if not _is_transport_exc(retry_exc):
+                    raise
+                log.warning(f"[预测量能] 行情连接重建后仍失败: {retry_exc}")
+                raise DataFetchError(
+                    f"eltdx 行情连接不可用（重建重试后仍失败）: {retry_exc}"
+                ) from retry_exc
 
 
 def _fetch_minute_days(client, code: str) -> dict:
@@ -466,20 +517,25 @@ def _live() -> dict:
     其中 prev_day/prev_total 是「展示日的前一个交易日」及其总量 —— 基准与曲线
     同源，两者一起进 60s 缓存，不会出现「曲线换了日、基准还停在上一版」。
     """
-    now = time.time()
-    minute_fresh = bool(_MINUTE_CACHE["cum"]) and (now - _MINUTE_CACHE["ts"] < _MINUTE_TTL_SEC)
-    snap_fresh = _SNAP_CACHE["amount"] > 0 and (now - _SNAP_CACHE["ts"] < _SNAP_TTL_SEC)
+    def _minute_stale():
+        return not (bool(_MINUTE_CACHE["cum"])
+                    and time.time() - _MINUTE_CACHE["ts"] < _MINUTE_TTL_SEC)
 
-    if not (minute_fresh and snap_fresh):
+    def _snap_stale():
+        return not (_SNAP_CACHE["amount"] > 0
+                    and time.time() - _SNAP_CACHE["ts"] < _SNAP_TTL_SEC)
+
+    if _minute_stale() or _snap_stale():
         def _pull(client):
-            if not minute_fresh:
+            # 到锁内再判一次：等锁期间别的请求可能已把缓存刷新（`_call` 串行化）
+            if _minute_stale():
                 day, cum, _, prev_day, prev_total = _fetch_today_minutes(client)
                 _MINUTE_CACHE["day"] = day
                 _MINUTE_CACHE["cum"] = cum
                 _MINUTE_CACHE["prev_day"] = prev_day
                 _MINUTE_CACHE["prev_total"] = prev_total
                 _MINUTE_CACHE["ts"] = time.time()
-            if not snap_fresh:
+            if _snap_stale():
                 _SNAP_CACHE["amount"] = _fetch_snapshot_total(client)
                 _SNAP_CACHE["ts"] = time.time()
         _call(_pull)
