@@ -937,6 +937,29 @@ def test_shared_client_connection():
               "下一次请求新建第 3 只 client（不复用失效的第 2 只）",
               f"r={r} made={len(made)}")
 
+        # ⑤b 重试分支抛非传输异常（真 bug）：不丢刚建的新 client，原样上抛
+        _install()
+        calls = []
+
+        def _flaky_then_bug(c):
+            calls.append(c.tag)
+            if c.tag == 1:
+                raise ResponseTimeoutError("7709 response timed out during response")
+            raise ValueError("bug on fresh client")
+
+        raised = None
+        try:
+            E._call(_flaky_then_bug)
+        except Exception as exc:
+            raised = exc
+        check(type(raised) is ValueError and calls == [1, 2] and len(made) == 2
+              and made[0].closed and not made[1].closed
+              and E._CLIENT is made[1],
+              "重试分支非传输异常：新 client 不丢、ValueError 原样上抛",
+              f"raised={raised!r} calls={calls} made={len(made)} "
+              f"closed={[c.closed for c in made]} "
+              f"cur={E._CLIENT and E._CLIENT.tag}")
+
         # ⑥ 失效 client 的 close() 再抛超时被吞掉，不挡重建
         _install()
         closer = E._new_client()

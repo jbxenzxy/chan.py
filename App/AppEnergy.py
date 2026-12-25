@@ -55,6 +55,11 @@ r 表缓存：落 {app_data_dir}/energy_ratio.json，每天收盘后首次请求
 引擎、不写共享状态；缓存是模块级 dict 的键级赋值 / 整体替换（GIL 下单键写
 原子），不做「读-改-写」序列、也不原地 append —— 读方最坏读到「新 cum 配旧
 ts」，多拉一次行情。
+排队代价（故障场景）：主站故障时每次 `_call` 最坏 2×`_TDX_TIMEOUT_SEC`
+（首试超时 + 重建重试超时），全程持锁 ⇒ 其余请求在 `_CLIENT_LOCK` 上排队，
+N 个积压请求最坏 ≈N×2×12s 才逐个返回 DataFetchError；当前**没有**「连续失败
+后短路段」缓存，这是拿故障期隔离性换健康期零冷启动的取舍（旧 thread-local
+版各线程独立、单线程最坏 16s 不传染，但每个新线程都要重付 2.65s 代码表）。
 """
 import json
 import os
@@ -159,8 +164,9 @@ def _new_client():
 # 为什么串行：eltdx client 在任一次请求超时/失败后即失效（实测下一次直接抛
 # ConnectionClosedError「7709 runtime command channel is closed」，连 close()
 # 都会再抛超时）⇒ 失败后只能整只丢弃重建；重建要 close 旧 client，若还有别
-# 的线程在途会把它也打成 channel closed。本模块热路径 0.07s、轮询 ≥3s，串行
-# 无代价。
+# 的线程在途会把它也打成 channel closed。本模块热路径 0.07s、轮询 ≥3s，健康
+# 时串行无代价；主站故障时每次 `_call` 最坏 2×`_TDX_TIMEOUT_SEC` 都持锁，其余
+# 请求逐个排队（N 个积压最坏 ≈N×2×12s，无连续失败短路），见模块 docstring「锁」。
 _CLIENT_LOCK = threading.Lock()
 _CLIENT = None
 
@@ -202,9 +208,11 @@ def _is_transport_exc(exc) -> bool:
 def _call(fn):
     """在共享行情连接上执行 fn(client)；连接异常时丢弃重建一次重试。
 
-    重试仍失败 ⇒ 把重试用的 client 也丢弃（它同样已失效，留着只会让下一个
-    请求再吃一次「runtime command channel is closed」），并把异常收敛成
-    DataFetchError（502 结构化 JSON，不再让 FrontAPI 兜底打整屏 traceback）。
+    重试分支同理：重试用的 client 是刚重建的新连接，其上若抛非传输异常（真 bug）
+    ⇒ 不丢弃、原样上抛（与首次调用「非传输异常不丢连接」同一口径）；只有重试仍
+    是传输失败才丢弃它（它同样已失效，留着只会让下一个请求再吃一次「runtime
+    command channel is closed」）并收敛成 DataFetchError（502 结构化 JSON，不再
+    让 FrontAPI 兜底打整屏 traceback）。
     非传输异常（真 bug）不重试、不丢连接，原样上抛。
     """
     with _CLIENT_LOCK:
@@ -218,9 +226,9 @@ def _call(fn):
             try:
                 return fn(_client_locked())
             except Exception as retry_exc:
-                _drop_client_locked()
                 if not _is_transport_exc(retry_exc):
                     raise
+                _drop_client_locked()
                 log.warning(f"[预测量能] 行情连接重建后仍失败: {retry_exc}")
                 raise DataFetchError(
                     f"eltdx 行情连接不可用（重建重试后仍失败）: {retry_exc}"
