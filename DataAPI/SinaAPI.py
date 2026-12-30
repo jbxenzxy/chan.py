@@ -54,6 +54,8 @@ def fetch_a_names(mkt_code_pairs, batch_size=50, timeout=15, interval=0.3):
       - 有批次返回 hq_str_sys_auth="FAILED" → WARNING（参数畸形/鉴权，提示核查拼参）；
       - 有批次请求异常（网络/HTTP 错误）→ WARNING（接口可用性）；
       - 其余只有空行情串 → INFO（代码格式正确但新浪无行情，如通达信 99xxxx 内部指数）。
+    部分批次无有效返回（其余批次成功）同样留痕：含 FAILED/请求异常 → WARNING，
+    仅部分批次空行情 → INFO。
     """
     if not mkt_code_pairs:
         return {}
@@ -134,4 +136,19 @@ def fetch_a_names(mkt_code_pairs, batch_size=50, timeout=15, interval=0.3):
                 f"[股名刷新] 新浪A股 {batch_count} 批均无行情记录（共请求 {total} 只，"
                 f"如 {sample}） —— 拼参与鉴权正常，代码格式合法但新浪无行情"
                 f"（如通达信 99xxxx 内部指数），已跳过")
+    elif auth_failed_batches or error_batches or empty_batches:
+        # 部分批次无有效返回：只统计整批全空会漏掉混合场景（如 1 批 FAILED + 其余成功），
+        # 含 FAILED/请求异常 → WARNING；仅部分批次新浪无行情 → INFO
+        detail = []
+        if auth_failed_batches:
+            detail.append(f'{auth_failed_batches} 批返回 hq_str_sys_auth="FAILED"'
+                          f"（list= 参数畸形或鉴权未通过）")
+        if error_batches:
+            detail.append(f"{error_batches} 批请求异常（最后错误: {last_error}）")
+        if empty_batches:
+            detail.append(f"{empty_batches} 批无行情记录")
+        log_fn = log.warning if (auth_failed_batches or error_batches) else log.info
+        log_fn(
+            f"[股名刷新] 新浪A股部分批次无有效返回（共 {batch_count} 批，"
+            f"请求 {total} 只，已取回 {len(result)} 只名称） —— " + "；".join(detail))
     return result

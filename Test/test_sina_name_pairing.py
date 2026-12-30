@@ -22,7 +22,8 @@
   ② 两种入参顺序（(code, market) / (market, code)）都归一为同一正确 URL;
   ③ 解析结果落到 `market+code` 键;
   ④ 整批 `sys_auth="FAILED"` → WARNING（参数/鉴权异常）；整批空行情串 → 仅 INFO
-    （不报 WARNING）；⑤ 跨批（>batch_size）时每一批的 URL 都正确。
+    （不报 WARNING）；④b/④c 覆盖整批空串与部分批次失败（FAILED→WARNING、
+    空行情→INFO，其余成功结果保留）；⑤ 跨批（>batch_size）时每一批的 URL 都正确。
 
 运行：python Test/test_sina_name_pairing.py     # 非 0 退出即失败
 """
@@ -99,6 +100,16 @@ def _make_empty_quote_urlopen(code):
 
     def _fake(req, timeout=None):                           # noqa: ARG001
         return _FakeResp(f'var hq_str_{code}="";\n'.encode("gbk"))
+
+    return _fake
+
+
+def _make_sequenced_urlopen(payloads):
+    """按批次依次返回预置响应（验证部分批次失败/空行情时的留痕）。"""
+    seq = iter(payloads)
+
+    def _fake(req, timeout=None):                           # noqa: ARG001
+        return _FakeResp(next(seq))
 
     return _fake
 
@@ -195,6 +206,47 @@ def test_unknown_codes_empty_quote_only_info():
         ok, f"警告数={len(warns)} INFO数={len(infos)} 返回={got!r}")
 
 
+def test_partial_failure_logged():
+    """④c 部分批次 FAILED / 空行情、其余成功 → 分别 WARNING / INFO 留痕，结果保留"""
+    lg = logging.getLogger("DataAPI.SinaAPI")
+    old_level = lg.level
+    cap = _Captured()
+    lg.addHandler(cap)
+    lg.setLevel(logging.INFO)
+    good = 'var hq_str_sh600519="贵州茅台,1";\n'.encode("gbk")
+    try:
+        with _patched_urlopen([], responder=_make_sequenced_urlopen([
+                good, b'var hq_str_sys_auth="FAILED";\n'])):
+            got_fail = SinaAPI.fetch_a_names([("600519", "sh"), ("000001", "sz")],
+                                             batch_size=1, interval=0)
+    finally:
+        lg.removeHandler(cap)
+        lg.setLevel(old_level)
+    warns_fail = [r.getMessage() for r in cap.records if r.levelno >= logging.WARNING]
+    ok_fail = (got_fail == {"sh600519": "贵州茅台"} and len(warns_fail) == 1
+               and "部分批次无有效返回" in warns_fail[0] and "sys_auth" in warns_fail[0])
+
+    cap2 = _Captured()
+    lg.addHandler(cap2)
+    lg.setLevel(logging.INFO)
+    try:
+        with _patched_urlopen([], responder=_make_sequenced_urlopen([
+                good, b'var hq_str_sz000001="";\n'])):
+            got_empty = SinaAPI.fetch_a_names([("600519", "sh"), ("000001", "sz")],
+                                              batch_size=1, interval=0)
+    finally:
+        lg.removeHandler(cap2)
+        lg.setLevel(old_level)
+    warns_empty = [r for r in cap2.records if r.levelno >= logging.WARNING]
+    infos_empty = [r.getMessage() for r in cap2.records if r.levelno == logging.INFO]
+    ok_empty = (got_empty == {"sh600519": "贵州茅台"} and not warns_empty
+                and any("部分批次无有效返回" in m and "无行情记录" in m for m in infos_empty))
+    rec("④c", "部分批次 FAILED → WARNING、部分空行情 → INFO（其余成功结果保留）",
+        ok_fail and ok_empty,
+        f"FAILED告警={len(warns_fail)} 空行情告警={len(warns_empty)} "
+        f"返回={got_fail!r}/{got_empty!r}")
+
+
 def test_batching_keeps_correct_order():
     """⑤ 跨批（60 只 / batch_size=50）时每批 URL 都正确"""
     urls = []
@@ -249,7 +301,7 @@ def main():
     print("=" * 64)
     for fn in (test_url_order_is_market_first, test_reversed_input_normalized,
                test_result_key_is_market_plus_code, test_invalid_codes_yield_warning,
-               test_unknown_codes_empty_quote_only_info,
+               test_unknown_codes_empty_quote_only_info, test_partial_failure_logged,
                test_batching_keeps_correct_order,
                test_sh_sz_same_bare_code_not_lost):
         try:
