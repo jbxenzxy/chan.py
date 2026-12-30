@@ -64,6 +64,7 @@ def fetch_a_names(mkt_code_pairs, batch_size=50, timeout=15, interval=0.3):
     total = len(mkt_code_pairs)
     batch_count = 0
     empty_batches = 0
+    pure_empty_batches = 0
     auth_failed_batches = 0
     error_batches = 0
     last_error = ""
@@ -73,6 +74,8 @@ def fetch_a_names(mkt_code_pairs, batch_size=50, timeout=15, interval=0.3):
         batch_num = i // batch_size + 1
         batch_count += 1
         parsed_here = 0
+        batch_auth_failed = False
+        batch_request_failed = False
         requested_codes = [f"{market}{code}" for code, market in batch]
         if len(requested_sample) < 5:
             requested_sample.extend(requested_codes[:5 - len(requested_sample)])
@@ -87,6 +90,7 @@ def fetch_a_names(mkt_code_pairs, batch_size=50, timeout=15, interval=0.3):
             content = resp.read().decode("gbk", errors="ignore")
             if 'sys_auth="FAILED"' in content:
                 auth_failed_batches += 1
+                batch_auth_failed = True
             for line in content.strip().split("\n"):
                 line = line.strip()
                 if not line or "=" not in line:
@@ -110,15 +114,23 @@ def fetch_a_names(mkt_code_pairs, batch_size=50, timeout=15, interval=0.3):
                         break
         except Exception as e:
             error_batches += 1
+            batch_request_failed = True
             last_error = f"{type(e).__name__}: {e}"
             log.info(f"[股名刷新] 新浪A股批次{batch_num}失败: {e}")
         if parsed_here == 0:
             empty_batches += 1
+            if not batch_auth_failed and not batch_request_failed:
+                pure_empty_batches += 1
         if interval and i + batch_size < total:
             time.sleep(interval)
     if batch_count and empty_batches == batch_count:
         if auth_failed_batches:
-            extra_err = f"；另有 {error_batches} 批请求异常" if error_batches else ""
+            extra_parts = []
+            if error_batches:
+                extra_parts.append(f"{error_batches} 批请求异常（最后错误: {last_error}）")
+            if pure_empty_batches:
+                extra_parts.append(f"{pure_empty_batches} 批无行情记录")
+            extra_err = ("；另有 " + "、".join(extra_parts)) if extra_parts else ""
             log.warning(
                 f"[股名刷新] 新浪A股 {batch_count} 批全部无有效返回（共请求 {total} 只）"
                 f' —— {auth_failed_batches} 批返回 hq_str_sys_auth="FAILED"'
@@ -126,27 +138,29 @@ def fetch_a_names(mkt_code_pairs, batch_size=50, timeout=15, interval=0.3):
                 f"请核查 SinaAPI 拼参顺序 / Referer{extra_err}；"
                 f'注：格式合法但新浪无行情的代码只返回空串 hq_str_xxx=""，不会出现 FAILED')
         elif error_batches:
+            extra_empty = f"；另有 {pure_empty_batches} 批无行情记录" if pure_empty_batches else ""
             log.warning(
                 f"[股名刷新] 新浪A股 {batch_count} 批全部无有效返回（共请求 {total} 只）"
                 f" —— {error_batches} 批请求异常（最后错误: {last_error}），"
-                f"请核查网络或新浪接口可用性")
+                f"请核查网络或新浪接口可用性{extra_empty}")
         else:
             sample = ", ".join(requested_sample)
             log.info(
                 f"[股名刷新] 新浪A股 {batch_count} 批均无行情记录（共请求 {total} 只，"
                 f"如 {sample}） —— 拼参与鉴权正常，代码格式合法但新浪无行情"
                 f"（如通达信 99xxxx 内部指数），已跳过")
-    elif auth_failed_batches or error_batches or empty_batches:
+    elif auth_failed_batches or error_batches or pure_empty_batches:
         # 部分批次无有效返回：只统计整批全空会漏掉混合场景（如 1 批 FAILED + 其余成功），
-        # 含 FAILED/请求异常 → WARNING；仅部分批次新浪无行情 → INFO
+        # 含 FAILED/请求异常 → WARNING；仅部分批次新浪无行情 → INFO。
+        # 三类计数互斥：FAILED/异常批不再重复计入「无行情记录」
         detail = []
         if auth_failed_batches:
             detail.append(f'{auth_failed_batches} 批返回 hq_str_sys_auth="FAILED"'
                           f"（list= 参数畸形或鉴权未通过）")
         if error_batches:
             detail.append(f"{error_batches} 批请求异常（最后错误: {last_error}）")
-        if empty_batches:
-            detail.append(f"{empty_batches} 批无行情记录")
+        if pure_empty_batches:
+            detail.append(f"{pure_empty_batches} 批无行情记录")
         log_fn = log.warning if (auth_failed_batches or error_batches) else log.info
         log_fn(
             f"[股名刷新] 新浪A股部分批次无有效返回（共 {batch_count} 批，"

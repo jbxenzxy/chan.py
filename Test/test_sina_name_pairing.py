@@ -224,7 +224,8 @@ def test_partial_failure_logged():
         lg.setLevel(old_level)
     warns_fail = [r.getMessage() for r in cap.records if r.levelno >= logging.WARNING]
     ok_fail = (got_fail == {"sh600519": "贵州茅台"} and len(warns_fail) == 1
-               and "部分批次无有效返回" in warns_fail[0] and "sys_auth" in warns_fail[0])
+               and "部分批次无有效返回" in warns_fail[0] and "sys_auth" in warns_fail[0]
+               and "1 批返回" in warns_fail[0] and "无行情记录" not in warns_fail[0])
 
     cap2 = _Captured()
     lg.addHandler(cap2)
