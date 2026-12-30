@@ -44,6 +44,9 @@ from App.AppUtils import RSI_CYCLE, RSI_OVERBOUGHT, RSI_OVERSOLD, calculate_rsi
 # 板块成分读取（扫描来源 page_index）
 from DataAPI.TdxAPI import get_index_stocks
 
+# 概念板块指数读取（扫描来源 tdxgn：infoharbor_block.dat 的 #GN_ 段头）
+from DataAPI.TdxAPI import read_infoharbor_concept_indices
+
 # 流通市值批量获取（A 股走 eltdx；该口径本就只覆盖 A 股，无需按市场分流）
 from DataAPI.ElTdxAPI import fetch_float_mc
 
@@ -634,6 +637,32 @@ def read_tdxhy_l3_indices():
     return app_data.tdxhy_l3_indices()
 
 
+# 概念板块来源剔除的「非题材」板块（#GN_ 全量里混入的定义类板块，用户 2026-12-30 拍板）：
+# 通达信88 / ST板块 / 次新股 / 含H股 / 含B股 / 含GDR / 含可转债。
+_CONCEPT_NON_THEME_CODES = frozenset({
+    "880515", "880516", "880529", "880501", "880502", "880634", "880524",
+})
+
+
+def read_concept_indices():
+    """返回概念板块指数列表（扫描来源 tdxgn；扫描对象是 880xxx 概念指数自身的 K 线，
+    与板块指数2/3 返回指数名单本身同构，不是把成分股摊平）。
+
+    代码集合与题材归属以 infoharbor_block.dat 的 #GN_ 段头为权威（不走成分股过滤，
+    否则无成分行的 880524 会被丢掉）；剔除 `_CONCEPT_NON_THEME_CODES` 的非题材项。
+    名称优先取与扫描结果行同源的名称缓存（app_data.get_stock_name，源自 tdxzs.cfg
+    全称），缓存缺失才回退 infoharbor 的简称——避免列表名与结果行/图头两个名字。
+    """
+    result = []
+    for item in read_infoharbor_concept_indices():
+        code = item.get("code", "")
+        if not code or code in _CONCEPT_NON_THEME_CODES:
+            continue
+        name = app_data.get_stock_name("sh", code) or item.get("name", "")
+        result.append({"code": code, "prefix": "1", "name": name})
+    return result
+
+
 # 全A股候选的新鲜度闸门（单位：自然日）。
 # 本地 vipdoc 只按文件名枚举，已退市 / 长期停牌票的 .day 会一直留在目录里，
 # 混进候选有两个后果：① 它们的 K 线停在停牌前，扫出来的「信号」是过期信号；
@@ -965,6 +994,7 @@ class Scanner:
             "page_index": (lambda: _debug_read_page_index_stocks(_idx_code), "成分股"),
             "tdxhy2": (read_tdxhy_l2_indices, "板块指数2"),
             "tdxhy3": (read_tdxhy_l3_indices, "板块指数3"),
+            "tdxgn": (read_concept_indices, "概念板块"),
             "all_a": (lambda: read_all_a_stocks(_freq), "全A股"),
         }
 
@@ -1062,7 +1092,7 @@ class Scanner:
             filtered = []
             for stk in merged:
                 src = stk.get("_source", "zxg")
-                if src in ("tdxhy2", "tdxhy3"):
+                if src in ("tdxhy2", "tdxhy3", "tdxgn"):
                     filtered.append(stk)
                     continue
                 code = stk.get("code", "")

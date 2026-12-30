@@ -408,7 +408,7 @@
 
         let _scanRecentDays = 1; // 最近N根K线，默认1
 
-        let _scanSources = ["zxg"]; // 多选：["zxg", "page_index", "tdxhy2", "tdxhy3"]
+        let _scanSources = ["zxg"]; // 多选：["zxg", "page_index", "tdxhy2", "tdxhy3", "tdxgn"]
 
         let _scanFreq = "d"; // 扫描周期，默认日K
 
@@ -8794,7 +8794,28 @@
                     srcSection.style.pointerEvents = "";
                 }
             }
-            // PE-Band 不再灰化「板块指数2 / 板块指数3」：881xxx 行业指数已有官方
+            // PE-Band 仅判个股 PE：880xxx 概念指数没有对应估值链（后端 AppPEPB 将其判为
+            //   非个股）⇒ 进入本模式时把「概念板块」取消勾选并置灰禁选，退出时恢复可用
+            //   与进入前的勾选态（用 DOM 节点自身属性暂存，不引模块级变量）。
+            var conceptSrc = document.querySelector('input[name="scan-source"][value="tdxgn"]');
+            if (conceptSrc) {
+                var conceptLabel = (conceptSrc.closest ? conceptSrc.closest("label") : null);
+                if (isPepb) {
+                    if (!conceptSrc.disabled) { conceptSrc._pepbWasChecked = !!conceptSrc.checked; }
+                    conceptSrc.checked = false;
+                    conceptSrc.disabled = true;
+                } else {
+                    if (conceptSrc.disabled && conceptSrc._pepbWasChecked) {
+                        conceptSrc.checked = true;
+                    }
+                    conceptSrc.disabled = false;
+                }
+                if (conceptLabel) {
+                    conceptLabel.style.opacity = isPepb ? "0.35" : "1";
+                    conceptLabel.style.pointerEvents = isPepb ? "none" : "";
+                }
+            }
+            //  PE-Band 不再灰化「板块指数2 / 板块指数3」：881xxx 行业指数已有官方
             //   PE 链（映射到申万的走 AppPEPB._sw_series，未映射的走
             //   AppPEPB._tdxhy_series），PE-Band 扫描与面板都能出结果。其余来源
             //   照旧，无需在此改勾选/禁用态。
@@ -8806,7 +8827,7 @@
 
         // 扫描来源→中文标签（多选时用顿号连接）
         function _scanSourceLabel() {
-            var map = {"zxg": "自选股", "page_index": "成分股", "tdxhy2": "板块指数2", "tdxhy3": "板块指数3", "all_a": "全A股"};
+            var map = {"zxg": "自选股", "page_index": "成分股", "tdxhy2": "板块指数2", "tdxhy3": "板块指数3", "tdxgn": "概念板块", "all_a": "全A股"};
             var labels = [];
             for (var i = 0; i < _scanSources.length; i++) {
                 labels.push(map[_scanSources[i]] || _scanSources[i]);
@@ -8817,7 +8838,8 @@
         // 全选 / 取消 扫描来源
         window.scanSourceSelectAll = function() {
             var cbs = document.querySelectorAll('input[name="scan-source"]');
-            for (var i = 0; i < cbs.length; i++) { cbs[i].checked = true; }
+            // 跳过被模式禁选的项（如 PE-Band 下的「概念板块」），否则全选会把它重新勾上
+            for (var i = 0; i < cbs.length; i++) { if (!cbs[i].disabled) cbs[i].checked = true; }
         };
 
         window.scanSourceSelectNone = function() {
@@ -9019,7 +9041,7 @@
                     var valid = [];
                     for (var i = 0; i < arr.length; i++) {
                         var v = arr[i].trim();
-                        if (v === "zxg" || v === "page_index" || v === "tdxhy2" || v === "tdxhy3" || v === "all_a") {
+                        if (v === "zxg" || v === "page_index" || v === "tdxhy2" || v === "tdxhy3" || v === "tdxgn" || v === "all_a") {
                             valid.push(v);
                         }
                     }

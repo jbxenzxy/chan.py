@@ -93,6 +93,22 @@ def _extract_fn(src, fn_name, indent="        "):
     raise AssertionError("花括号不配平: " + fn_name)
 
 
+def _extract_window_fn(src, name, indent="        "):
+    """抽 `window.<name> = function(...) {...}`（花括号配平）。"""
+    m = re.search(re.escape(indent) + r"window\." + re.escape(name) + r"\s*=\s*function\s*\(", src)
+    assert m, "抽取失败: window." + name
+    i = src.index("{", m.end())
+    depth = 0
+    for j in range(i, len(src)):
+        if src[j] == "{":
+            depth += 1
+        elif src[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[src.rfind("\n", 0, m.start()) + 1:j + 1]
+    raise AssertionError("花括号不配平: window." + name)
+
+
 def _extract_def(src, name, indent="    "):
     """按缩进切一个 Python 函数/方法体（到下一个**同缩进** def 或文件尾）。
 
@@ -900,6 +916,10 @@ def part4():
           "tdxhy2" not in fn and "tdxhy3" not in fn
           and "cb.checked = false" not in fn
           and "cb.disabled = true" not in fn, "来源仍被灰化")
+    check("④g2 pepb 模式下「概念板块」（tdxgn）取消勾选并置灰禁选（880xxx 无估值链，"
+          "用户 2026-12-30 拍板）",
+          "tdxgn" in fn and "conceptSrc.checked = false" in fn
+          and "conceptSrc.disabled = true" in fn, "概念板块未禁用")
 
     # ── 标题 / 持久化 / 分流 ──
     check("④h `_SCAN_TITLE` 收录 pepb 且 window:false（不带「最新 N 根」）",
@@ -1003,28 +1023,44 @@ def part4():
             " closest: function () { return null; }, style: {}};\n"
             "var cb3 = {value: 'tdxhy3', checked: false, disabled: false,"
             " closest: function () { return null; }, style: {}};\n"
+            "var conceptLabel = {style: {}};\n"
+            "var cbGn = {value: 'tdxgn', checked: true, disabled: false,"
+            " _pepbWasChecked: undefined,"
+            " closest: function () { return conceptLabel; }, style: {}};\n"
             "var document = {\n"
             "  getElementById: function () { return {style: {}, disabled: false, value: '3'}; },\n"
             "  querySelector: function (sel) {\n"
             "    if (sel.indexOf('scan-mode') >= 0) return {value: MODE.v};\n"
             "    if (sel.indexOf('tdxhy2') >= 0) return cb2;\n"
             "    if (sel.indexOf('tdxhy3') >= 0) return cb3;\n"
+            "    if (sel.indexOf('tdxgn') >= 0) return cbGn;\n"
             "    return null;\n"
+            "  },\n"
+            "  querySelectorAll: function (sel) {\n"
+            "    return (sel.indexOf('scan-source') >= 0) ? [cb2, cb3, cbGn] : [];\n"
             "  }\n"
             "};\n"
             "var out = [];\n"
         )
         driver = (
-            "var snap = function () { return [cb2.checked, cb2.disabled, cb3.checked, cb3.disabled]; };\n"
+            "var snap = function () { return [cb2.checked, cb2.disabled, cb3.checked, cb3.disabled,"
+            " cbGn.checked, cbGn.disabled]; };\n"
             "var s0 = snap();\n"
             "MODE.v = 'pepb'; updateScanRecentDisabled();\n"
             "var s1 = snap();\n"
+            "var lb1 = conceptLabel.style.opacity;\n"
             "MODE.v = 'lianzhang'; updateScanRecentDisabled();\n"
             "var s2 = snap();\n"
+            "var lb2 = conceptLabel.style.opacity;\n"
             "out.push('V=' + JSON.stringify([s0, s1, s2]));\n"
+            "out.push('L=' + JSON.stringify([lb1, lb2]));\n"
+            "cb2.checked = false; cb3.checked = false; cbGn.checked = false; cbGn.disabled = true;\n"
+            "scanSourceSelectAll();\n"
+            "out.push('SEL=' + JSON.stringify([cb2.checked, cb3.checked, cbGn.checked]));\n"
             "console.log(out.join('\\n'));\n"
         )
-        harness = (stub + _extract_fn(appjs, "updateScanRecentDisabled") + "\n" + driver)
+        harness = (stub + _extract_fn(appjs, "updateScanRecentDisabled") + "\n"
+                   + _extract_window_fn(appjs, "scanSourceSelectAll") + "\n" + driver)
         jf = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8")
         jf.write(harness)
         jf.close()
@@ -1042,11 +1078,15 @@ def part4():
         else:
             kv["_err"] = proc.stderr
         check("④v1 进入 pepb：板块指数2/3 的勾选与禁用态保持不变（不再取消勾选/灰化）；"
-              "退出 pepb 同样不变",
-              kv.get("V") == [[True, False, False, False],
-                              [True, False, False, False],
-                              [True, False, False, False]],
+              "概念板块取消勾选并禁选、退出 pepb 后恢复原勾选；退出 pepb 其余不变",
+              kv.get("V") == [[True, False, False, False, True, False],
+                              [True, False, False, False, False, True],
+                              [True, False, False, False, True, False]],
               kv.get("V") or kv.get("_err"))
+        check("④v2 概念板块标签灰化随模式切换（pepb 0.35 / 退出 1）",
+              kv.get("L") == ["0.35", "1"], kv.get("L") or kv.get("_err"))
+        check("④v3 「全选」跳过被禁选的来源（不会把 PE-Band 下禁用的概念板块重新勾上）",
+              kv.get("SEL") == [True, True, False], kv.get("SEL") or kv.get("_err"))
     else:
         check("node 不在位，④v 模式切换行为层 SKIP", True)
 

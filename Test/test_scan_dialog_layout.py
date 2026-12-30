@@ -2,10 +2,10 @@
 """
 「股票扫描」对话框两处布局契约：扫描来源两行 / 扫描模式两行
 ====================================================================
-需求（2026-10-12，用户指定）：
+需求（2026-10-12，用户指定；2026-12-30 追加来源第 6 项「概念板块」）：
   ⑴ 扫描来源：三行 → 两行
        第1行：自选股  成分股  全A股
-       第2行：板块指数2  板块指数3
+       第2行：板块指数2  板块指数3  概念板块
   ⑵ 扫描模式：单行 → 两行（2026-10-12 第二轮：第1行尾部追加「RSI」；
      2026-12-06 第三轮：第2行「底分型」之后插入「PE-Band」）
        第1行：标注  均线  放量  连涨  RSI
@@ -13,7 +13,7 @@
 
 实现（Frontend/app.html）：
   · 来源网格 2 列 → 3 列；并把「全A股」块移到「板块指数2」之前 —— DOM 顺序
-    zxg → page_index → all_a → tdxhy2 → tdxhy3，自动落位 = 3+2；
+    zxg → page_index → all_a → tdxhy2 → tdxhy3 → tdxgn，自动落位 = 3+3；
   · 模式容器 display:flex → 5 列网格 —— DOM 顺序不动，自动落位 = 5+4。
     追加 RSI 时实测：4 列会让 RSI 掉到第 2 行行首（第1行只剩 4 项），故必须 5 列；
     PE-Band 插在第 6 位（第2行第 2 格），"PE-Band" 7 字符与「买/卖点」同宽，单行不折。
@@ -50,7 +50,8 @@ _OK = []
 
 # 契约：DOM 顺序即落位顺序（源 = 3 列 / 模式 = 5 列网格）
 EXPECT_SOURCES = [("zxg", "自选股"), ("page_index", "成分股"), ("all_a", "全A股"),
-                  ("tdxhy2", "板块指数2"), ("tdxhy3", "板块指数3")]
+                  ("tdxhy2", "板块指数2"), ("tdxhy3", "板块指数3"),
+                  ("tdxgn", "概念板块")]
 EXPECT_MODES = [("ann", "标注"), ("ma", "均线"), ("fangliang", "放量"),
                 ("lianzhang", "连涨"), ("rsi", "RSI"), ("fx_d", "底分型"),
                 ("pepb", "PE-Band"), ("bsp", "买/卖点"), ("backtest", "回测")]
@@ -99,8 +100,8 @@ def part_static():
 
     # ── ⑴ 扫描来源 ──
     sp = pairs(src_sec, "scan-source")
-    check("① 来源 5 项、DOM 顺序 = 自选股→成分股→全A股→板块指数2→板块指数3"
-          "（3 列网格 ⇒ 第1行 自选股 成分股 全A股；第2行 板块指数2 板块指数3）",
+    check("① 来源 6 项、DOM 顺序 = 自选股→成分股→全A股→板块指数2→板块指数3→概念板块"
+          "（3 列网格 ⇒ 第1行 自选股 成分股 全A股；第2行 板块指数2 板块指数3 概念板块）",
           sp == EXPECT_SOURCES, sp)
     check("① 来源网格为 3 列",
           re.search(r'display:grid;\s*grid-template-columns:\s*1fr 1fr 1fr;', src_sec)
@@ -265,7 +266,8 @@ def part_render():
     rm = rows_of(data["modes"])
     check("① 真渲染：扫描来源**恰好 2 行**（改前为 3 行）", len(rs) == 2, rs)
     check("① 真渲染：第1行 = 自选股 成分股 全A股", rs[:1] == [["自选股", "成分股", "全A股"]], rs)
-    check("① 真渲染：第2行 = 板块指数2 板块指数3", rs[1:2] == [["板块指数2", "板块指数3"]], rs)
+    check("① 真渲染：第2行 = 板块指数2 板块指数3 概念板块",
+          rs[1:2] == [["板块指数2", "板块指数3", "概念板块"]], rs)
     check("② 真渲染：扫描模式**恰好 2 行**（改前为 1 行）", len(rm) == 2, rm)
     check("② 真渲染：第1行 = 标注 均线 放量 连涨 RSI（改前 4 项）",
           rm[:1] == [["标注", "均线", "放量", "连涨", "RSI"]], rm)
@@ -273,8 +275,8 @@ def part_render():
           rm[1:2] == [["底分型", "PE-Band", "买/卖点", "回测"]], rm)
 
     all_items = data["sources"] + data["modes"]
-    check("① 真渲染：5 个来源项全部单行（带 padding 的单行高 29px，折行会到 46+）",
-          len(data["sources"]) == 5
+    check("① 真渲染：6 个来源项全部单行（带 padding 的单行高 29px，折行会到 46+）",
+          len(data["sources"]) == 6
           and all(it["h"] <= 34 for it in data["sources"]),
           [(it["text"], it["h"]) for it in data["sources"] if it["h"] > 34])
     check("② 真渲染：9 个模式项全部单行（无 padding 的单行高 17px，折行会到 34+）",
@@ -282,7 +284,7 @@ def part_render():
           and all(it["h"] <= 26 for it in data["modes"]),
           [(it["text"], it["h"]) for it in data["modes"] if it["h"] > 26])
     box = data["box"]
-    check("② 真渲染：14 个复选项全部不越出对话框盒子",
+    check("② 真渲染：15 个复选项全部不越出对话框盒子",
           all(box["left"] <= it["left"] and it["right"] <= box["right"]
               for it in all_items),
           [(it["text"], it["left"], it["right"], box) for it in all_items
@@ -291,7 +293,7 @@ def part_render():
 
 def main():
     print("=" * 68)
-    print("扫描对话框两行布局契约（来源 3+2 / 模式 5+4）")
+    print("扫描对话框两行布局契约（来源 3+3 / 模式 5+4）")
     print("=" * 68)
     part_static()
     part_render()

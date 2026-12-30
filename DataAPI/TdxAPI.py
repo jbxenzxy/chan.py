@@ -1530,6 +1530,10 @@ def read_blk_file(blk_path):
 # ============================================================
 _INFOHARBOR_BLOCK_CACHE = None       # dict: sector_code → {"name": str, "stocks": [...]}
 _INFOHARBOR_BLOCK_CACHE_LOADED = False
+# 概念板块（#GN_ 段头全量，含无成分股行的段）单独缓存：不能复用上面那份
+# 「有成分股才保留」的过滤结果（880524 含可转债 declared=0 且无成分行，会被滤掉）
+_INFOHARBOR_GN_CACHE = None          # list: [{"code": "880501", "name": "含H股"}, ...]
+_INFOHARBOR_GN_CACHE_LOADED = False
 
 
 # 板块文件下载实现见 DataAPI/ElTdxAPI.py 的 download_block_files_via_eltdx。
@@ -1621,6 +1625,7 @@ def refresh_block_files(progress_callback=None):
       4. 任一文件刷新失败时保留旧文件。
     """
     global _INFOHARBOR_BLOCK_CACHE, _INFOHARBOR_BLOCK_CACHE_LOADED
+    global _INFOHARBOR_GN_CACHE, _INFOHARBOR_GN_CACHE_LOADED
     global _TDXHY_CACHE, _TDXHY_CACHE_LOADED
 
     vipdoc_dir = _tdx_config.get("vipdoc_dir", "")
@@ -1691,6 +1696,8 @@ def refresh_block_files(progress_callback=None):
 
     _INFOHARBOR_BLOCK_CACHE = None
     _INFOHARBOR_BLOCK_CACHE_LOADED = False
+    _INFOHARBOR_GN_CACHE = None
+    _INFOHARBOR_GN_CACHE_LOADED = False
     # 若本批次包含 tdxhy.cfg，使研究行业映射的内存缓存失效，下次扫描用新文件重读
     if "tdxhy.cfg" in block_files:
         _TDXHY_CACHE = None
@@ -1795,6 +1802,62 @@ def _read_infoharbor_blocks():
 
     _INFOHARBOR_BLOCK_CACHE = result
     _INFOHARBOR_BLOCK_CACHE_LOADED = True
+    return result
+
+
+def _parse_infoharbor_gn_indices(raw_data):
+    """解析 infoharbor_block.dat 的 #GN_ 段头，返回 [{"code", "name"}, ...]（文件序）。
+
+    只认段头（`#GN_名称,成员数,880xxx,...`），**不**要求段内有成分股行，也不能复用
+    `_parse_infoharbor_block`——后者会按「有成分股且数量自洽」过滤，把 880524
+    含可转债（段头 declared=0、无成分行）等段丢掉，而概念板块扫描的标的是
+    880xxx 指数自身的 K 线，只要段头即可。
+    """
+    result = []
+    if not raw_data:
+        return result
+    try:
+        text = raw_data.decode("gbk", errors="ignore")
+    except Exception:
+        return result
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("#GN_"):
+            continue
+        parts = line.split(",")
+        name = parts[0][len("#GN_"):].strip()
+        code = parts[2].strip() if len(parts) > 2 else ""
+        if name and re.fullmatch(r"\d{6}", code):
+            result.append({"code": code, "name": name})
+    return result
+
+
+def read_infoharbor_concept_indices():
+    """返回本地 infoharbor_block.dat 的 #GN_ 概念板块指数全量（代码 + infoharbor 名）。
+
+    名称为 infoharbor 里的**简称**（与 tdxzs.cfg 第 6 列同值）；显示名由调用方
+    （AppScan.read_concept_indices）优先取名称缓存的全称。未命中文件返回 []。
+    """
+    global _INFOHARBOR_GN_CACHE, _INFOHARBOR_GN_CACHE_LOADED
+    if _INFOHARBOR_GN_CACHE_LOADED:
+        return _INFOHARBOR_GN_CACHE or []
+
+    result = []
+    hq_cache = _get_hq_cache_dir()
+    if hq_cache:
+        path = os.path.join(hq_cache, "infoharbor_block.dat")
+        if os.path.exists(path):
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read()
+                result = _parse_infoharbor_gn_indices(raw)
+                if result:
+                    log.info(f"[概念板块] ✅ 从 infoharbor_block.dat 读取 {len(result)} 个 #GN_ 概念板块")
+            except Exception as e:
+                log.warning(f"[概念板块] ⚠️ 读取 infoharbor_block.dat 失败: {e}")
+
+    _INFOHARBOR_GN_CACHE = result
+    _INFOHARBOR_GN_CACHE_LOADED = True
     return result
 
 

@@ -25,6 +25,9 @@
   ⑧ 板块指数2/3 扫描：stock_list(source="tdxhy2"/"tdxhy3") 走真实行业
      映射数据（数量随通达信行业树变化，不写死），且不触发流通市值请求
   ⑨ 多来源合并去重：zxg + page_index 同码去重、非 zxg 来源覆盖 zxg 语义
+  ⑩ 概念板块扫描（tdxgn）：infoharbor #GN_ 段头全量（不因无成分股行被丢）→
+     剔除 7 个非题材项 → 名称优先取名称缓存、缺失回退 infoharbor；
+     stock_list 不触发流通市值请求、不走预过滤
 
 运行：python Test/test_blk_parsing.py            # 校验（run_all 组件）
       python Test/test_blk_parsing.py --update   # 兼容 run_all --update
@@ -339,6 +342,96 @@ def test_multi_source_merge(failures):
         _scan_mod.fetch_float_mc_all = orig_fetch
 
 
+def test_concept_scan(failures):
+    """⑩ 概念板块扫描（tdxgn）：#GN_ 全量 → 剔非题材 → 名称回退 → 不取市值/不预过滤"""
+    import DataAPI.TdxAPI as _tdx
+    import App.AppScan as _scan_mod
+    from App.AppScan import scanner
+    from App.AppData import app_data
+    from unittest import mock
+
+    # 样例覆盖：普通 GN / 非题材（ST板块）/ 无成分行且 declared=0（含可转债）/ FG / ZS
+    raw = (
+        "#GN_概念一,2,880001,20240101,20260101,,\n"
+        "0#000001,0#000002,\n"
+        "#GN_ST板块,1,880516,20050607,20261224,,\n"
+        "0#000010,\n"
+        "#GN_含可转债,0,880524,20050610,20261210,,\n"
+        "#FG_风格一,1,880801,20050101,20260101,,\n"
+        "0#000001,\n"
+        "#ZS_沪深300,1,000300,20050101,20260101,,\n"
+        "0#000001,\n"
+        "#GN_概念二,1,880002,20240101,20260101,,\n"
+        "0#600000,\n"
+    ).encode("gbk")
+
+    orig_vipdoc = _tdx._tdx_config.get("vipdoc_dir", "")
+    orig_cache = _tdx._INFOHARBOR_GN_CACHE
+    orig_loaded = _tdx._INFOHARBOR_GN_CACHE_LOADED
+    orig_fetch = _scan_mod.fetch_float_mc_all
+    orig_pre = _scan_mod._quick_prefilter_pass
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            hq = os.path.join(td, "T0002", "hq_cache")
+            os.makedirs(hq, exist_ok=True)
+            with open(os.path.join(hq, "infoharbor_block.dat"), "wb") as f:
+                f.write(raw)
+            _tdx.set_tdx_config(vipdoc_dir=os.path.join(td, "vipdoc"))
+            _tdx._INFOHARBOR_GN_CACHE = None
+            _tdx._INFOHARBOR_GN_CACHE_LOADED = False
+
+            got_all = _tdx.read_infoharbor_concept_indices()
+            if got_all != [
+                {"code": "880001", "name": "概念一"},
+                {"code": "880516", "name": "ST板块"},
+                {"code": "880524", "name": "含可转债"},
+                {"code": "880002", "name": "概念二"},
+            ]:
+                failures.append(f"⑩ #GN_ 段头解析不符（应删 FG/ZS、保留无成分行段）: {got_all!r}")
+                print(f"[FAIL] ⑩ #GN_ 段头: {got_all!r}")
+
+            # 名称：880001 命中名称缓存 → 用全称；880002 未命中 → 回退 infoharbor 名
+            def _fake_name(market, code):
+                return {"sh880001": "概念一全称"}.get(market + code)
+
+            with mock.patch.object(app_data, "get_stock_name", side_effect=_fake_name):
+                got = _scan_mod.read_concept_indices()
+                expect = [
+                    {"code": "880001", "prefix": "1", "name": "概念一全称"},
+                    {"code": "880002", "prefix": "1", "name": "概念二"},
+                ]
+                if got != expect:
+                    failures.append(f"⑩ 概念板块列表不符（剔非题材/名称回退）: {got!r} != {expect!r}")
+                    print(f"[FAIL] ⑩ 概念列表: {got!r}")
+
+                # stock_list 走 tdxgn：不请求流通市值、不走预过滤
+                def _boom(*a, **k):
+                    raise AssertionError("tdxgn 不应触发该调用")
+
+                _scan_mod.fetch_float_mc_all = _boom
+                _scan_mod._quick_prefilter_pass = _boom
+                res = scanner.stock_list("tdxgn")
+                stocks = res.get("stocks", [])
+                if [(s.get("code"), s.get("prefix"), s.get("_source"), s.get("name"))
+                        for s in stocks] != [
+                        ("880001", "1", "tdxgn", "概念一全称"),
+                        ("880002", "1", "tdxgn", "概念二")]:
+                    failures.append(f"⑩ stock_list(tdxgn) 条目不符: {stocks!r}")
+                    print(f"[FAIL] ⑩ stock_list(tdxgn): {stocks!r}")
+                elif res.get("errors"):
+                    failures.append(f"⑩ stock_list(tdxgn) 报来源错误: {res.get('errors')!r}")
+                    print(f"[FAIL] ⑩ stock_list(tdxgn) errors: {res.get('errors')!r}")
+                elif not any("⑩" in f for f in failures):
+                    print("[PASS] ⑩ 概念板块: #GN_ 全量 4 段 → 剔 2 个非题材 → 2 条；"
+                          "名称缓存优先/回退 infoharbor；不取市值、不预过滤")
+    finally:
+        _tdx.set_tdx_config(vipdoc_dir=orig_vipdoc) if orig_vipdoc else _tdx.set_tdx_config(vipdoc_dir="")
+        _tdx._INFOHARBOR_GN_CACHE = orig_cache
+        _tdx._INFOHARBOR_GN_CACHE_LOADED = orig_loaded
+        _scan_mod.fetch_float_mc_all = orig_fetch
+        _scan_mod._quick_prefilter_pass = orig_pre
+
+
 def main():
     ap = argparse.ArgumentParser(description="阶段 4.1 .blk 解析与自选股扫描 · 行为回归守护")
     ap.add_argument("--update", action="store_true",
@@ -357,6 +450,7 @@ def main():
     test_no_tdx_blk_regression(failures)
     test_page_index_scan(failures)
     test_tdxhy_scan(failures)
+    test_concept_scan(failures)
     test_multi_source_merge(failures)
     print("-" * 64)
     if failures:
@@ -364,7 +458,7 @@ def main():
         for f in failures:
             print(" -", f)
         return False
-    print("===== 阶段 4.1 成果防护: 全部通过（9 类守护） =====")
+    print("===== 阶段 4.1 成果防护: 全部通过（10 类守护） =====")
     return True
 
 
