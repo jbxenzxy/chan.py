@@ -4,8 +4,13 @@
 回归背景（真实事故，非假想）：
   `SinaAPI.fetch_a_names` 的入参契约是 list[(bare_code, market)]，如
   ("600519", "sh")。但拼接写成 `f"{m}{c}"`，把顺序解反 → 请求 URL 成了
-  `list=600519sh`。**新浪对非法代码返回 HTTP 200 + `hq_str_sys_auth="FAILED"`**
+  `list=600519sh`。**新浪对这种畸形参数返回 HTTP 200 + `hq_str_sys_auth="FAILED"`**
   —— 不抛异常、也没有任何 ERROR，于是 5367 只 A 股名称被静默全部丢弃。
+
+  注意区分另一种「无返回」（2026-12-30 实测）：格式合法但新浪无行情的代码
+  （如通达信内部指数 `sh999999`）返回 HTTP 200 + `var hq_str_sh999999="";`
+  空串，**不会**返回 `sys_auth="FAILED"`。整批空串属于正常现象，只应记 INFO，
+  不能当作拼参/接口异常报 WARNING。
 
   后果链：补全全失败 → 步骤5 把无名条目过滤掉 → 只剩「缓存里原有名字的」
   → 若照旧落盘 + replace_names，**完好的名称表被换成残表**，表现为
@@ -16,8 +21,8 @@
   ① 请求 URL 必须是 `sh600519`（market 前缀在 code 之前），绝不能是 `600519sh`;
   ② 两种入参顺序（(code, market) / (market, code)）都归一为同一正确 URL;
   ③ 解析结果落到 `market+code` 键;
-  ④ 整批无效返回时输出 WARNING —— 这类静默失败必须留痕;
-  ⑤ 跨批（>batch_size）时每一批的 URL 都正确。
+  ④ 整批 `sys_auth="FAILED"` → WARNING（参数/鉴权异常）；整批空行情串 → 仅 INFO
+    （不报 WARNING）；⑤ 跨批（>batch_size）时每一批的 URL 都正确。
 
 运行：python Test/test_sina_name_pairing.py     # 非 0 退出即失败
 """
@@ -58,8 +63,10 @@ def _make_fake_urlopen(urls):
     """记录每次请求的 URL；按 list= 里的代码回伪造 GBK 响应。
 
     合法代码 `sh600519` → `var hq_str_sh600519="测试名600519,...";`
-    非法代码（market 不在前，如 `600519sh`）→ 复刻新浪真实行为：
+    畸形参数（market 不在前，如 `600519sh`）→ 复刻新浪真实行为：
         返回 `var hq_str_sys_auth="FAILED";`，HTTP 仍是 200。
+    格式合法但无行情（如 `sh999999`）→ HTTP 200 + `var hq_str_sh999999="";`
+        空串（见 `_make_empty_quote_urlopen`），不会返回 FAILED。
     """
 
     def _fake(req, timeout=None):                           # noqa: ARG001
@@ -83,6 +90,15 @@ def _make_failing_urlopen():
 
     def _fake(req, timeout=None):                           # noqa: ARG001
         return _FakeResp(b'var hq_str_sys_auth="FAILED";\n')
+
+    return _fake
+
+
+def _make_empty_quote_urlopen(code):
+    """复刻「格式合法但新浪无行情」的真实响应：HTTP 200 + 空行情串，不是 FAILED。"""
+
+    def _fake(req, timeout=None):                           # noqa: ARG001
+        return _FakeResp(f'var hq_str_{code}="";\n'.encode("gbk"))
 
     return _fake
 
@@ -140,7 +156,7 @@ def test_result_key_is_market_plus_code():
 
 
 def test_invalid_codes_yield_warning():
-    """④ 整批无有效返回时必须 WARNING（让静默失败留痕），且不抛异常"""
+    """④ 整批畸形参数（sys_auth="FAILED"）必须 WARNING（让静默失败留痕），且不抛异常"""
     lg = logging.getLogger("DataAPI.SinaAPI")
     old_level = lg.level
     cap = _Captured()
@@ -153,8 +169,30 @@ def test_invalid_codes_yield_warning():
         lg.removeHandler(cap)
         lg.setLevel(old_level)
     warned = any(r.levelno >= logging.WARNING for r in cap.records)
-    rec("④", "整批无有效返回 → WARNING 留痕且不抛异常",
+    rec("④", "整批 sys_auth=FAILED → WARNING 留痕且不抛异常",
         warned and got == {}, f"warned={warned} 返回={got!r}")
+
+
+def test_unknown_codes_empty_quote_only_info():
+    """④b 格式合法但新浪无行情（空串，如 99xxxx 内部指数）→ 仅 INFO，不得报 WARNING"""
+    lg = logging.getLogger("DataAPI.SinaAPI")
+    old_level = lg.level
+    cap = _Captured()
+    lg.addHandler(cap)
+    lg.setLevel(logging.INFO)
+    urls = []
+    try:
+        with _patched_urlopen(urls, responder=_make_empty_quote_urlopen("sh999997")):
+            got = SinaAPI.fetch_a_names([("999997", "sh")])
+    finally:
+        lg.removeHandler(cap)
+        lg.setLevel(old_level)
+    warns = [r for r in cap.records if r.levelno >= logging.WARNING]
+    infos = [r.getMessage() for r in cap.records if r.levelno == logging.INFO]
+    ok = (got == {} and not warns
+          and any("均无行情记录" in m and "拼参与鉴权正常" in m for m in infos))
+    rec("④b", "整批空行情串（99xxxx 内部指数）仅 INFO 不报 WARNING",
+        ok, f"警告数={len(warns)} INFO数={len(infos)} 返回={got!r}")
 
 
 def test_batching_keeps_correct_order():
@@ -211,6 +249,7 @@ def main():
     print("=" * 64)
     for fn in (test_url_order_is_market_first, test_reversed_input_normalized,
                test_result_key_is_market_plus_code, test_invalid_codes_yield_warning,
+               test_unknown_codes_empty_quote_only_info,
                test_batching_keeps_correct_order,
                test_sh_sz_same_bare_code_not_lost):
         try:
