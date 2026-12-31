@@ -12512,7 +12512,8 @@
         // 区域底色按本土习惯红多绿空（高位便宜区淡红、低位偏贵区淡绿）。
         // 与其余五块浮层
         // 互斥（同一浮层位置）；按钮能否点由 syncDataBtnState() 按 av.panels
-        // （股票日K）决定。
+        // （股票日K）决定。取数失败时统计栏四格 / 方向状态 / 当前标题清回占位
+        // 并显示报错空态（不残留上一轮旧值）。
 // ══════════════════════════════════════════════════════════════════
 
         var _ebReqSeq = 0;
@@ -12605,11 +12606,28 @@
                     var empty = document.getElementById("equity-bond-empty");
                     var note = document.getElementById("equity-bond-note");
                     var canvas = document.getElementById("equity-bond-chart");
+                    // 失败时把上一轮的统计栏 / 方向状态 / 当前标题一并清回占位，
+                    // 避免「旧数值 + 报错空态」并存（与首次打开的占位口径一致）
+                    ["equity-bond-current", "equity-bond-percentile",
+                     "equity-bond-pe", "equity-bond-yield"].forEach(function(id) {
+                        var el = document.getElementById(id);
+                        if (el) el.textContent = "--";
+                    });
+                    var stateEl = document.getElementById("equity-bond-state");
+                    if (stateEl) {
+                        stateEl.textContent = "当前分位 --";
+                        stateEl.className = "eb-state";
+                    }
+                    var curLabel = document.getElementById("equity-bond-current-label");
+                    if (curLabel) curLabel.title = "";
                     if (empty) {
                         empty.style.display = "block";
                         empty.textContent = "加载失败: " + err.message;
                     }
-                    if (note) note.style.display = "none";
+                    if (note) {
+                        note.style.display = "none";
+                        note.textContent = "";
+                    }
                     if (canvas) {
                         var c2 = canvas.getContext("2d");
                         c2.clearRect(0, 0, canvas.width, canvas.height);

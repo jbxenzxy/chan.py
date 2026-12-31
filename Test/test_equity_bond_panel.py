@@ -37,6 +37,9 @@
        口径注（月频 + 数据源说明）/ 脏字段不上屏 / 空态 / 缺字段降级
     ⑨ 按钮灰化与开关行为（灰化守卫、互斥关闭其余五块、打开取数、再次点击关闭、
        关闭作废在途响应、可用性判据）
+    ⑩ 取数失败路径（node 真执行 loadEquityBondData 的 catch 分支）：统计栏四格 /
+       方向状态 / 当前标题清回占位 + 隐藏并清空口径注 + 报错空态；在途响应已
+       作废时失败回调不改 DOM
 
 运行：python Test/test_equity_bond_panel.py
 """
@@ -1031,12 +1034,129 @@ def test_availability():
               f"仅期货页隐藏（display={want_disp!r}）", str(r))
 
 
+FAIL_HARNESS = r"""
+var _ebReqSeq = 0;
+function mkEl(id){
+  return {id: id, textContent: "旧值", style: {display: ""}, title: "旧标题",
+          className: ""};
+}
+var els = {};
+["equity-bond-chart", "equity-bond-empty", "equity-bond-note",
+ "equity-bond-current", "equity-bond-percentile", "equity-bond-pe",
+ "equity-bond-yield", "equity-bond-state",
+ "equity-bond-current-label"].forEach(function(id){ els[id] = mkEl(id); });
+els["equity-bond-chart"].width = 660;
+els["equity-bond-chart"].height = 300;
+var cleared = 0;
+els["equity-bond-chart"].getContext = function(){
+  return {clearRect: function(){ cleared += 1; }};
+};
+var document = { getElementById: function(id){ return els[id] || null; } };
+var failMsg = "上游超时";
+function fetch(url){
+  return Promise.resolve({ ok: false, json: function(){
+    return Promise.resolve({error: failMsg});
+  }});
+}
+%FUNCS%
+function snap(tag){
+  return {tag: tag,
+          current: els["equity-bond-current"].textContent,
+          percentile: els["equity-bond-percentile"].textContent,
+          pe: els["equity-bond-pe"].textContent,
+          yld: els["equity-bond-yield"].textContent,
+          state: els["equity-bond-state"].textContent,
+          stateClass: els["equity-bond-state"].className,
+          curTitle: els["equity-bond-current-label"].title,
+          empty: els["equity-bond-empty"].textContent,
+          emptyDisplay: els["equity-bond-empty"].style.display,
+          note: els["equity-bond-note"].textContent,
+          noteDisplay: els["equity-bond-note"].style.display,
+          cleared: cleared};
+}
+function resetAll(){
+  ["equity-bond-current", "equity-bond-percentile", "equity-bond-pe",
+   "equity-bond-yield"].forEach(function(id){ els[id].textContent = "旧值"; });
+  els["equity-bond-state"].textContent = "当前 90% 分位 · 偏便宜（买入）";
+  els["equity-bond-state"].className = "eb-state cheap";
+  els["equity-bond-current-label"].title = "当前收益差（2026-12-30 收盘口径）";
+  els["equity-bond-empty"].textContent = "";
+  els["equity-bond-empty"].style.display = "";
+  els["equity-bond-note"].textContent = "旧口径注";
+  els["equity-bond-note"].style.display = "block";
+  cleared = 0;
+}
+var out = {};
+resetAll();
+loadEquityBondData();
+setTimeout(function(){
+  out.failed = snap("failed");
+  resetAll();
+  loadEquityBondData();
+  _ebReqSeq += 1;
+  setTimeout(function(){
+    out.stale = snap("stale");
+    console.log(JSON.stringify(out));
+  }, 30);
+}, 30);
+"""
+
+
+def test_failure_path():
+    node = shutil.which("node")
+    if not node:
+        check(False, "⑩ node 不在位")
+        return
+    src = read(APP_JS)
+    body = _extract_fn(src, "loadEquityBondData")
+    if body is None:
+        check(False, "⑩ 抽不到真函数 loadEquityBondData")
+        return
+    code = FAIL_HARNESS.replace("%FUNCS%", body)
+    tmpdir = tempfile.mkdtemp(prefix="equity_bond_fail_")
+    jf = os.path.join(tmpdir, "failure.js")
+    try:
+        with open(jf, "w", encoding="utf-8") as f:
+            f.write(code)
+        proc = subprocess.run([node, jf], capture_output=True, text=True,
+                              timeout=60)
+        if proc.returncode != 0:
+            check(False, "⑩ node 失败路径 harness 执行失败",
+                  (proc.stderr or proc.stdout)[:400])
+            return
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    f = out["failed"]
+    check(f["current"] == "--" and f["percentile"] == "--"
+          and f["pe"] == "--" and f["yld"] == "--",
+          "⑩ 取数失败：统计栏四格清回占位 --（不残留上一轮旧值）", str(f))
+    check(f["state"] == "当前分位 --" and f["stateClass"] == "eb-state"
+          and f["curTitle"] == "",
+          "⑩ 取数失败：方向状态回到占位中性、当前标题复位", str(f))
+    check(f["empty"] == "加载失败: 上游超时" and f["emptyDisplay"] == "block"
+          and f["note"] == "" and f["noteDisplay"] == "none"
+          and f["cleared"] == 1,
+          "⑩ 取数失败：显示报错空态、隐藏并清空口径注、清画布", str(f))
+    st = out["stale"]
+    check(st["current"] == "旧值" and st["percentile"] == "旧值"
+          and st["state"] == "当前 90% 分位 · 偏便宜（买入）"
+          and st["stateClass"] == "eb-state cheap"
+          and st["curTitle"] == "当前收益差（2026-12-30 收盘口径）"
+          and st["empty"] == "" and st["emptyDisplay"] == ""
+          and st["note"] == "旧口径注" and st["noteDisplay"] == "block"
+          and st["cleared"] == 0,
+          "⑩ 在途失败响应已作废（关闭/新请求后）：不改统计栏 / 状态 / 空态 / 画布",
+          str(st))
+
+
 def main():
     print("===== 股债收益差面板 / 后端契约护栏 =====")
     test_static()
     test_backend_sources()
     test_backend_stats()
     test_real_render()
+    test_failure_path()
     test_toggle_behavior()
     test_availability()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
