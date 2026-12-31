@@ -12504,7 +12504,9 @@
         // thresholds 与 stats 动态生成，不写死任何历史日期或数值；统计栏为
         // 当前收益差 / 历史分位 / 沪深300 PE(TTM) / 10年国债（后两项即公式两端，
         // 便于对账）。参考线 p20 / p80：≤p20 低位区（股相对债贵）、≥p80 高位区
-        // （股相对债便宜），只作历史分位参考、非机械买卖信号。与其余五块浮层
+        // （股相对债便宜），只作历史分位参考、非机械买卖信号。当前点红字自动
+        // 避让两条参考线文字（防重叠重影）；图例只写「股债收益差」（口径已在
+        // 标题栏，不重复括号）。与其余五块浮层
         // 互斥（同一浮层位置）；按钮能否点由 syncDataBtnState() 按 av.panels
         // （股票日K）决定。
 // ══════════════════════════════════════════════════════════════════
@@ -12749,6 +12751,8 @@
             ctx.fillText("收益差 %", 4, padT - 10);
 
             // 历史分位参考线（p20 低位 / p80 高位，数值随响应 thresholds 给出）
+            // 记录两条参考线文字的占位框：当前点标注要避让，防止红字叠在橙字上出重影。
+            var thLabelRects = [];
             if (isFinite(lowTh)) {
                 var ly2 = yOf(lowTh);
                 ctx.strokeStyle = "#d97706";
@@ -12762,7 +12766,10 @@
                 ctx.fillStyle = "#b45309";
                 ctx.font = "10px sans-serif";
                 ctx.textAlign = "right";
-                ctx.fillText(fmtEbThreshold(lowTh) + "% p20 低位线（股相对债贵）", W - padR - 2, ly2 - 4);
+                var lowTxt = fmtEbThreshold(lowTh) + "% p20 低位线（股相对债贵）";
+                ctx.fillText(lowTxt, W - padR - 2, ly2 - 4);
+                thLabelRects.push({x1: W - padR - 2 - ctx.measureText(lowTxt).width,
+                                   x2: W - padR - 2, y1: ly2 - 16, y2: ly2 - 1});
                 ctx.textAlign = "left";
             }
             if (isFinite(highTh)) {
@@ -12778,7 +12785,10 @@
                 ctx.fillStyle = "#b45309";
                 ctx.font = "10px sans-serif";
                 ctx.textAlign = "right";
-                ctx.fillText(fmtEbThreshold(highTh) + "% p80 高位线（股相对债便宜）", W - padR - 2, hy2 - 4);
+                var highTxt = fmtEbThreshold(highTh) + "% p80 高位线（股相对债便宜）";
+                ctx.fillText(highTxt, W - padR - 2, hy2 - 4);
+                thLabelRects.push({x1: W - padR - 2 - ctx.measureText(highTxt).width,
+                                   x2: W - padR - 2, y1: hy2 - 16, y2: hy2 - 1});
                 ctx.textAlign = "left";
             }
 
@@ -12836,13 +12846,34 @@
             ctx.font = "12px sans-serif";
             ctx.fillStyle = "#e02020";
             var curW = ctx.measureText(curTxt).width;
-            if (cx - 8 - curW >= padL) {
-                ctx.textAlign = "right";
-                ctx.fillText(curTxt, cx - 8, cy - 7);
-            } else {
-                ctx.textAlign = "left";
-                ctx.fillText(curTxt, cx + 8, cy - 7);
+            var curOnLeft = (cx - 8 - curW >= padL);
+            var curX = curOnLeft ? cx - 8 : cx + 8;
+            var curX1 = curOnLeft ? curX - curW : curX;
+            var curX2 = curX1 + curW;
+            var ebLabelHits = function(y) {
+                var r = {x1: curX1 - 2, x2: curX2 + 2, y1: y - 12, y2: y + 3};
+                // 不出画布上沿、不压到下方日期轴
+                if (r.y1 < 2 || r.y2 > padT + plotH + 2) return true;
+                for (var t = 0; t < thLabelRects.length; t++) {
+                    var q = thLabelRects[t];
+                    if (r.x1 < q.x2 && r.x2 > q.x1 && r.y1 < q.y2 && r.y2 > q.y1) return true;
+                }
+                return false;
+            };
+            // 优先点上方；若与参考线文字（橙字）重叠则依次换到点下方 / 更上方 / 更下方
+            var ebCands = [cy - 7, cy + 17, cy - 25, cy + 35];
+            var curY = ebCands[0], curClear = false;
+            for (var cc = 0; cc < ebCands.length; cc++) {
+                if (!ebLabelHits(ebCands[cc])) { curY = ebCands[cc]; curClear = true; break; }
             }
+            if (!curClear) {
+                // 候选位全冲突（极端夹击）：垫白底，至少保证红字可读
+                ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+                ctx.fillRect(curX1 - 3, curY - 12, curW + 6, 16);
+                ctx.fillStyle = "#e02020";
+            }
+            ctx.textAlign = curOnLeft ? "right" : "left";
+            ctx.fillText(curTxt, curX, curY);
             ctx.textAlign = "left";
 
             // 日期轴：约 8 个等距标签，首左对齐 / 尾右对齐
@@ -12858,9 +12889,10 @@
                 ctx.fillText(fmtEbAxisDate(dates[idx]), lx, padT + plotH + 17);
             }
 
-            // 图例（底部居中）：蓝线 = 收益差；橙虚线 = p20 / p80 分位参考线
+            // 图例（底部居中）：蓝线 = 股债收益差（口径已写在标题栏，图例不再重复括号）；
+            // 橙虚线 = p20 / p80 分位参考线
             ctx.font = "12px sans-serif";
-            var lg1 = "股债收益差（沪深300 PE(TTM)倒数 − 10年国债）";
+            var lg1 = "股债收益差";
             var lg2 = fmtEbThreshold(lowTh) + " / " + fmtEbThreshold(highTh)
                 + " 分位参考线（p20 / p80）";
             var lgW1 = 26 + ctx.measureText(lg1).width;

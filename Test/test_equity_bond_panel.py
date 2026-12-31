@@ -695,9 +695,10 @@ def test_real_render():
           and out["dashes"] >= 4,
           "⑧ 两条历史分位参考线（p20 低位 / p80 高位，虚线）带文字标注",
           str([t for t in texts if "线" in t]))
-    check("股债收益差（沪深300 PE(TTM)倒数 − 10年国债）" in texts
+    check("股债收益差" in texts
+          and not any(t.startswith("股债收益差（") for t in texts)
           and "3.79 / 6.12 分位参考线（p20 / p80）" in texts,
-          "⑧ 图例：收益差曲线 + 分位参考线")
+          "⑧ 图例：收益差曲线只写「股债收益差」（括号口径不复述）+ 分位参考线")
     date_labels = [t for t in texts if re.match(r"^\d{2}-\d{2}-\d{2}$", t)]
     check(date_labels == ["12-09-28", "15-05-29", "18-12-28",
                           "21-11-30", "26-12-30"],
@@ -711,6 +712,25 @@ def test_real_render():
           and placed_cur[0][3] == "right",
           "⑧ 当前点标注在最右端左侧（右对齐，不被画布裁掉）",
           str(placed_cur))
+
+    # 重影护栏：当前值 5.99 紧贴 p80 6.12 时，红字不能叠在橙字上（必须换位避让）
+    def _eb_box(rec):
+        w = len(rec[0]) * 6  # 与 harness 的 measureText（每字符 6px）一致
+        x1 = rec[1] - w if rec[3] == "right" else rec[1]
+        return (x1, x1 + w, rec[2] - 12, rec[2] + 3)
+
+    def _eb_hit(a, b):
+        return a[0] < b[1] and a[1] > b[0] and a[2] < b[3] and a[3] > b[2]
+
+    p80_recs = [r for r in out["placed"] if r[0].startswith("6.12% p80")]
+    p20_recs = [r for r in out["placed"] if r[0].startswith("3.79% p20")]
+    cur_box = _eb_box(placed_cur[0]) if placed_cur else None
+    check(len(p80_recs) == 1 and len(p20_recs) == 1 and cur_box is not None
+          and not _eb_hit(cur_box, _eb_box(p80_recs[0]))
+          and not _eb_hit(cur_box, _eb_box(p20_recs[0]))
+          and cur_box[2] >= 2 and cur_box[3] <= 26 + 228 + 2,
+          "⑧ 当前点红字避让 p80 / p20 橙字（不重叠，仍留在绘图区内）",
+          f"cur={placed_cur} p80={p80_recs} p20={p20_recs}")
     check("历史口径（2012-09 至今，月频）：中位 5.17%，区间 1.85%（2015-05-29）"
           " ~ 7.49%（2013-06-28）；3.79% 以下占 19.8%、6.12% 以上占 20.3%。"
           "数据源：沪深300 PE-TTM 取中证指数公司官网滚动市盈率"
@@ -758,6 +778,24 @@ def test_real_render():
           and out3["noteDisplay"] == "none"
           and out3["current"] == "5.10%" and out3["percentile"] == "99%",
           "⑧ 统计缺字段 → 两端成分显示 --、口径注隐藏、其余照常渲染", str(out3))
+
+    # 当前值紧贴 p20 低位线：红字应换到点下方避让，不能压在 p20 橙字上
+    out4, err4 = _run_node(RENDER_HARNESS, RENDER_FUNCS,
+                           {"dates": ["2012/09/28", "2016/01/29", "2026/12/30"],
+                            "erp": [5.0, 5.0, 3.85],
+                            "stats": {"current": 3.85, "current_date": "2026/12/30",
+                                      "percentile": 22.0},
+                            "thresholds": {"low": 3.79, "high": 6.12}})
+    if err4:
+        check(False, "⑧ 贴线避让 harness 执行失败", err4)
+        return
+    cur4 = [r for r in out4["placed"] if r[0] == "当前 3.85%（22% 分位）"]
+    low4 = [r for r in out4["placed"] if r[0].startswith("3.79% p20")]
+    check(len(cur4) == 1 and len(low4) == 1
+          and not _eb_hit(_eb_box(cur4[0]), _eb_box(low4[0]))
+          and cur4[0][2] > low4[0][2],
+          "⑧ 当前值贴近 p20 时红字自动下移避让橙字（不重叠）",
+          f"cur={cur4} p20={low4}")
 
 
 TOGGLE_HARNESS = r"""
