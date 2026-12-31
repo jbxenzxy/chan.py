@@ -24,7 +24,9 @@ N 年，对应面板标题栏「近5年ETF流通份额：300 / 500 / 1000 / 创�
     每次调用返回**一个统计日的全市场列表**，所以 510300/510330/510310 共用
     同一次请求：回补某一只时同一天的三只一起落缓存。
     单请求约 1.7s（akshare 每次新建连接），16 线程并发约 0.15s/日 ⇒ 首次全量
-    回补约 2~3 分钟；非交易日 / 未披露当日返回空 → 记入 no_data 不再重复请求。
+    回补约 2~3 分钟；非交易日 / 未披露当日返回空 → 记入 no_data（近 7 天按
+    120s 冷却重查；T 日当天写入的条目即使超过 7 天也再重查一次，防「尚未
+    披露」被永久封存，详见 `_needs_prefetch`）。
   - 深交所：深交所基金规模历史接口
     `https://www.szse.cn/api/report/ShowReport/data`（CATALOGID=scsj_fund_jjgm，
     jjlb=ETF，txtDm=基金代码，txtStart/txtEnd=日期区间，PAGENO=页码，列：
@@ -542,18 +544,24 @@ def _needs_prefetch(ymd: str, no_data: dict, today_iso: str) -> bool:
     - 查过且无披露（no_data）：
         · 近 7 天内的日期：可能只是尚未披露 / 节假日，超过 _RECHECK_SEC 再查一次
           （否则一旦被判 no_data 就永远补不进当日数据）；
-        · 7 天以前：按无披露定论（节假日），不再请求。
+        · 7 天以前：按无披露定论（节假日），不再请求 —— 例外见下条；
+        · 「写入日期 == 该日期」（T 日当天就查空）的 no_data：交易所 23:00 才
+          更新当日份额，T 日白天查到的「空」可能只是尚未披露，却被写成无披露；
+          若之后超过 7 天才再打开面板，原逻辑会把它当节假日封存，留下永久缺口。
+          故这类日期无论隔多久都再给一次重查机会（冷却同 _RECHECK_SEC）：
+          重查后时间戳刷新为当天（日期 > ymd），若仍为空即按无披露定论，不会
+          再次进入本分支 ⇒ 每条最多多 1 次请求，不扫历史节假日、无空转。
     """
     if ymd not in no_data:
         return True
-    recent_from = (date.fromisoformat(today_iso) - timedelta(days=_RECENT_DAYS)).isoformat()
-    if ymd < recent_from:
-        return False
     ts = no_data.get(ymd) or ""
     try:
         t = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return True
+    recent_from = (date.fromisoformat(today_iso) - timedelta(days=_RECENT_DAYS)).isoformat()
+    if ymd < recent_from and ts[:10] != ymd:
+        return False
     return (datetime.now() - t).total_seconds() >= _RECHECK_SEC
 
 

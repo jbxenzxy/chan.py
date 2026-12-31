@@ -46,8 +46,11 @@ App/AppEnergy.py —— 预测量能功能域（沪深京盘中预测量能）
 不取 r 表里的日总量：那是「建表那一刻」的快照，收盘后首次重建落在 15:00:13，
 服务端那时还没发布当日 15:00 那根（收盘集合竞价），当日的合计会少一根。
 
-r 表缓存：落 {app_data_dir}/energy_ratio.json，每天收盘后首次请求重建一次
-（重建走全量翻页：三只各约 3~4s、合计约 10s，不能每请求都拉）。
+r 表缓存：落 {app_data_dir}/energy_ratio.json。重建判据两段：收盘后首次请求
+一次（`_is_stale`，把上一交易日收进样本）；以及样本末日落后于「最近完整交易
+日」（由 live 的 day / prev_day 推出，隔 N 天后再打开也能补齐；`probed_for`
+记录已为哪个交易日重建过，源延迟时不反复拉）。重建走全量翻页：三只各约
+3~4s、合计约 10s，不能每请求都拉。
 实时快照 2s TTL、当日分钟线 60s TTL，避免前端轮询打穿行情主站。
 
 锁：`_CLIENT_LOCK` 只保护 eltdx 行情连接（共享 client 的创建 / 重建与调用
@@ -453,10 +456,10 @@ def _save_ratio_disk(data: dict) -> None:
 def _is_stale(data: dict) -> bool:
     """r(t) 缓存是否该重建
 
-    判据：**收盘后**、且样本末日落后于「最近一个已收盘交易日」才重建。正常缓存
-    在盘中（含 15:00 前）不重建 —— 已知代价：样本可能比「最近一个已收盘交易日」
-    落后多日（整夜未开机、长假、跨周末），要等收盘后那次重建才补齐；换来的是
-    盘中每个请求都不触发一次约 10s 的全量分钟线拉取。
+    判据：**收盘后**、且样本末日落后于「最近一个已收盘交易日」才重建。盘中
+    （含 15:00 前）本函数返回 False；盘中样本是否落后由 `_needs_rebuild` 按
+    `ref_iso`（最近完整交易日）另行判定并强制重建一次（隔 N 天盘中打开也能
+    补齐），两者合起来才决定 `_get_ratio` 是否重建。
 
     例外：开头两条防御分支（`trade_date` 为空、落在未来）**不看是否收盘**，盘中
     同样返回 True —— 那是缓存结构损坏 / 系统时钟回拨，宁可先重建一次。上一段的
@@ -492,23 +495,65 @@ def _now_after_close() -> bool:
     return (now.hour, now.minute) >= _PM_CLOSE
 
 
-def _get_ratio() -> dict:
-    """取 r(t) 表（内存 → 磁盘 → 重建）"""
+def _ratio_ref(day: str, prev_day: str) -> str:
+    """最近一个「完整交易日」：r 表样本末日应达到的日期。
+
+    - day == 今天（盘前 / 盘中 / 盘后）：今天的数据不完整（盘中没走完；盘后
+      15:00 那根只有收盘竞价零头，`_build_ratio` 一律把当日剔除），最近完整
+      交易日 = prev_day（上一交易日）；
+    - day != 今天（周末 / 节假日 / 今天尚无行情）：day 就是最近一个已收盘的
+      交易日，可进样本；
+    - prev_day 缺失（分钟线窗口不足两个交易日）→ 返回 ""（不额外强建表）。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    if day == today:
+        return prev_day or ""
+    return day or ""
+
+
+def _needs_rebuild(data: dict, ref_iso: str) -> bool:
+    """r(t) 缓存是否该重建：`_is_stale` + 「样本末日是否够到最近完整交易日」。
+
+    原判据盘中永远不重建（只看收盘后）：隔 N 天（整夜未开机 / 长假 / 跨周末）
+    后盘中打开，r 表仍是 N 天前的样本。追加判据 trade_date < ref_iso（最近完整
+    交易日）→ 重建，把缺的交易日补进样本。
+    防反复：重建完成即把 probed_for 记为本次 ref 落盘；若重建后仍没到 ref
+    （行情源延迟发布），同一 ref 不再重试（probed_for == ref_iso），等下一个
+    交易日 ref 变化再试 —— 绝不每次轮询都重拉全量分钟线。
+    """
+    if _is_stale(data):
+        return True
+    if not ref_iso:
+        return False
+    td = data.get("trade_date") or ""
+    if td >= ref_iso:
+        return False
+    return data.get("probed_for") != ref_iso
+
+
+def _get_ratio(ref_iso: str = "") -> dict:
+    """取 r(t) 表（内存 → 磁盘 → 重建）
+
+    ref_iso = 最近完整交易日（`call_energy` 由 live 的 day/prev_day 推出）；
+    空串表示不检查样本末日（兼容无参调用 / 排障）。
+    """
     global _RATIO_CACHE
-    if _RATIO_CACHE is not None and not _is_stale(_RATIO_CACHE):
+    if _RATIO_CACHE is not None and not _needs_rebuild(_RATIO_CACHE, ref_iso):
         return _RATIO_CACHE
 
-    data = None if _RATIO_CACHE and _is_stale(_RATIO_CACHE) else _load_ratio_disk()
-    if data is not None and not _is_stale(data):
+    data = None if _RATIO_CACHE is not None else _load_ratio_disk()
+    if data is not None and not _needs_rebuild(data, ref_iso):
         _RATIO_CACHE = data
         return data
 
     t0 = time.time()
     data = _call(_build_ratio)
+    data["probed_for"] = ref_iso
     _save_ratio_disk(data)
     _RATIO_CACHE = data
     log.info(f"[预测量能] r(t) 表重建完成: 样本 {data['samples']} 天 "
-             f"({data['trade_date']} 止) 耗时 {time.time() - t0:.2f}s")
+             f"({data['trade_date']} 止，ref={ref_iso or '-'}) "
+             f"耗时 {time.time() - t0:.2f}s")
     return data
 
 
@@ -615,13 +660,15 @@ def call_energy():
     delta=0 —— 只把「昨日总量能」报准，不吐 -100% 这种假信号。
     """
     t0 = time.time()
-    ratio = _get_ratio()
-    ratio_bars = ratio["bars"]
-
     curve = _live()
     day, cum = curve["day"], curve["cum"]
     if not cum:
         raise DataFetchError("eltdx 未返回当日分钟线（行情主站不可用）")
+
+    # r(t) 表：最近完整交易日由 live 的 day/prev_day 推出，隔 N 天后的盘中打开
+    # 也能把样本补到最近完整交易日（见 `_ratio_ref` / `_needs_rebuild`）
+    ratio = _get_ratio(_ratio_ref(day, curve.get("prev_day") or ""))
+    ratio_bars = ratio["bars"]
 
     # 基准 = 展示日的前一个交易日，与曲线出自同一次分钟线拉取（`_live` 的 60s 缓存）。
     # **不读 r 表里的日总量**：那是「建表那一刻」的快照，收盘后首次重建落在 15:00:13，

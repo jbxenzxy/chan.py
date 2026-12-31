@@ -72,6 +72,9 @@ v3（2026-11-26，评审 P2）：`pre`/`closed` 在本地 09:15~15:05 窗口内�
      加载价格精度）；传输异常丢弃重建一次；重试仍失败时把第二只 client 也丢弃
      （实测超时后的 client 下次直接 ConnectionClosedError「runtime command channel
      is closed」）并收敛成 DataFetchError（502 结构化 JSON）；非传输异常不重试不丢连接
+ ㉒ 隔 N 天后打开：r 表样本末日落后「最近完整交易日」（盘中由 live 的
+     day/prev_day 推出）→ 强制重建一次补齐；probed_for 记录已针对哪个 ref
+     重建过，源延迟时同一 ref 不反复拉全量分钟线；ref 推进后允许再试
 
 运行：python Test/test_energy_panel.py
 """
@@ -584,7 +587,7 @@ def test_energy_behavior():
     orig_ratio, orig_live = E._get_ratio, E._live
 
     def _run(ratio, live):
-        E._get_ratio = lambda: ratio
+        E._get_ratio = lambda *a, **k: ratio
         E._live = lambda: live
         try:
             return E.call_energy()
@@ -614,7 +617,7 @@ def test_energy_behavior():
           f"末点 {closed['points'][-1]} / pct {closed['pct']}")
 
     # 基准取不到时不许退回表里的旧数（那正是 13105 的来路），必须显式报错
-    E._get_ratio = lambda: _ratio_of("2026-01-05")
+    E._get_ratio = lambda *a, **k: _ratio_of("2026-01-05")
     E._live = lambda: _live_of(today, cum, 0.0)
     try:
         E.call_energy()
@@ -814,6 +817,90 @@ def test_energy_behavior():
 
 
 # ═══════════════════════════════════════════════════════════════════════
+def test_ratio_ref_rebuild():
+    """㉒ 隔 N 天后打开：r 表样本末日落后「最近完整交易日」→ 强制重建一次。"""
+    from App import AppEnergy as E
+
+    orig = (E._RATIO_CACHE, E._load_ratio_disk, E._save_ratio_disk,
+            E._build_ratio, E._call, E.datetime)
+    saved = []
+    try:
+        class _FakeDT:
+            @classmethod
+            def now(cls):
+                return datetime(2026, 12, 31, 10, 30)
+
+        E.datetime = _FakeDT
+
+        # ① ref 推导：盘中/盘前/盘后（day==今天）→ 上一交易日；周末等（day<今天）→ day
+        check(E._ratio_ref("2026-12-31", "2026-12-30") == "2026-12-30",
+              "㉒ ref：盘中（day==今天）取上一交易日")
+        check(E._ratio_ref("2026-12-30", "2026-12-29") == "2026-12-30",
+              "㉒ ref：非交易日（day<今天）取最近交易日")
+        check(E._ratio_ref("2026-12-31", "") == "",
+              "㉒ ref：prev_day 缺失 → 空串（不额外强建）")
+
+        old = {"version": E._CACHE_VERSION, "trade_date": "2026-11-20",
+               "bars": [0.1] * 240, "samples": 20,
+               "built_at": "2026-11-20 15:30:00"}
+
+        # ② 隔 N 天后盘中：磁盘表停在 11-20，ref=12-30 → 重建补齐
+        builds = []
+
+        def fake_build(client):
+            builds.append(1)
+            return {"version": E._CACHE_VERSION, "trade_date": "2026-12-30",
+                    "bars": [0.2] * 240, "samples": 20,
+                    "built_at": "2026-12-31 10:30:00"}
+
+        E._RATIO_CACHE = None
+        E._load_ratio_disk = lambda: dict(old)
+        E._save_ratio_disk = lambda d: saved.append(dict(d))
+        E._build_ratio = fake_build
+        E._call = lambda fn: fn(None)
+
+        d1 = E._get_ratio("2026-12-30")
+        check(len(builds) == 1 and d1["trade_date"] == "2026-12-30",
+              "㉒ 盘中隔 N 天打开：样本末日落后最近完整交易日 → 重建补齐",
+              f"builds={len(builds)} td={d1.get('trade_date')}")
+        check(d1.get("probed_for") == "2026-12-30"
+              and saved and saved[-1].get("probed_for") == "2026-12-30",
+              "㉒ probed_for 随表落盘（记录已针对哪个 ref 重建）",
+              str(saved[-1:])[:140])
+        d2 = E._get_ratio("2026-12-30")
+        check(len(builds) == 1 and d2 is d1,
+              "㉒ 同一 ref 再次请求：命中内存表、零新增重建",
+              f"builds={len(builds)}")
+        d3 = E._get_ratio("2026-12-29")
+        check(len(builds) == 1 and d3 is d1,
+              "㉒ ref 不晚于样本末日：不重建", f"builds={len(builds)}")
+
+        # ③ 数据源延迟：重建后仍落后 ref → 同一 ref 不反复拉全量
+        builds.clear()
+        E._RATIO_CACHE = None
+        E._load_ratio_disk = lambda: dict(old)
+
+        def fake_lag(client):
+            builds.append(1)
+            return {"version": E._CACHE_VERSION, "trade_date": "2026-11-20",
+                    "bars": [0.2] * 240, "samples": 20,
+                    "built_at": "2026-12-31 10:30:00"}
+
+        E._build_ratio = fake_lag
+        d4 = E._get_ratio("2026-12-30")
+        d5 = E._get_ratio("2026-12-30")
+        check(len(builds) == 1 and d4 is d5,
+              "㉒ 源延迟（重建后仍落后 ref）：同一 ref 不反复重建",
+              f"builds={len(builds)} td={d4['trade_date']}")
+        d6 = E._get_ratio("2026-12-31")
+        check(len(builds) == 2,
+              "㉒ ref 推进到下一交易日 → 允许再试一次",
+              f"builds={len(builds)} td={d6['trade_date']}")
+    finally:
+        (E._RATIO_CACHE, E._load_ratio_disk, E._save_ratio_disk,
+         E._build_ratio, E._call, E.datetime) = orig
+
+
 def test_shared_client_connection():
     """[㉑] 共享行情连接 / 失败重建 / 错误收敛（2026-12-25）"""
     from App import AppEnergy as E
@@ -1035,6 +1122,7 @@ def main():
     test_static()
     test_real_render()
     test_energy_behavior()
+    test_ratio_ref_rebuild()
     test_shared_client_connection()
     print(f"===== 合计 {len(_FAILURES)} 项失败 =====")
     if _FAILURES:

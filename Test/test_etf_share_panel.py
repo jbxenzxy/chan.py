@@ -33,6 +33,8 @@ akshare（上交所每日披露 ETF 基金份额），复刻五年日频曲线�
     ⑮ 多基金：v1 缓存迁移、上交所三只共享请求、深交所 159919 分窗/分页/刷新/失败
     ⑰ 深交所空窗策略：业务信封校验（metadata.recordcount / data）、空窗只在
        纯周末 / 上市前区间才记 covered、空响应走失败重试并在补齐后恢复
+    ⑳ T 日当天写入 no_data 的缺口自愈：超过 7 天仍重查一次且只补该日；
+       之后写入的（已确认无披露）不重查；重查仍空则刷新时间戳封存（不空转）
   前端真渲染（node 抽真函数 + canvas/DOM 桩）：
     ⑫ 统计栏 + 左右「百万份」刻度 + 日期轴 + 图例 + 脏字段不上屏
     ⑬ 空态 / 回补中态 / 状态行进度文案
@@ -53,7 +55,7 @@ import tempfile
 import threading
 import time
 import types
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TEST_DIR)
@@ -451,6 +453,122 @@ def test_recent_recheck():
             ts = E._CACHE["funds"]["510300"]["no_data"][recent]
         check(ts[:10] == date.today().isoformat(),
               "⑦ 重查后时间戳刷新（重新进入 120s 静默期）", ts)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_same_day_written_gap_recheck():
+    """⑳ T 日当天写入的 no_data 超过 7 天仍重查一次（缺口自愈）。
+
+    背景：上交所份额 23:00 才更新当日数据，T 日白天查到的空会被写成 no_data；
+    若之后超过 7 天才再打开面板，原逻辑把这类日期当节假日封存，留下永久缺口。
+    修法：写入日期 == 该日期（ts[:10] == ymd）的 no_data 超过 7 天仍再重查一次；
+    重查后时间戳刷新为当天，若仍为空即封存，不再重查。
+    """
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        E = _fresh_backend(cache_path)
+        today = date.today()
+        start_iso = E._shift_years(today, 1).isoformat()
+        end_iso = today.isoformat()
+        weekdays = E._weekdays(start_iso, end_iso)
+        old_days = [d for d in weekdays
+                    if (today - date.fromisoformat(d)).days > 8]
+        gap_iso = old_days[-1]          # 8 天前（已超出 7 天窗口）的当天写入缺口
+        confirmed = old_days[0]         # 更早的、之后写入的确认无披露日
+
+        # ⑳a 纯函数判定
+        check(E._needs_prefetch(gap_iso, {gap_iso: gap_iso + " 10:00:00"}, end_iso) is True,
+              "⑳ 超过 7 天的「当天写入」no_data → 仍需重查（缺口自愈）")
+        check(E._needs_prefetch(confirmed,
+                                {confirmed: today.isoformat() + " 09:00:00"},
+                                end_iso) is False,
+              "⑳ 超过 7 天的「之后写入」no_data → 不再重查（确认无披露）")
+        now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        check(E._needs_prefetch(end_iso, {end_iso: now_ts}, end_iso) is False,
+              "⑳ 当日 no_data 在 120s 冷却内不重查（原行为不变）")
+
+        # ⑳b 端到端：只补缺口日，不扫其它历史 no_data
+        calls = []
+
+        def fake_gap(ymd, codes):
+            calls.append(ymd)
+            if ymd == gap_iso:
+                return ymd, {"510300": (700.0, "华泰柏瑞")}
+            return ymd, {}
+
+        E._fetch_sse_day = fake_gap
+        series = {d: 500.0 for d in weekdays if d not in (gap_iso, confirmed)}
+        with E._LOCK:
+            fund = E._fund_locked("510300")
+            fund["series"] = dict(series)
+            fund["no_data"] = {
+                gap_iso: gap_iso + " 10:00:00",                 # T 日写入
+                confirmed: today.isoformat() + " 09:00:00",     # 之后写入
+            }
+        r = E.call_etf_share("510300", 1)
+        check(r["building"] is True and r["progress"]["total"] == 1,
+              "⑳ 缺口日触发后台回补，且只补这 1 日（不扫历史的已确认 no_data）",
+              str(r["progress"]))
+        check(_wait_idle(E), "⑳ 回补结束")
+        check(calls == [gap_iso],
+              "⑳ 网络请求只有缺口日 1 次", str(calls))
+        with E._LOCK:
+            fund = E._fund_locked("510300")
+            got = fund["series"].get(gap_iso)
+            left = fund["no_data"].get(gap_iso)
+            confirmed_kept = confirmed in fund["no_data"]
+        check(got == 700.0 and left is None,
+              "⑳ 缺口日补上：进入 series、移出 no_data", f"got={got} left={left}")
+        check(confirmed_kept, "⑳ 确认无披露日未被误删（仍在 no_data）")
+        r2 = E.call_etf_share("510300", 1)
+        check(r2["building"] is False and len(calls) == 1,
+              "⑳ 补齐后再次调用零新增请求", f"calls={calls}")
+        gfmt = gap_iso.replace("-", "/")
+        gi = r2["dates"].index(gfmt) if gfmt in r2["dates"] else -1
+        check(gi >= 0 and r2["shares"][gi] == 700.0,
+              "⑳ 对外返回已含补上的缺口日及其份额", str(r2["stats"]))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # ⑳c 重查仍为空（T 日恰为节假日）→ 刷新时间戳后封存，不再重查
+    tmpdir = tempfile.mkdtemp(prefix="etf_share_")
+    cache_path = os.path.join(tmpdir, "etf_share_cache.json")
+    try:
+        E = _fresh_backend(cache_path)
+        today = date.today()
+        start_iso = E._shift_years(today, 1).isoformat()
+        end_iso = today.isoformat()
+        weekdays = E._weekdays(start_iso, end_iso)
+        hol_iso = [d for d in weekdays
+                   if (today - date.fromisoformat(d)).days > 8][-1]
+        calls = []
+
+        def fake_empty(ymd, codes):
+            calls.append(ymd)
+            return ymd, {}
+
+        E._fetch_sse_day = fake_empty
+        with E._LOCK:
+            fund = E._fund_locked("510300")
+            fund["series"] = {d: 500.0 for d in weekdays if d != hol_iso}
+            fund["no_data"] = {hol_iso: hol_iso + " 10:00:00"}
+        r = E.call_etf_share("510300", 1)
+        check(r["building"] is True and r["progress"]["total"] == 1,
+              "⑳ 当天写入但实为节假日的 no_data 也重查一次", str(r["progress"]))
+        check(_wait_idle(E), "⑳ 回补结束")
+        with E._LOCK:
+            ts = E._fund_locked("510300")["no_data"].get(hol_iso, "")
+        check(ts[:10] == end_iso,
+              "⑳ 重查仍空：时间戳刷新为当天（日期 > ymd）", ts)
+        r2 = E.call_etf_share("510300", 1)
+        check(r2["building"] is False and len(calls) == 1 and r2["pending"] == 0,
+              "⑳ 刷新后不再进入重查分支（封存，无空转）",
+              f"calls={calls} pending={r2['pending']}")
+        check(E._needs_prefetch(hol_iso,
+                                {hol_iso: ts}, end_iso) is False,
+              "⑳ 封存后纯函数判定为不再重查")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1878,6 +1996,7 @@ def main():
     test_static()
     test_backend_build_and_cache()
     test_recent_recheck()
+    test_same_day_written_gap_recheck()
     test_failure_path()
     test_bad_args()
     test_fetch_one_parsing()
