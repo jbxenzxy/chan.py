@@ -379,9 +379,13 @@
          （单位 %），2012-09 起（中证官网 PE-TTM 连续覆盖起点）月频（月末最后
          交易日，AppEquityBond：PE 取中证指数官网 perf/index-perf 的 peg 字段
          = PE-TTM，10 年期国债取 eltdx 宏观指标 5_CNTY 月度收盘）。画布画收益差
-         曲线 + p20 / p80 两条历史分位参考线（低位区 ≤p20 股相对债贵、高位区
-         ≥p80 股相对债便宜）；统计栏为当前收益差 / 历史分位 / 沪深300 PE(TTM) /
-         10 年国债；底部口径注给出中位、极值区间、两侧占比与「非机械信号」提示。
+         曲线 + p20 / p80 两条历史分位参考线（低位区 ≤p20 股相对债贵·卖出，
+         高位区 ≥p80 股相对债便宜·买入）；画布上方方向条写明「越高＝股票相对
+         债券越便宜（买入）；越低＝股票相对债券越贵（卖出）」并给出当前分位状态
+         （#equity-bond-state，≥p80 偏便宜·买入 / ≤p20 偏贵·卖出 / 其余中性）；
+         区域底色按本土习惯红多绿空（高位便宜区淡红、低位偏贵区淡绿）；统计栏
+         为当前收益差 / 历史分位 / 沪深300 PE(TTM) / 10 年国债；底部口径注给出
+         中位、极值区间、两侧占比与「非机械信号」提示。
          与其余五块浮层互斥（同一浮层位置，打开任意一个先关掉其余五块）。 -->
     <div class="amo-panel etf-panel eb-panel" id="equity-bond-panel">
         <div class="amo-header">
@@ -389,6 +393,10 @@
             <span class="amo-close" onclick="closeEquityBondPanel()" title="关闭面板">×</span>
         </div>
         <div class="amo-body">
+            <div class="eb-direction" id="equity-bond-direction">
+                <span>越高＝股票相对债券越便宜（买入）；越低＝股票相对债券越贵（卖出）</span>
+                <span class="eb-state" id="equity-bond-state">当前分位 --</span>
+            </div>
             <canvas id="equity-bond-chart" width="660" height="300"></canvas>
             <div class="amo-stats" id="equity-bond-stats">
                 <div class="amo-stat"><span class="amo-label" id="equity-bond-current-label">当前收益差</span><span class="amo-value" id="equity-bond-current">--</span></div>

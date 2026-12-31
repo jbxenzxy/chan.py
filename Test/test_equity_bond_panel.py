@@ -32,7 +32,8 @@
        window{monthly}、symbols
     ⑦ 无共同有效月份 → DataFetchError；窗口常量；TTL 缓存
   前端真渲染（node 抽真函数 + canvas/DOM 桩）：
-    ⑧ 统计栏 / 两条分位参考线 / 图例 / 日期轴 / 纵轴 / 当前点标注 /
+    ⑧ 统计栏 / 方向状态（偏便宜·买入 / 偏贵·卖出 / 中性）/ 两条分位参考线 /
+       区域配色（红多绿空）/ 图例 / 日期轴 / 纵轴 / 当前点标注避让 /
        口径注（月频 + 数据源说明）/ 脏字段不上屏 / 空态 / 缺字段降级
     ⑨ 按钮灰化与开关行为（灰化守卫、互斥关闭其余五块、打开取数、再次点击关闭、
        关闭作废在途响应、可用性判据）
@@ -139,10 +140,14 @@ def test_static():
     need_ids = ("equity-bond-panel", "equity-bond-chart", "equity-bond-sub",
                 "equity-bond-note", "equity-bond-empty", "equity-bond-stats",
                 "equity-bond-current", "equity-bond-percentile",
-                "equity-bond-pe", "equity-bond-yield")
+                "equity-bond-pe", "equity-bond-yield",
+                "equity-bond-direction", "equity-bond-state")
     check(all(f'id="{k}"' in html for k in need_ids),
-          "① 面板骨架：canvas + 四格统计 + 口径注 + 空态 + 副标题齐全",
+          "① 面板骨架：canvas + 四格统计 + 方向条 / 状态 + 口径注 + 空态 + 副标题齐全",
           str([k for k in need_ids if f'id="{k}"' not in html]))
+    check("越高＝股票相对债券越便宜（买入）；越低＝股票相对债券越贵（卖出）" in html
+          and 'id="equity-bond-state"' in html,
+          "① 方向条写明「越高＝便宜（买入）/ 越低＝贵（卖出）」，并挂当前状态位")
     check('onclick="closeEquityBondPanel()"' in html,
           "① 面板关闭键绑定 closeEquityBondPanel()")
     check('id="equity-bond-sub"' in html
@@ -156,6 +161,10 @@ def test_static():
     check("#equity-bond-chart" in css and ".eb-sub" in css
           and ".eb-panel" in css,
           "① CSS：画布 300px + 副标题 / 面板容器样式")
+    check(".eb-direction" in css and ".eb-state.cheap" in css
+          and ".eb-state.rich" in css
+          and "#c62828" in css and "#1b7f4b" in css,
+          "① CSS：方向条 + 状态配色（偏便宜·买入暖红 / 偏贵·卖出冷绿）")
 
     check("[COMPONENT] EquityBondPanel" in js, "② 组件区块 EquityBondPanel 在位")
     for fn in ("fmtEbPct", "fmtEbNum", "fmtEbThreshold", "fmtEbAxisDate",
@@ -565,11 +574,11 @@ def test_backend_stats():
 RENDER_HARNESS = r"""
 function mkRec(){
   var rec = {texts: [], placed: [], strokes: 0, fills: 0, arcs: 0,
-             fillRects: 0, dashes: 0, cleared: false};
+             fillRects: 0, fillStyles: [], dashes: 0, cleared: false};
   var ctx = {
     fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
     clearRect: function(){ rec.cleared = true; },
-    fillRect: function(){ rec.fillRects += 1; },
+    fillRect: function(){ rec.fillRects += 1; rec.fillStyles.push(ctx.fillStyle); },
     beginPath: function(){}, closePath: function(){},
     moveTo: function(){}, lineTo: function(){},
     stroke: function(){ rec.strokes += 1; },
@@ -598,7 +607,8 @@ var els = {};
 ["equity-bond-chart", "equity-bond-empty", "equity-bond-note",
  "equity-bond-current", "equity-bond-percentile", "equity-bond-pe",
  "equity-bond-yield", "equity-bond-sub", "equity-bond-percentile-label",
- "equity-bond-current-label"].forEach(function(id){ els[id] = mkEl(id); });
+ "equity-bond-current-label", "equity-bond-direction",
+ "equity-bond-state"].forEach(function(id){ els[id] = mkEl(id); });
 var document = { getElementById: function(id){ return els[id] || null; } };
 %FUNCS%
 renderEquityBondChart(%DATA%);
@@ -614,8 +624,11 @@ console.log(JSON.stringify({
   sub: els["equity-bond-sub"].textContent,
   pctTitle: els["equity-bond-percentile-label"].title,
   curTitle: els["equity-bond-current-label"].title,
+  state: els["equity-bond-state"].textContent,
+  stateClass: els["equity-bond-state"].className,
   texts: REC.texts, placed: REC.placed, strokes: REC.strokes,
-  fills: REC.fills, arcs: REC.arcs, dashes: REC.dashes, cleared: REC.cleared
+  fills: REC.fills, arcs: REC.arcs, dashes: REC.dashes, cleared: REC.cleared,
+  fillStyles: REC.fillStyles
 }));
 """
 
@@ -690,11 +703,19 @@ def test_real_render():
           f"{out['sub']} | {out['pctTitle']} | {out['curTitle']}")
     texts = out["texts"]
     joined = " ".join(texts)
-    check("3.79% p20 低位线（股相对债贵）" in texts
-          and "6.12% p80 高位线（股相对债便宜）" in texts
+    check("3.79% p20 低位线（股相对债贵 · 卖出）" in texts
+          and "6.12% p80 高位线（股相对债便宜 · 买入）" in texts
           and out["dashes"] >= 4,
-          "⑧ 两条历史分位参考线（p20 低位 / p80 高位，虚线）带文字标注",
+          "⑧ 两条历史分位参考线（p20 低位·卖出 / p80 高位·买入，虚线）带文字标注",
           str([t for t in texts if "线" in t]))
+    check("rgba(224, 32, 32, 0.06)" in out["fillStyles"]
+          and "rgba(27, 127, 75, 0.07)" in out["fillStyles"],
+          "⑧ 区域底色按本土红多绿空：高位便宜区淡红 / 低位偏贵区淡绿",
+          str(out["fillStyles"]))
+    check(out["state"] == "当前 75.6% 分位 · 中性区间"
+          and out["stateClass"] == "eb-state",
+          "⑧ 方向状态：75.6% 分位落在 p20~p80 → 中性区间（灰）",
+          f"{out['state']} | {out['stateClass']}")
     check("股债收益差" in texts
           and not any(t.startswith("股债收益差（") for t in texts)
           and "3.79 / 6.12 分位参考线（p20 / p80）" in texts,
@@ -762,8 +783,10 @@ def test_real_render():
           and out2["current"] == "--" and out2["percentile"] == "--"
           and out2["pe"] == "--" and out2["yld"] == "--"
           and out2["noteDisplay"] == "none"
-          and out2["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 月频",
-          "⑧ 空序列 → 空态文案、统计为 --、不画曲线、口径注隐藏", str(out2))
+          and out2["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 月频"
+          and out2["state"] == "当前分位 --"
+          and out2["stateClass"] == "eb-state",
+          "⑧ 空序列 → 空态文案、统计为 --、状态占位、不画曲线、口径注隐藏", str(out2))
 
     # 统计缺失但不崩（防脏响应）：缺两端成分与极值 → 显示 -- / 口径注隐藏
     out3, err3 = _run_node(RENDER_HARNESS, RENDER_FUNCS,
@@ -776,26 +799,32 @@ def test_real_render():
         return
     check(out3["pe"] == "--" and out3["yld"] == "--"
           and out3["noteDisplay"] == "none"
-          and out3["current"] == "5.10%" and out3["percentile"] == "99%",
-          "⑧ 统计缺字段 → 两端成分显示 --、口径注隐藏、其余照常渲染", str(out3))
+          and out3["current"] == "5.10%" and out3["percentile"] == "99%"
+          and out3["state"] == "当前 99% 分位 · 偏便宜（买入）"
+          and out3["stateClass"] == "eb-state cheap",
+          "⑧ 统计缺字段 → 两端成分显示 --、口径注隐藏、其余照常渲染；"
+          "99% 分位 → 状态「偏便宜（买入）」暖红", str(out3))
 
     # 当前值紧贴 p20 低位线：红字应换到点下方避让，不能压在 p20 橙字上
     out4, err4 = _run_node(RENDER_HARNESS, RENDER_FUNCS,
                            {"dates": ["2012/09/28", "2016/01/29", "2026/12/30"],
                             "erp": [5.0, 5.0, 3.85],
                             "stats": {"current": 3.85, "current_date": "2026/12/30",
-                                      "percentile": 22.0},
+                                      "percentile": 12.0},
                             "thresholds": {"low": 3.79, "high": 6.12}})
     if err4:
         check(False, "⑧ 贴线避让 harness 执行失败", err4)
         return
-    cur4 = [r for r in out4["placed"] if r[0] == "当前 3.85%（22% 分位）"]
+    cur4 = [r for r in out4["placed"] if r[0] == "当前 3.85%（12% 分位）"]
     low4 = [r for r in out4["placed"] if r[0].startswith("3.79% p20")]
     check(len(cur4) == 1 and len(low4) == 1
           and not _eb_hit(_eb_box(cur4[0]), _eb_box(low4[0]))
           and cur4[0][2] > low4[0][2],
           "⑧ 当前值贴近 p20 时红字自动下移避让橙字（不重叠）",
           f"cur={cur4} p20={low4}")
+    check(out4["state"] == "当前 12% 分位 · 偏贵（卖出）"
+          and out4["stateClass"] == "eb-state rich",
+          "⑧ 12% 分位 → 状态「偏贵（卖出）」冷绿", f"{out4['state']} | {out4['stateClass']}")
 
 
 TOGGLE_HARNESS = r"""

@@ -12506,7 +12506,11 @@
         // 便于对账）。参考线 p20 / p80：≤p20 低位区（股相对债贵）、≥p80 高位区
         // （股相对债便宜），只作历史分位参考、非机械买卖信号。当前点红字自动
         // 避让两条参考线文字（防重叠重影）；图例只写「股债收益差」（口径已在
-        // 标题栏，不重复括号）。与其余五块浮层
+        // 标题栏，不重复括号）。方向标注：画布上方 #equity-bond-direction 写明
+        // 「越高＝股票相对债券越便宜（买入）；越低＝越贵（卖出）」，#equity-bond-state
+        // 按当前分位给状态（≥80 偏便宜·买入暖红 / ≤20 偏贵·卖出冷绿 / 其余中性）；
+        // 区域底色按本土习惯红多绿空（高位便宜区淡红、低位偏贵区淡绿）。
+        // 与其余五块浮层
         // 互斥（同一浮层位置）；按钮能否点由 syncDataBtnState() 按 av.panels
         // （股票日K）决定。
 // ══════════════════════════════════════════════════════════════════
@@ -12648,6 +12652,28 @@
             var yldEl = document.getElementById("equity-bond-yield");
             if (yldEl) yldEl.textContent = fmtEbPct(stats.current_yield);
 
+            // 方向状态：按当前分位落到「偏便宜（买入）/ 偏贵（卖出）/ 中性区间」，
+            // 省去读者对「高位＝便宜」换算；分位缺失时回到占位文案。
+            var stateEl = document.getElementById("equity-bond-state");
+            if (stateEl) {
+                if (stats.percentile == null || !isFinite(Number(stats.percentile))) {
+                    stateEl.textContent = "当前分位 --";
+                    stateEl.className = "eb-state";
+                } else {
+                    var pv = Number(stats.percentile);
+                    if (pv >= 80) {
+                        stateEl.textContent = "当前 " + pv + "% 分位 · 偏便宜（买入）";
+                        stateEl.className = "eb-state cheap";
+                    } else if (pv <= 20) {
+                        stateEl.textContent = "当前 " + pv + "% 分位 · 偏贵（卖出）";
+                        stateEl.className = "eb-state rich";
+                    } else {
+                        stateEl.textContent = "当前 " + pv + "% 分位 · 中性区间";
+                        stateEl.className = "eb-state";
+                    }
+                }
+            }
+
             // 口径注：中位 / 极值区间 / p20·p80 两侧占比 + 非机械信号提示
             if (note) {
                 if (isFinite(lowTh) && isFinite(highTh)
@@ -12717,13 +12743,14 @@
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(0, 0, W, H);
 
-            // 高位区（≥ highTh，股相对债便宜）淡蓝底 / 低位区（≤ lowTh，股相对债贵）淡红底
+            // 高位区（≥ highTh，股相对债便宜·买入）淡红底 / 低位区（≤ lowTh，股相对债贵·卖出）淡绿底
+            // （本土习惯红多绿空：越红＝越偏买入区，越绿＝越偏卖出区）
             if (isFinite(highTh)) {
-                ctx.fillStyle = "rgba(47, 127, 209, 0.05)";
+                ctx.fillStyle = "rgba(224, 32, 32, 0.06)";
                 ctx.fillRect(padL, padT, plotW, Math.max(0, yOf(highTh) - padT));
             }
             if (isFinite(lowTh)) {
-                ctx.fillStyle = "rgba(224, 32, 32, 0.05)";
+                ctx.fillStyle = "rgba(27, 127, 75, 0.07)";
                 ctx.fillRect(padL, yOf(lowTh), plotW, Math.max(0, padT + plotH - yOf(lowTh)));
             }
 
@@ -12766,7 +12793,7 @@
                 ctx.fillStyle = "#b45309";
                 ctx.font = "10px sans-serif";
                 ctx.textAlign = "right";
-                var lowTxt = fmtEbThreshold(lowTh) + "% p20 低位线（股相对债贵）";
+                var lowTxt = fmtEbThreshold(lowTh) + "% p20 低位线（股相对债贵 · 卖出）";
                 ctx.fillText(lowTxt, W - padR - 2, ly2 - 4);
                 thLabelRects.push({x1: W - padR - 2 - ctx.measureText(lowTxt).width,
                                    x2: W - padR - 2, y1: ly2 - 16, y2: ly2 - 1});
@@ -12785,7 +12812,7 @@
                 ctx.fillStyle = "#b45309";
                 ctx.font = "10px sans-serif";
                 ctx.textAlign = "right";
-                var highTxt = fmtEbThreshold(highTh) + "% p80 高位线（股相对债便宜）";
+                var highTxt = fmtEbThreshold(highTh) + "% p80 高位线（股相对债便宜 · 买入）";
                 ctx.fillText(highTxt, W - padR - 2, hy2 - 4);
                 thLabelRects.push({x1: W - padR - 2 - ctx.measureText(highTxt).width,
                                    x2: W - padR - 2, y1: hy2 - 16, y2: hy2 - 1});
