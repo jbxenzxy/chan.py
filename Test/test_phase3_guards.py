@@ -52,6 +52,8 @@ EXPECTED_ROUTES = {
     ("GET", "/api/etf-share/read"),
     # 成长/价值：创业板指 ÷ 中证红利 日收盘比值（2010-06 起全历史）
     ("GET", "/api/growth-value/read"),
+    # 股债收益差：沪深300 PE(TTM)倒数 − 中国10年期国债收益率（上市以来月频）
+    ("GET", "/api/equity-bond/read"),
     ("GET", "/api/stocks/{code}/analyze"),
     ("GET", "/api/stocks/{code}/red-range"),
     ("GET", "/api/stocks/{code}/read/annotation"),

@@ -6448,6 +6448,15 @@
                                               : "成长/价值（仅股票日K可用）";
                 growthValue.style.display = hideOnFutures ? "none" : "";
             }
+            // 「股债收益差」与成长/价值 / ETF份额同口径：只认「是否期货 + 当前周期」，
+            // 不认标的（面板是沪深300上市以来月频序列，与当前 K 线视口 / 标的无关）。
+            var equityBond = document.getElementById("btn-equity-bond");
+            if (equityBond) {
+                equityBond.disabled = !av.panels;
+                equityBond.title = av.panels ? "股债收益差（沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频）"
+                                             : "股债收益差（仅股票日K可用）";
+                equityBond.style.display = hideOnFutures ? "none" : "";
+            }
             // 「ETF份额」与盘后量能 / 两融余额同口径：只认「是否期货 + 当前周期」，
             // 不认标的（面板默认展示 510300 沪深300 的 5 年日频流通份额）。
             var etfShare = document.getElementById("btn-etf-share");
@@ -6482,6 +6491,7 @@
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
                 if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
+                if (typeof closeEquityBondPanel === "function") closeEquityBondPanel();
             }
         }
 
@@ -11088,10 +11098,11 @@
             if (panel.classList.contains("show")) {
                 closeAmoPanel();
             } else {
-                // 与「两融余额 / ETF份额 / 成长/价值」互斥：面板共用同一浮层位置
+                // 与「两融余额 / ETF份额 / 成长/价值 / 股债收益差」互斥：面板共用同一浮层位置
                 closeMarginPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
                 if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
+                if (typeof closeEquityBondPanel === "function") closeEquityBondPanel();
                 panel.classList.add("show");
                 loadAmoData();
             }
@@ -11343,11 +11354,12 @@
                 closePepbPanel();
                 return;
             }
-            // 五块浮层在同一位置 → 打开这块先把另四块关掉
+            // 六块浮层在同一位置 → 打开这块先把另五块关掉
             if (typeof closeAmoPanel === "function") closeAmoPanel();
             if (typeof closeMarginPanel === "function") closeMarginPanel();
             if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
             if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
+            if (typeof closeEquityBondPanel === "function") closeEquityBondPanel();
             panel.classList.add("show");
             loadPepbData();
         };
@@ -11822,10 +11834,11 @@
             if (panel.classList.contains("show")) {
                 closeMarginPanel();
             } else {
-                // 与「市场量能 / ETF份额 / 成长/价值」互斥：面板共用同一浮层位置
+                // 与「市场量能 / ETF份额 / 成长/价值 / 股债收益差」互斥：面板共用同一浮层位置
                 closeAmoPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
                 if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
+                if (typeof closeEquityBondPanel === "function") closeEquityBondPanel();
                 panel.classList.add("show");
                 loadMarginData();
             }
@@ -12113,11 +12126,12 @@
             if (panel.classList.contains("show")) {
                 closeGrowthValuePanel();
             } else {
-                // 五块浮层共用同一位置：打开这块先把其余四块关掉
+                // 六块浮层共用同一位置：打开这块先把其余五块关掉
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closePepbPanel === "function") closePepbPanel();
                 if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+                if (typeof closeEquityBondPanel === "function") closeEquityBondPanel();
                 // 恢复上次选中的成长端口径（无记录 / 脏值保持默认 cyb），再就位单选
                 restoreGrowthValueTarget();
                 renderGrowthValueNav();
@@ -12480,6 +12494,404 @@
 
 
 // ══════════════════════════════════════════════════════════════════
+        // [COMPONENT] EquityBondPanel —— 股债收益差面板（「股债收益差」按钮）
+        // 数据源：沪深300（000300）滚动市盈率（PE-TTM）倒数 − 中国 10 年期国债
+        // 收益率（App/AppEquityBond.py：乐咕乐股月度 PE + 东方财富 10Y 国债，
+        // 单一来源无兜底），沪深300 上市以来（2005-04 起）月频（月末最后交易日），
+        // 单位 %。频率定案依据见 AppEquityBond 模块 docstring（中证官网日频 PE
+        // 2011-06 才开始、覆盖不到上市以来；月频 261 个观测分位更稳健）。
+        // 画布 / 图例 / 口径注全部按响应里的 thresholds 与 stats 动态生成，不写死
+        // 任何历史日期或数值；统计栏为当前收益差 / 历史分位 / 沪深300 PE(TTM) /
+        // 10年国债（后两项即公式两端，便于对账）。参考线 p20 / p80：≤p20 低位区
+        // （股相对债贵）、≥p80 高位区（股相对债便宜），只作历史分位参考、非机械
+        // 买卖信号。与其余五块浮层互斥（同一浮层位置）；按钮能否点由
+        // syncDataBtnState() 按 av.panels（股票日K）决定。
+// ══════════════════════════════════════════════════════════════════
+
+        var _ebReqSeq = 0;
+
+        function fmtEbPct(v) {
+            if (v == null) return "--";
+            var a = Number(v);
+            if (!isFinite(a)) return "--";
+            return a.toFixed(2) + "%";
+        }
+
+        function fmtEbNum(v) {
+            if (v == null) return "--";
+            var a = Number(v);
+            if (!isFinite(a)) return "--";
+            return a.toFixed(2);
+        }
+
+        function fmtEbThreshold(v) {
+            // 阈值 / 轴刻度短格式：最多 2 位小数并去掉无意义尾零（5.97→"5.97"，8→"8"）
+            if (!isFinite(Number(v))) return "--";
+            return Number(v).toFixed(2).replace(/\.?0+$/, "");
+        }
+
+        function fmtEbAxisDate(d) {
+            // 全站日期契约 %Y/%m/%d → 横轴口径 YY-MM-DD
+            return d && d.length >= 10 ? d.slice(2).replace(/\//g, "-") : d;
+        }
+
+        function updateEquityBondSub(startMonth) {
+            var el = document.getElementById("equity-bond-sub");
+            if (!el) return;
+            el.textContent = "沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频"
+                + (startMonth ? "（" + startMonth + " 至今）" : "");
+        }
+
+        window.toggleEquityBondPanel = function() {
+            var btn = document.getElementById("btn-equity-bond");
+            if (btn && btn.disabled) return;   // 灰化态（期货页 / 非日K）不许开
+            var panel = document.getElementById("equity-bond-panel");
+            if (!panel) return;
+            if (panel.classList.contains("show")) {
+                closeEquityBondPanel();
+            } else {
+                // 六块浮层共用同一位置：打开这块先把其余五块关掉
+                if (typeof closeAmoPanel === "function") closeAmoPanel();
+                if (typeof closeMarginPanel === "function") closeMarginPanel();
+                if (typeof closePepbPanel === "function") closePepbPanel();
+                if (typeof closeEtfSharePanel === "function") closeEtfSharePanel();
+                if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
+                updateEquityBondSub("");
+                panel.classList.add("show");
+                loadEquityBondData();
+            }
+        };
+
+        window.closeEquityBondPanel = function() {
+            _ebReqSeq += 1;   // 关闭后在途响应作废
+            var panel = document.getElementById("equity-bond-panel");
+            if (panel) panel.classList.remove("show");
+        };
+
+        // 打开面板后点击面板之外区域 → 自动关闭面板
+        document.addEventListener("mousedown", function(e) {
+            var panel = document.getElementById("equity-bond-panel");
+            if (!panel || !panel.classList.contains("show")) return;
+            if (panel.contains(e.target)) return;
+            var btn = document.getElementById("btn-equity-bond");
+            if (btn && btn.contains(e.target)) return;
+            closeEquityBondPanel();
+        });
+
+        function loadEquityBondData() {
+            var seq = ++_ebReqSeq;
+            fetch("/api/equity-bond/read")
+                .then(function(resp) {
+                    if (!resp.ok) return resp.json().then(function(e) {
+                        throw new Error(e.detail || e.error || "查询失败");
+                    });
+                    return resp.json();
+                })
+                .then(function(data) {
+                    if (seq !== _ebReqSeq) return;   // 已关闭 / 已发新请求：丢弃旧响应
+                    var panel = document.getElementById("equity-bond-panel");
+                    if (!panel || !panel.classList.contains("show")) return;
+                    renderEquityBondChart(data);
+                })
+                .catch(function(err) {
+                    if (seq !== _ebReqSeq) return;
+                    var empty = document.getElementById("equity-bond-empty");
+                    var note = document.getElementById("equity-bond-note");
+                    var canvas = document.getElementById("equity-bond-chart");
+                    if (empty) {
+                        empty.style.display = "block";
+                        empty.textContent = "加载失败: " + err.message;
+                    }
+                    if (note) note.style.display = "none";
+                    if (canvas) {
+                        var c2 = canvas.getContext("2d");
+                        c2.clearRect(0, 0, canvas.width, canvas.height);
+                    }
+                });
+        }
+
+        function renderEquityBondChart(data) {
+            var canvas = document.getElementById("equity-bond-chart");
+            var empty = document.getElementById("equity-bond-empty");
+            var note = document.getElementById("equity-bond-note");
+            if (!canvas) return;
+            var ctx = canvas.getContext("2d");
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            var dates = data.dates || [];
+            var erps = data.erp || [];
+            var stats = data.stats || {};
+            var th = data.thresholds || {};
+            var lowTh = Number(th.low);
+            var highTh = Number(th.high);
+            var startMonth = dates.length ? String(dates[0]).slice(0, 7).replace("/", "-") : "";
+            updateEquityBondSub(startMonth);
+            var pctLabel = document.getElementById("equity-bond-percentile-label");
+            if (pctLabel && startMonth) {
+                pctLabel.title = "当前收益差在 " + startMonth + " 至今上市以来月度样本中的分位";
+            }
+            var curLabel = document.getElementById("equity-bond-current-label");
+            if (curLabel && stats.current_date) {
+                curLabel.title = "当前收益差（"
+                    + String(stats.current_date).replace(/\//g, "-") + " 收盘口径）";
+            }
+
+            var curEl = document.getElementById("equity-bond-current");
+            if (curEl) curEl.textContent = fmtEbPct(stats.current);
+            var pctEl = document.getElementById("equity-bond-percentile");
+            if (pctEl) pctEl.textContent = stats.percentile == null ? "--" : stats.percentile + "%";
+            var peEl = document.getElementById("equity-bond-pe");
+            if (peEl) peEl.textContent = fmtEbNum(stats.current_pe);
+            var yldEl = document.getElementById("equity-bond-yield");
+            if (yldEl) yldEl.textContent = fmtEbPct(stats.current_yield);
+
+            // 口径注：中位 / 极值区间 / p20·p80 两侧占比 + 非机械信号提示
+            if (note) {
+                if (isFinite(lowTh) && isFinite(highTh)
+                        && stats.below_low_pct != null && stats.above_high_pct != null
+                        && stats.median != null && stats.min != null && stats.max != null) {
+                    var ebDay = function(v) {
+                        return v ? String(v).replace(/\//g, "-") : "";
+                    };
+                    var rangeTxt = fmtEbPct(stats.min)
+                        + (stats.min_date ? "（" + ebDay(stats.min_date) + "）" : "")
+                        + " ~ " + fmtEbPct(stats.max)
+                        + (stats.max_date ? "（" + ebDay(stats.max_date) + "）" : "");
+                    note.style.display = "block";
+                    note.textContent = "历史口径（" + (startMonth ? startMonth + " 至今，月频" : "上市以来月频")
+                        + "）：中位 " + fmtEbPct(stats.median)
+                        + "，区间 " + rangeTxt
+                        + "；" + fmtEbPct(lowTh) + " 以下占 " + Number(stats.below_low_pct).toFixed(1)
+                        + "%、" + fmtEbPct(highTh) + " 以上占 " + Number(stats.above_high_pct).toFixed(1)
+                        + "%。两条线只作历史分位参考，不是机械买卖信号：收益差高只说明股票"
+                        + "相对债券便宜，盈利下修时仍可继续走高。";
+                } else {
+                    note.style.display = "none";
+                    note.textContent = "";
+                }
+            }
+
+            if (!dates.length || !erps.length) {
+                if (empty) {
+                    empty.style.display = "block";
+                    empty.textContent = "暂无股债收益差数据";
+                }
+                return;
+            }
+            if (empty) { empty.style.display = "none"; empty.textContent = ""; }
+
+            var W = canvas.width, H = canvas.height;
+            var padL = 46, padR = 18, padT = 26, padB = 46;
+            var plotW = W - padL - padR;
+            var plotH = H - padT - padB;
+            var n = dates.length;
+            var minE = Infinity, maxE = -Infinity;
+            for (var vi = 0; vi < n; vi++) {
+                var ev = Number(erps[vi]);
+                if (!isFinite(ev)) continue;
+                if (ev < minE) minE = ev;
+                if (ev > maxE) maxE = ev;
+            }
+            if (!isFinite(minE) || !isFinite(maxE)) {
+                if (empty) { empty.style.display = "block"; empty.textContent = "暂无股债收益差数据"; }
+                return;
+            }
+            var lo = Math.min(minE, isFinite(lowTh) ? lowTh : minE);
+            var hi = Math.max(maxE, isFinite(highTh) ? highTh : maxE);
+            var span = hi - lo;
+            var step = span <= 2 ? 0.5 : (span <= 6 ? 1 : (span <= 12 ? 2 : 5));
+            var yMin = Math.floor((lo - step * 0.25) / step) * step;
+            var yMax = Math.ceil((hi + step * 0.25) / step) * step;
+            if (yMax - yMin < step * 2) yMax = yMin + step * 2;
+            var nTicks = Math.round((yMax - yMin) / step);
+
+            function xOf(i) { return padL + (n === 1 ? plotW / 2 : (i / (n - 1)) * plotW); }
+            function yOf(v) { return padT + (1 - (v - yMin) / (yMax - yMin)) * plotH; }
+
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, W, H);
+
+            // 高位区（≥ highTh，股相对债便宜）淡蓝底 / 低位区（≤ lowTh，股相对债贵）淡红底
+            if (isFinite(highTh)) {
+                ctx.fillStyle = "rgba(47, 127, 209, 0.05)";
+                ctx.fillRect(padL, padT, plotW, Math.max(0, yOf(highTh) - padT));
+            }
+            if (isFinite(lowTh)) {
+                ctx.fillStyle = "rgba(224, 32, 32, 0.05)";
+                ctx.fillRect(padL, yOf(lowTh), plotW, Math.max(0, padT + plotH - yOf(lowTh)));
+            }
+
+            // 横向网格 + 左侧纵轴（单位 %）
+            ctx.font = "11px sans-serif";
+            for (var g = 0; g <= nTicks; g++) {
+                var val = yMin + g * step;
+                var gy = yOf(val);
+                ctx.strokeStyle = "#d9d9d9";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([2, 3]);
+                ctx.beginPath();
+                ctx.moveTo(padL, gy);
+                ctx.lineTo(W - padR, gy);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#666666";
+                ctx.textAlign = "right";
+                ctx.fillText(fmtEbThreshold(val) + "%", padL - 6, gy + 4);
+                ctx.fillStyle = "#999999";
+                ctx.fillRect(padL - 3, gy - 2, 4, 4);
+            }
+            ctx.fillStyle = "#666666";
+            ctx.textAlign = "left";
+            ctx.fillText("收益差 %", 4, padT - 10);
+
+            // 历史分位参考线（p20 低位 / p80 高位，数值随响应 thresholds 给出）
+            if (isFinite(lowTh)) {
+                var ly2 = yOf(lowTh);
+                ctx.strokeStyle = "#d97706";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([5, 4]);
+                ctx.beginPath();
+                ctx.moveTo(padL, ly2);
+                ctx.lineTo(W - padR, ly2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#b45309";
+                ctx.font = "10px sans-serif";
+                ctx.textAlign = "right";
+                ctx.fillText(fmtEbThreshold(lowTh) + "% p20 低位线（股相对债贵）", W - padR - 2, ly2 - 4);
+                ctx.textAlign = "left";
+            }
+            if (isFinite(highTh)) {
+                var hy2 = yOf(highTh);
+                ctx.strokeStyle = "#d97706";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([5, 4]);
+                ctx.beginPath();
+                ctx.moveTo(padL, hy2);
+                ctx.lineTo(W - padR, hy2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = "#b45309";
+                ctx.font = "10px sans-serif";
+                ctx.textAlign = "right";
+                ctx.fillText(fmtEbThreshold(highTh) + "% p80 高位线（股相对债便宜）", W - padR - 2, hy2 - 4);
+                ctx.textAlign = "left";
+            }
+
+            // 面积 + 折线（蓝，同 ETF份额 / 成长价值面板版式）
+            var pts = [];
+            for (var i = 0; i < n; i++) {
+                var v = Number(erps[i]);
+                if (!isFinite(v)) continue;
+                pts.push([xOf(i), yOf(v)]);
+            }
+            if (pts.length) {
+                ctx.beginPath();
+                ctx.moveTo(pts[0][0], padT + plotH);
+                for (var a = 0; a < pts.length; a++) ctx.lineTo(pts[a][0], pts[a][1]);
+                ctx.lineTo(pts[pts.length - 1][0], padT + plotH);
+                ctx.closePath();
+                var grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+                grad.addColorStop(0, "rgba(120, 170, 225, 0.55)");
+                grad.addColorStop(1, "rgba(190, 215, 240, 0.35)");
+                ctx.fillStyle = grad;
+                ctx.fill();
+                ctx.beginPath();
+                ctx.moveTo(pts[0][0], pts[0][1]);
+                for (var b = 1; b < pts.length; b++) ctx.lineTo(pts[b][0], pts[b][1]);
+                ctx.strokeStyle = "#2f7fd1";
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+            }
+
+            // 全样本最低 / 最高点小圆点（不抢当前点）
+            var minIdx = 0, maxIdx = 0;
+            for (var p = 1; p < n; p++) {
+                if (Number(erps[p]) < Number(erps[minIdx])) minIdx = p;
+                if (Number(erps[p]) > Number(erps[maxIdx])) maxIdx = p;
+            }
+            ctx.fillStyle = "#8892b0";
+            ctx.beginPath();
+            ctx.arc(xOf(minIdx), yOf(erps[minIdx]), 2.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(xOf(maxIdx), yOf(erps[maxIdx]), 2.5, 0, Math.PI * 2);
+            ctx.fill();
+
+            // 当前点（最右）+ 标签「当前 <收益差>（<分位>% 分位）」
+            var cx = xOf(n - 1), cy = yOf(erps[n - 1]);
+            ctx.beginPath();
+            ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+            ctx.fillStyle = "#e02020";
+            ctx.fill();
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+            var curTxt = "当前 " + fmtEbPct(stats.current)
+                + (stats.percentile == null ? "" : "（" + stats.percentile + "% 分位）");
+            ctx.font = "12px sans-serif";
+            ctx.fillStyle = "#e02020";
+            var curW = ctx.measureText(curTxt).width;
+            if (cx - 8 - curW >= padL) {
+                ctx.textAlign = "right";
+                ctx.fillText(curTxt, cx - 8, cy - 7);
+            } else {
+                ctx.textAlign = "left";
+                ctx.fillText(curTxt, cx + 8, cy - 7);
+            }
+            ctx.textAlign = "left";
+
+            // 日期轴：约 8 个等距标签，首左对齐 / 尾右对齐
+            ctx.fillStyle = "#666666";
+            ctx.font = "11px sans-serif";
+            var nLabels = Math.min(8, dates.length);
+            for (var k = 0; k < nLabels; k++) {
+                var idx = nLabels === 1 ? 0 : Math.round(k * (dates.length - 1) / (nLabels - 1));
+                var lx = xOf(idx);
+                if (k === 0) { ctx.textAlign = "left"; lx = padL; }
+                else if (k === nLabels - 1) { ctx.textAlign = "right"; lx = W - padR; }
+                else { ctx.textAlign = "center"; }
+                ctx.fillText(fmtEbAxisDate(dates[idx]), lx, padT + plotH + 17);
+            }
+
+            // 图例（底部居中）：蓝线 = 收益差；橙虚线 = p20 / p80 分位参考线
+            ctx.font = "12px sans-serif";
+            var lg1 = "股债收益差（沪深300 PE(TTM)倒数 − 10年国债）";
+            var lg2 = fmtEbThreshold(lowTh) + " / " + fmtEbThreshold(highTh)
+                + " 分位参考线（p20 / p80）";
+            var lgW1 = 26 + ctx.measureText(lg1).width;
+            var lgW2 = 26 + ctx.measureText(lg2).width;
+            var lgX = Math.max(padL, (W - (lgW1 + 18 + lgW2)) / 2);
+            var lgY = H - 10;
+            ctx.strokeStyle = "#2f7fd1";
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(lgX, lgY);
+            ctx.lineTo(lgX + 20, lgY);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(lgX + 10, lgY, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = "#2f7fd1";
+            ctx.fill();
+            ctx.fillStyle = "#555555";
+            ctx.textAlign = "left";
+            ctx.fillText(lg1, lgX + 26, lgY + 4);
+            var lgX2 = lgX + lgW1 + 18;
+            ctx.strokeStyle = "#d97706";
+            ctx.lineWidth = 1;
+            ctx.setLineDash([5, 4]);
+            ctx.beginPath();
+            ctx.moveTo(lgX2, lgY);
+            ctx.lineTo(lgX2 + 20, lgY);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#555555";
+            ctx.fillText(lg2, lgX2 + 26, lgY + 4);
+            ctx.textAlign = "left";
+        }
+
+
+// ══════════════════════════════════════════════════════════════════
         // [COMPONENT] EtfSharePanel —— ETF份额面板（右上角「ETF份额」按钮）
         // 数据源：上交所每日披露的 ETF 基金份额（akshare fund_etf_scale_sse）+
         // 深交所「基金规模」历史接口（1 开头代码）；后端 App/AppETFShare.py
@@ -12673,11 +13085,12 @@
             if (panel.classList.contains("show")) {
                 closeEtfSharePanel();
             } else {
-                // 与其余四块浮层互斥（同一浮层位置）
+                // 与其余五块浮层互斥（同一浮层位置）
                 if (typeof closeAmoPanel === "function") closeAmoPanel();
                 if (typeof closeMarginPanel === "function") closeMarginPanel();
                 if (typeof closePepbPanel === "function") closePepbPanel();
                 if (typeof closeGrowthValuePanel === "function") closeGrowthValuePanel();
+                if (typeof closeEquityBondPanel === "function") closeEquityBondPanel();
                 // 恢复上次选中的指数 / ETF（无记录或脏值保持默认），再就位单选与页签
                 restoreEtfShareSelection();
                 renderEtfShareNav();

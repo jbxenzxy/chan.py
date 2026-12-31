@@ -577,6 +577,29 @@ async def api_growth_value_read(target: str = Query("cyb")):
     return _json_response(result)
 
 
+# ── 路由 — 股债收益差 ──────────────────────────────────────────────
+
+@router.get("/api/equity-bond/read")
+async def api_equity_bond_read():
+    """获取股债收益差月度序列（orch.call_equity_bond）
+
+    口径：沪深300（000300）滚动市盈率（TTM）倒数 − 中国 10 年期国债收益率，
+    上市以来（2005-04-08 起）、月频（每月末最后交易日）。数据源：乐咕乐股
+    指数市盈率（月度滚动市盈率列）+ 东方财富中美国债收益率（10 年期列），
+    均单一来源无兜底。
+    """
+    try:
+        result = await run_in_threadpool(orch.call_equity_bond)
+    except AppError:
+        raise  # 领域异常：交给统一异常处理器
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"服务器内部错误: {exc}")
+    if "error" in result:
+        return _json_response(result, 400)
+    return _json_response(result)
+
+
 # ── 路由 — 市场量能 ──────────────────────────────────────────────────
 
 @router.get("/api/amo/read")

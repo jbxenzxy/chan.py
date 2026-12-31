@@ -129,6 +129,13 @@
                  可用性与「ETF份额 / 盘后量能 / 两融余额」同口径（仅股票日K），
                  disabled/title 唯一运行期写入点 = syncDataBtnState()。 -->
             <button class="btn" id="btn-growth-value" onclick="toggleGrowthValuePanel()" title="成长/价值（创业板指或科创50 ÷ 中证红利 比值）">成长/价值</button>
+            <!-- 「股债收益差」：沪深300（000300）PE(TTM) 倒数 − 中国 10 年期国债
+                 收益率，沪深300 上市以来（2005-04 起）月频（月末最后交易日）：
+                 乐咕乐股月度滚动市盈率 + 东方财富中美国债收益率 10Y 列。
+                 版式沿用 ETF份额白底浮层（画收益差曲线 + p20 / p80 分位参考线）。
+                 可用性与「成长/价值 / ETF份额 / 盘后量能 / 两融余额」同口径（仅股票
+                 日K），disabled/title 唯一运行期写入点 = syncDataBtnState()。 -->
+            <button class="btn" id="btn-equity-bond" onclick="toggleEquityBondPanel()" title="股债收益差（沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频）">股债收益差</button>
             <!-- 「ETF份额」：读上交所每日披露的 ETF 基金份额（默认 510300 沪深300ETF，
                  近 5 年日频），版式照 Wind「区间基金流通份额变动趋势」。
                  可用性与「盘后量能 / 两融余额」同口径（dataBtnAvailability.panels =
@@ -363,6 +370,31 @@
             </div>
             <div class="gv-note" id="growth-value-note" style="display:none;"></div>
             <div class="amo-empty" id="growth-value-empty" style="display:none;"></div>
+        </div>
+    </div>
+    <!-- 股债收益差面板（「股债收益差」按钮；版式沿用 ETF份额 / 成长价值白底浮层）：
+         数据 = 沪深300（000300）滚动市盈率（PE-TTM）倒数 − 中国 10 年期国债
+         收益率（单位 %），沪深300 上市以来（2005-04 起）月频（月末最后交易日，
+         AppEquityBond 取乐咕乐股月度 PE + 东方财富 10Y 国债）。画布画收益差
+         曲线 + p20 / p80 两条历史分位参考线（低位区 ≤p20 股相对债贵、高位区
+         ≥p80 股相对债便宜）；统计栏为当前收益差 / 历史分位 / 沪深300 PE /
+         10 年国债；底部口径注给出中位、极值区间、两侧占比与「非机械信号」提示。
+         与其余五块浮层互斥（同一浮层位置，打开任意一个先关掉其余五块）。 -->
+    <div class="amo-panel etf-panel eb-panel" id="equity-bond-panel">
+        <div class="amo-header">
+            <span class="amo-title etf-title"><span class="etf-sub">股债收益差：</span><span class="eb-sub" id="equity-bond-sub">沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频</span></span>
+            <span class="amo-close" onclick="closeEquityBondPanel()" title="关闭面板">×</span>
+        </div>
+        <div class="amo-body">
+            <canvas id="equity-bond-chart" width="660" height="300"></canvas>
+            <div class="amo-stats" id="equity-bond-stats">
+                <div class="amo-stat"><span class="amo-label" id="equity-bond-current-label">当前收益差</span><span class="amo-value" id="equity-bond-current">--</span></div>
+                <div class="amo-stat"><span class="amo-label" id="equity-bond-percentile-label" title="当前收益差在上市以来月度样本中的分位">历史分位</span><span class="amo-value" id="equity-bond-percentile">--</span></div>
+                <div class="amo-stat"><span class="amo-label" id="equity-bond-pe-label" title="沪深300 滚动市盈率（PE-TTM，乐咕乐股月度总市值加权口径）">沪深300 PE(TTM)</span><span class="amo-value" id="equity-bond-pe">--</span></div>
+                <div class="amo-stat"><span class="amo-label" id="equity-bond-yield-label" title="中国 10 年期国债收益率（东方财富中美国债收益率，单位 %）">10年国债</span><span class="amo-value" id="equity-bond-yield">--</span></div>
+            </div>
+            <div class="gv-note" id="equity-bond-note" style="display:none;"></div>
+            <div class="amo-empty" id="equity-bond-empty" style="display:none;"></div>
         </div>
     </div>
     <!-- 市场量能面板 -->

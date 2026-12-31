@@ -58,6 +58,8 @@ from App.AppMargin import call_margin
 from App.AppETFShare import call_etf_share
 # 成长/价值（AppGrowthValue）：创业板指/科创50 ÷ 中证红利 日收盘比值（各口径全历史）
 from App.AppGrowthValue import call_growth_value
+# 股债收益差（AppEquityBond）：沪深300 PE(TTM)倒数 − 中国10年期国债收益率（上市以来月频）
+from App.AppEquityBond import call_equity_bond
 from App.AppAMO import call_amo
 # 预测量能（AppEnergy）：盘中实时口径，走 eltdx 7709（与市场量能的本地日线口径不同源）
 from App.AppEnergy import call_energy
@@ -339,6 +341,8 @@ __all__ = [
     "call_etf_share",
     # 成长/价值（AppGrowthValue）
     "call_growth_value",
+    # 股债收益差（AppEquityBond）
+    "call_equity_bond",
     # 市场量能（AppAMO）
     "call_amo",
     # 预测量能（AppEnergy）
