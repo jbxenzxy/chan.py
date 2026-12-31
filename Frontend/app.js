@@ -6449,11 +6449,11 @@
                 growthValue.style.display = hideOnFutures ? "none" : "";
             }
             // 「股债收益差」与成长/价值 / ETF份额同口径：只认「是否期货 + 当前周期」，
-            // 不认标的（面板是沪深300上市以来月频序列，与当前 K 线视口 / 标的无关）。
+            // 不认标的（面板是沪深300 2012-09 起月频序列，与当前 K 线视口 / 标的无关）。
             var equityBond = document.getElementById("btn-equity-bond");
             if (equityBond) {
                 equityBond.disabled = !av.panels;
-                equityBond.title = av.panels ? "股债收益差（沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频）"
+                equityBond.title = av.panels ? "股债收益差（沪深300 PE(TTM)倒数 − 10年国债 · 2012-09 起月频）"
                                              : "股债收益差（仅股票日K可用）";
                 equityBond.style.display = hideOnFutures ? "none" : "";
             }
@@ -12496,16 +12496,17 @@
 // ══════════════════════════════════════════════════════════════════
         // [COMPONENT] EquityBondPanel —— 股债收益差面板（「股债收益差」按钮）
         // 数据源：沪深300（000300）滚动市盈率（PE-TTM）倒数 − 中国 10 年期国债
-        // 收益率（App/AppEquityBond.py：乐咕乐股月度 PE + 东方财富 10Y 国债，
-        // 单一来源无兜底），沪深300 上市以来（2005-04 起）月频（月末最后交易日），
-        // 单位 %。频率定案依据见 AppEquityBond 模块 docstring（中证官网日频 PE
-        // 2011-06 才开始、覆盖不到上市以来；月频 261 个观测分位更稳健）。
-        // 画布 / 图例 / 口径注全部按响应里的 thresholds 与 stats 动态生成，不写死
-        // 任何历史日期或数值；统计栏为当前收益差 / 历史分位 / 沪深300 PE(TTM) /
-        // 10年国债（后两项即公式两端，便于对账）。参考线 p20 / p80：≤p20 低位区
-        // （股相对债贵）、≥p80 高位区（股相对债便宜），只作历史分位参考、非机械
-        // 买卖信号。与其余五块浮层互斥（同一浮层位置）；按钮能否点由
-        // syncDataBtnState() 按 av.panels（股票日K）决定。
+        // 收益率（App/AppEquityBond.py：PE 取中证指数公司官网 perf/index-perf
+        // 的 peg 字段 = 滚动市盈率（PE-TTM）；10 年期国债取 eltdx 宏观指标
+        // 5_CNTY 月度收盘），2012-09 起（中证官网 PE-TTM 连续覆盖起点）月频
+        // （月末最后交易日），单位 %。频率定案依据见 AppEquityBond 模块 docstring
+        // （172 个月观测分位更稳健）。画布 / 图例 / 口径注全部按响应里的
+        // thresholds 与 stats 动态生成，不写死任何历史日期或数值；统计栏为
+        // 当前收益差 / 历史分位 / 沪深300 PE(TTM) / 10年国债（后两项即公式两端，
+        // 便于对账）。参考线 p20 / p80：≤p20 低位区（股相对债贵）、≥p80 高位区
+        // （股相对债便宜），只作历史分位参考、非机械买卖信号。与其余五块浮层
+        // 互斥（同一浮层位置）；按钮能否点由 syncDataBtnState() 按 av.panels
+        // （股票日K）决定。
 // ══════════════════════════════════════════════════════════════════
 
         var _ebReqSeq = 0;
@@ -12538,7 +12539,7 @@
         function updateEquityBondSub(startMonth) {
             var el = document.getElementById("equity-bond-sub");
             if (!el) return;
-            el.textContent = "沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频"
+            el.textContent = "沪深300 PE(TTM)倒数 − 10年国债 · 月频"
                 + (startMonth ? "（" + startMonth + " 至今）" : "");
         }
 
@@ -12628,7 +12629,7 @@
             updateEquityBondSub(startMonth);
             var pctLabel = document.getElementById("equity-bond-percentile-label");
             if (pctLabel && startMonth) {
-                pctLabel.title = "当前收益差在 " + startMonth + " 至今上市以来月度样本中的分位";
+                pctLabel.title = "当前收益差在 " + startMonth + " 至今月度样本中的分位";
             }
             var curLabel = document.getElementById("equity-bond-current-label");
             if (curLabel && stats.current_date) {
@@ -12658,13 +12659,16 @@
                         + " ~ " + fmtEbPct(stats.max)
                         + (stats.max_date ? "（" + ebDay(stats.max_date) + "）" : "");
                     note.style.display = "block";
-                    note.textContent = "历史口径（" + (startMonth ? startMonth + " 至今，月频" : "上市以来月频")
+                    note.textContent = "历史口径（" + (startMonth ? startMonth + " 至今，月频" : "月频")
                         + "）：中位 " + fmtEbPct(stats.median)
                         + "，区间 " + rangeTxt
                         + "；" + fmtEbPct(lowTh) + " 以下占 " + Number(stats.below_low_pct).toFixed(1)
                         + "%、" + fmtEbPct(highTh) + " 以上占 " + Number(stats.above_high_pct).toFixed(1)
-                        + "%。两条线只作历史分位参考，不是机械买卖信号：收益差高只说明股票"
-                        + "相对债券便宜，盈利下修时仍可继续走高。";
+                        + "%。数据源：沪深300 PE-TTM 取中证指数公司官网滚动市盈率"
+                        + "（peg 字段，每月最后交易日），10 年国债取 eltdx 宏观指标"
+                        + " 5_CNTY 月度收盘。两条线只作历史分位参考，"
+                        + "不是机械买卖信号：收益差高只说明股票相对债券便宜，盈利下修时"
+                        + "仍可继续走高。";
                 } else {
                     note.style.display = "none";
                     note.textContent = "";

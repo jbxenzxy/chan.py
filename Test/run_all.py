@@ -280,9 +280,9 @@ COMPONENTS = [
     #   node 真渲染（统计栏·阈值线·口径注·空态）+ 开关与可用性行为
     ("growth_value_panel_guard",
      [sys.executable, os.path.join("Test", "test_growth_value_panel.py")]),
-    # 股债收益差（AppEquityBond，沪深300 PE(TTM)倒数 − 中国10年期国债收益率，
-    #   上市以来月频，乐咕乐股月度 PE-TTM + 东方财富中美国债收益率）：
-    #   数据源解析/分页/统计分位/
+    # 股债收益差（AppEquityBond，沪深300 PE-TTM倒数 − 中国10年期国债收益率，
+    #   2012-09 起月频，PE 走中证官网 perf/index-perf 的 peg（PE-TTM）、国债走
+    #   eltdx 宏观指标 5_CNTY 月度 10Y）：数据源解析/统计分位/
     #   按钮位置与面板契约/node 真渲染（统计栏·p20/p80 线·口径注·空态）+
     #   开关与可用性行为
     ("equity_bond_panel_guard",

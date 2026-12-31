@@ -2,33 +2,38 @@
 """
 「股债收益差」按钮 / 面板 / 后端（AppEquityBond）契约护栏
 =====================================================================
-需求原文：在股票页面的 ETF份额 按钮前，增加「股债收益差」按钮；点击后显示
-股债收益差曲线，计算公式 = 沪深300指数 PE(TTM) 倒数 − 中国 10 年期国债收益率；
-计算周期 = 沪深300 上市以来（2005-04 起）；取数周期定案 = 月频（月末最后交易日，
-依据见 AppEquityBond 模块 docstring：中证官网日频 PE 2011-06 才开始、覆盖不到
-上市以来；乐咕乐股月度 PE-TTM 2005-04 起 261 个月 + 月频分位更稳健）。
+口径（用户拍板：eltdx 取不到 PE-TTM ⇒ PE 必须用中证官方的 PE-TTM，不用动态 PE）：
+  公式 = 沪深300指数滚动市盈率（PE-TTM）倒数 − 中国 10 年期国债收益率；
+  窗口 = 2012-09 起（中证官网 PE-TTM 连续覆盖起点，2012-09-04 起无缺口）；
+  取数周期 = 月频（月末最后交易日）；数据源：
+    - 沪深300 PE-TTM：中证指数公司官网 perf/index-perf 的 peg 字段
+      （滚动市盈率，2011-06 首次有值但 2012-09 前断续）
+    - 10Y 国债：eltdx MacExClient.macro_kline("5_CNTY", period=MONTHLY)
 
 分层护栏（全部零网络）：
   静态层：
     ① 按钮位置（成长/价值 → 股债收益差 → ETF份额 → PE/PB BAND）/ 文案 /
-       内联事件 / 面板骨架 / 标题（上市以来月频）/ CSS
+       内联事件 / 面板骨架 / 标题（PE(TTM) · 2012-09 起月频）/ CSS
     ② 前端组件区块 + 取数接口 + 关闭守卫 + 与其余五块浮层互斥 +
        点击面板外关闭 + syncDataBtnState 唯一写入点
-    ③ 后端：乐咕乐股月度 PE-TTM（akshare stock_index_pe_lg）+ 东方财富
-       10 年期国债收益率 / 路由 / Orch re-export / 上市起点常量 / 月频口径
+    ③ 后端：中证官网 PE-TTM（perf/index-perf · peg）+ eltdx 国债
+       （macro_kline 5_CNTY）/ 窗口常量 2012-09-01 / 月频口径 / 不再用
+       eltdx 动态 PE（qh_index_valuation） / 旧数据源已清除 / 路由 / Orch re-export
     ④ phase6 window API 内联桥登记 + phase3 路由基线快照 + run_all 注册
-  后端真行为（mock 数据源，零网络）：
-    ⑤ 数据源解析：乐咕月度表列 / 日期归一 / PE<=0 与非法行跳过 / 空表 /
-       缺列 / 截断 / 异常 → DataFetchError；东财分页（ps=500、SOLAR_DATE
-       倒序、翻到起点即停）/ 字段 EMM00166466 / 空值与非法行跳过 / 异常信封
-    ⑥ 收益差与统计：月末日期为主表对齐（同日取收益率；缺值回溯 <=7 天；
-       超窗剔除）、100/PE − 收益率、current/percentile/median/p5/p20/p80/p95/
-       min/max 及日期、below_low_pct/above_high_pct、thresholds、两个构成项
-       current_pe/current_yield/current_earnings_yield、window{monthly}、symbols
-    ⑦ 无共同有效日期 → DataFetchError；上市起点常量；TTL 缓存
+  后端真行为（mock requests + eltdx，零网络）：
+    ⑤ 数据源解析：中证官网响应信封 / peg 缺失与非法行跳过 / 日期归一 /
+       窗口外跳过 / HTTP 非 200 / 非 JSON / 结构异常 / 无有效行 / 截断 /
+       异常 → DataFetchError；宏观 5_CNTY 月度 bar 取 close / 非法跳过 /
+       空数据 / 截断 / 异常
+    ⑥ 收益差与统计：日频 PE 聚合成月（每个月最后交易日）、按自然月 YYYY-MM
+       与国债对齐（缺月剔除）、100/PE − 收益率、current/percentile/median/
+       p5·p20·p80·p95/min·max 及日期、below_low_pct/above_high_pct、
+       thresholds、current_pe/current_yield/current_earnings_yield、
+       window{monthly}、symbols
+    ⑦ 无共同有效月份 → DataFetchError；窗口常量；TTL 缓存
   前端真渲染（node 抽真函数 + canvas/DOM 桩）：
-    ⑧ 统计栏 / 两条分位参考线 / 图例 / 日期轴 / 含负值的纵轴 / 当前点标注 /
-       口径注（月频文案）/ 脏字段不上屏 / 空态 / 缺字段降级
+    ⑧ 统计栏 / 两条分位参考线 / 图例 / 日期轴 / 纵轴 / 当前点标注 /
+       口径注（月频 + 数据源说明）/ 脏字段不上屏 / 空态 / 缺字段降级
     ⑨ 按钮灰化与开关行为（灰化守卫、互斥关闭其余五块、打开取数、再次点击关闭、
        关闭作废在途响应、可用性判据）
 
@@ -42,7 +47,7 @@ import subprocess
 import sys
 import tempfile
 import types
-from datetime import date
+from datetime import date, datetime
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TEST_DIR)
@@ -127,8 +132,10 @@ def test_static():
           "① 股债收益差按钮紧邻 ETF份额之前（成长/价值→股债收益差→ETF份额→PE/PB BAND）",
           f"margin={i_margin} gv={i_gv} eb={i_eb} etf={i_etf} pepb={i_pepb}")
     check('onclick="toggleEquityBondPanel()"' in html
-          and ">股债收益差</button>" in html,
-          "① 按钮文案与内联事件", html[i_eb:i_eb + 200] if i_eb >= 0 else "")
+          and ">股债收益差</button>" in html
+          and 'title="股债收益差（沪深300 PE(TTM)倒数 − 10年国债 · 2012-09 起月频）"' in html,
+          "① 按钮文案 / 内联事件 / title 写口径与窗口",
+          html[i_eb:i_eb + 220] if i_eb >= 0 else "")
     need_ids = ("equity-bond-panel", "equity-bond-chart", "equity-bond-sub",
                 "equity-bond-note", "equity-bond-empty", "equity-bond-stats",
                 "equity-bond-current", "equity-bond-percentile",
@@ -139,8 +146,13 @@ def test_static():
     check('onclick="closeEquityBondPanel()"' in html,
           "① 面板关闭键绑定 closeEquityBondPanel()")
     check('id="equity-bond-sub"' in html
-          and "沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频" in html,
-          "① 标题栏副标题（沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频）")
+          and "沪深300 PE(TTM)倒数 − 10年国债 · 月频" in html,
+          "① 标题栏副标题（沪深300 PE(TTM)倒数 − 10年国债 · 月频）")
+    check("沪深300 PE(TTM)" in html and "5_CNTY" in html
+          and "perf/index-perf" in html
+          and "PE(动态)" not in html and "动态市盈率" not in html,
+          "① 统计栏标签与 tooltip 按 PE-TTM（中证官网）+ eltdx 国债实际口径标注，"
+          "不再出现动态 PE")
     check("#equity-bond-chart" in css and ".eb-sub" in css
           and ".eb-panel" in css,
           "① CSS：画布 300px + 副标题 / 面板容器样式")
@@ -182,29 +194,41 @@ def test_static():
                                        "stats.max_date", "stats.current_pe",
                                        "stats.current_yield")),
           "② 口径注 / 统计栏取响应数据（median / min_date / max_date / 两构成项）")
-    check("2016-12" not in render_fn and "2007-10-31" not in render_fn
-          and "2014-05-30" not in render_fn,
+    check("2015-05-29" not in render_fn and "2013-06-28" not in render_fn
+          and "2012-09" not in render_fn,
           "② 渲染不含写死的历史日期 / 数值")
+    check("PE(动态)" not in js and "PE(动态)" not in html
+          and "动态市盈率" not in js and "动态市盈率" not in html
+          and "上市以来月频" not in js and "上市以来月频" not in html,
+          "② 前端不再残留「PE(动态) · 动态市盈率 / 上市以来月频」旧口径文案")
 
     check('@router.get("/api/equity-bond/read")' in api
           and "orch.call_equity_bond" in api
           and "async def api_equity_bond_read" in api
-          and "run_in_threadpool(orch.call_equity_bond)" in api,
-          "③ REST 路由 /api/equity-bond/read → orch.call_equity_bond")
+          and "run_in_threadpool(orch.call_equity_bond)" in api
+          and "perf/index-perf" in api and "peg" in api
+          and "5_CNTY" in api and "eltdx" in api,
+          "③ REST 路由 /api/equity-bond/read → orch.call_equity_bond（docstring 新口径）")
     check("from App.AppEquityBond import call_equity_bond" in orch
           and '"call_equity_bond"' in orch,
           "③ AppOrch re-export call_equity_bond")
-    check("stock_index_pe_lg" in core and '"沪深300"' in core
-          and '"滚动市盈率"' in core
-          and '_LISTING_DATE = "2005-04-08"' in core
-          and "datacenter.eastmoney.com/api/data/get" in core
-          and "RPTA_WEB_TREASURYYIELD" in core
-          and "EMM00166466" in core
+    core_code = core.split('"""', 2)[-1]
+    check("perf/index-perf" in core_code and '"peg"' in core_code
+          and "macro_kline" in core and '"5_CNTY"' in core
+          and "Period.MONTHLY" in core
+          and '_WINDOW_START = "2012-09-01"' in core_code
           and '"frequency": "monthly"' in core,
-          "③ 数据源与口径：乐咕乐股月度 PE-TTM（2005-04 上市以来）+ 东财 10Y 国债"
-          "（EMM00166466）+ 月频")
+          "③ 数据源与口径：中证官网 perf/index-perf（peg = PE-TTM）+ eltdx "
+          "macro_kline(5_CNTY) + 2012-09 起月频")
+    check("qh_index_valuation" not in core_code and "T005" not in core_code
+          and "F10Client" not in core_code and '"_PE_SECTION"' not in core_code,
+          "③ 不再用 eltdx 指数估值的动态 PE（qh_index_valuation / T005 已从代码移除）")
+    check("stock_index_pe_lg" not in core_code and "akshare" not in core_code
+          and "datacenter.eastmoney.com" not in core_code
+          and "RPTA_WEB_TREASURYYIELD" not in core_code,
+          "③ 乐咕 akshare PE / 东财国债 旧数据源不再使用")
     check("近10年" not in core and "近10年" not in js,
-          "③ 口径已切为「上市以来月频」，不再残留「近10年」文案")
+          "③ 不残留「近10年」旧窗口文案")
     check("腿" not in core and "腿" not in render_fn,
           "③ 不含已废弃中文术语「腿」（p26 术语护栏）")
     check("BadRequestError" not in core and "DataFetchError" in core,
@@ -219,222 +243,265 @@ def test_static():
           "④ run_all.py 已注册 equity_bond_panel_guard 组件")
 
 
-# ── 后端真行为（mock 数据源，零网络）──────────────────────────────────
+# ── 后端真行为（mock requests + eltdx，零网络）────────────────────────
 
-def _fake_resp(payload, status=200):
-    def raise_for_status():
-        if status >= 400:
-            raise RuntimeError(f"HTTP {status}")
-    return types.SimpleNamespace(status_code=status, raise_for_status=raise_for_status,
-                                 json=lambda: payload)
+class _FakeHttpResp:
+    def __init__(self, status_code=200, payload=None, raises=None):
+        self.status_code = status_code
+        self._payload = payload
+        self._raises = raises
 
-
-def _fake_requests(get_fn):
-    return types.SimpleNamespace(get=get_fn)
-
-
-class _FakeDF:
-    """最小 DataFrame 替身：只需 len / columns / to_dict('records')。"""
-
-    def __init__(self, records):
-        self._records = records
-        self.columns = list(records[0].keys()) if records else []
-
-    def __len__(self):
-        return len(self._records)
-
-    def to_dict(self, orient="records"):
-        return [dict(r) for r in self._records]
+    def json(self):
+        if self._raises is not None:
+            raise self._raises
+        return self._payload
 
 
-def _fake_ak(records=None, df=None, raises=None, calls=None):
-    def stock_index_pe_lg(symbol=None):
-        if calls is not None:
-            calls.append(symbol)
-        if raises is not None:
-            raise raises
-        return df if df is not None else _FakeDF(records or [])
-    return types.SimpleNamespace(stock_index_pe_lg=stock_index_pe_lg)
+class _FakeRequests:
+    def __init__(self, resp=None, raises=None, calls=None):
+        self.resp = resp if resp is not None else _FakeHttpResp(payload={"data": []})
+        self.raises = raises
+        self.calls = calls if calls is not None else []
+
+    def get(self, url=None, params=None, headers=None, timeout=None):
+        self.calls.append((url, params, headers, timeout))
+        if self.raises is not None:
+            raise self.raises
+        return self.resp
+
+
+class _FakeBar:
+    def __init__(self, dt=None, close=None):
+        self.datetime = dt
+        self.close = close
+
+
+class _FakeMacClient:
+    def __init__(self, bars=None, raises=None, calls=None):
+        self.bars = bars
+        self.raises = raises
+        self.calls = calls if calls is not None else []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def macro_kline(self, code=None, period=None, count=None):
+        self.calls.append((code, period, count))
+        if self.raises is not None:
+            raise self.raises
+        return self.bars
+
+
+def _fake_eltdx(mac_client=None):
+    return types.SimpleNamespace(
+        MacExClient=(lambda: mac_client) if mac_client is not None else (lambda: _FakeMacClient()),
+        mac=types.SimpleNamespace(Period=types.SimpleNamespace(MONTHLY="MONTHLY")),
+    )
 
 
 def test_backend_sources():
     import App.AppEquityBond as E
     from App.AppErrors import DataFetchError
 
-    orig_req, orig_ak = E._requests_mod, E._akshare_mod
+    orig_req, orig_eltdx = E._requests_mod, E._eltdx_mod
     try:
-        # 乐咕乐股月度表：滚动市盈率列（TTM）+ 日期归一 + 非法行跳过
+        # ── 数据源 1：中证官网 perf/index-perf（peg = 滚动市盈率 PE-TTM）
         calls = []
-        recs = [
-            {"日期": "2005-04-29", "指数": 932.4, "静态市盈率": 14.48,
-             "等权滚动市盈率": 31.53, "滚动市盈率": 13.99},
-            {"日期": "2005-05-31", "滚动市盈率": 12.58},
-            {"日期": "bad", "滚动市盈率": 10.0},          # 非法日期
-            {"日期": "2005-06-30", "滚动市盈率": None},   # 缺 PE
-            {"日期": "2005-07-29", "滚动市盈率": -3.0},   # 负 PE 跳过
-            {"日期": "2005-08-31", "滚动市盈率": 0},      # 0 PE 跳过
-            {"日期": "2005-09-30", "滚动市盈率": 15.2},
-            {"日期": date(2005, 10, 31), "滚动市盈率": 14.0},  # date 对象
-        ]
-        E._akshare_mod = lambda: _fake_ak(records=recs, calls=calls)
-        pe = E._fetch_index_pe_monthly()
-        check(pe == {"2005-04-29": 13.99, "2005-05-31": 12.58,
-                     "2005-09-30": 15.2, "2005-10-31": 14.0},
-              "⑤ 乐咕月度表：取「滚动市盈率」列、日期归一、非法 / PE<=0 跳过", str(pe))
-        check(calls == ["沪深300"], "⑤ 乐咕请求参数 symbol=沪深300", str(calls))
+        fake = _FakeRequests(calls=calls, resp=_FakeHttpResp(payload={
+            "code": "200", "success": True, "data": [
+                {"tradeDate": "20120904", "close": 2210.0, "peg": 10.0},
+                {"tradeDate": "2012-09-28", "close": 2293.0, "peg": 10.47},
+                {"tradeDate": "20121031", "peg": 10.23},        # 紧凑日期
+                {"tradeDate": "bad", "peg": 9.0},               # 非法日期
+                {"tradeDate": "20121130", "peg": None},         # 缺 PE-TTM
+                {"tradeDate": "20121231", "peg": -1.0},         # 负 PE
+                {"tradeDate": "20130104", "peg": 0},            # 0 PE
+                {"tradeDate": "20120801", "peg": 8.0},          # 窗口外
+                "not-a-dict",                                   # 非 dict 跳过
+            ]}))
+        E._requests_mod = lambda: fake
+        pe = E._fetch_index_pe_daily("2012-09-01", "2013-12-31")
+        check(pe == {"2012-09-04": 10.0, "2012-09-28": 10.47,
+                     "2012-10-31": 10.23},
+              "⑤ 中证官网：取 peg（PE-TTM）、日期归一、缺值 / 非正 / 窗口外 / "
+              "非 dict 跳过", str(pe))
+        url, params, headers, timeout = calls[0]
+        check(url == E._PE_URL and "perf/index-perf" in url
+              and params == {"indexCode": "000300", "startDate": "20120901",
+                             "endDate": "20131231"}
+              and "www.csindex.com.cn" in (headers or {}).get("Referer", "")
+              and timeout == E._PE_TIMEOUT_SEC,
+              "⑤ 中证官网请求参数：indexCode=000300 / YYYYMMDD 区间 / Referer / 超时",
+              str(calls[0]))
 
-        # 错误路径：空表 / None / 缺列 / 全非法 / 截断 / 异常
-        bad_ak = [
-            ("空表", _fake_ak(records=[])),
-            ("None 表", _fake_ak(df=None)),
-            ("缺列", _fake_ak(records=[{"日期": "2005-04-29"}])),
-            ("全非法/PE<=0", _fake_ak(records=[
-                {"日期": "bad", "滚动市盈率": 10.0},
-                {"日期": "2005-04-29", "滚动市盈率": 0},
-                {"日期": "2005-05-31", "滚动市盈率": -1.0}])),
-            ("截断覆盖", _fake_ak(records=[
-                {"日期": "2006-01-31", "滚动市盈率": 15.0}])),
-            ("接口异常", _fake_ak(raises=RuntimeError("legu down"))),
+        # 中证官网错误路径
+        good_row = [{"tradeDate": "2012-09-04", "peg": 10.0}]
+        bad_req = [
+            ("HTTP 非 200", _FakeRequests(
+                resp=_FakeHttpResp(status_code=500, payload={"data": good_row}))),
+            ("非 JSON", _FakeRequests(
+                resp=_FakeHttpResp(payload={}, raises=ValueError("not json")))),
+            ("payload 非 dict", _FakeRequests(
+                resp=_FakeHttpResp(payload=[1, 2, 3]))),
+            ("data 非列表", _FakeRequests(
+                resp=_FakeHttpResp(payload={"code": "200", "data": {}}))),
+            ("空 data", _FakeRequests(
+                resp=_FakeHttpResp(payload={"code": "200", "data": []}))),
+            ("全无效行", _FakeRequests(resp=_FakeHttpResp(
+                payload={"data": [{"tradeDate": "bad", "peg": 9.0},
+                                  {"tradeDate": "20120904", "peg": None}]}))),
+            ("覆盖不足", _FakeRequests(resp=_FakeHttpResp(
+                payload={"data": [{"tradeDate": "2012-12-03", "peg": 10.0}]}))),
+            ("请求异常", _FakeRequests(raises=RuntimeError("csindex down"))),
         ]
-        for tag, ak_obj in bad_ak:
-            E._akshare_mod = lambda _a=ak_obj: _a
+        for tag, fake_bad in bad_req:
+            E._requests_mod = lambda _f=fake_bad: _f
             raised = None
             try:
-                E._fetch_index_pe_monthly()
+                E._fetch_index_pe_daily("2012-09-01", "2013-12-31")
             except DataFetchError as exc:
                 raised = exc
-            check(raised is not None, f"⑤ 乐咕异常路径（{tag}）→ DataFetchError")
+            check(raised is not None, f"⑤ 中证官网异常路径（{tag}）→ DataFetchError",
+                  str(raised))
 
-        # 东财：多页倒序，翻到跨过起点即停（第 1 页满 500 条才继续翻）
-        page_calls = []
-        full_page = ([{"SOLAR_DATE": "2026-12-30 00:00:00", "EMM00166466": 1.5589},
-                      {"SOLAR_DATE": "2026-12-29 00:00:00", "EMM00166466": None},
-                      {"SOLAR_DATE": "bad", "EMM00166466": 1.5}]
-                     + [{"SOLAR_DATE": "2026-12-30 00:00:00",
-                         "EMM00166466": 1.5589}] * 497)
-
-        def get_pages(url, params=None, headers=None, timeout=None):
-            page_calls.append(dict(params))
-            if params.get("p") == "1":
-                return _fake_resp({"result": {"pages": 3, "data": full_page}})
-            if params.get("p") == "2":
-                return _fake_resp({"result": {"pages": 3, "data": [
-                    {"SOLAR_DATE": "2026-12-28 00:00:00", "EMM00166466": 1.5456},
-                    {"SOLAR_DATE": "2016-12-30 00:00:00", "EMM00166466": 3.0},
-                    {"SOLAR_DATE": "2016-12-29 00:00:00", "EMM00166466": 3.1}]}})
-            raise AssertionError("跨过起点后仍继续翻页")
-
-        E._requests_mod = lambda: _fake_requests(get_pages)
-        yld = E._fetch_bond_yield_10y("2016-12-15", "2026-12-31")
-        check(yld == {"2026-12-30": 1.5589, "2026-12-28": 1.5456,
-                      "2016-12-30": 3.0, "2016-12-29": 3.1},
-              "⑤ 东财：10Y 列解析、空值 / 非法日期跳过、窗口外剔除", str(yld))
-        check(len(page_calls) == 2
-              and all(c.get("token") == "894050c76af8597a853f5b408b759f5d"
-                      and c.get("ps") == "500" and c.get("sr") == "-1"
-                      and c.get("st") == "SOLAR_DATE"
-                      and c.get("type") == "RPTA_WEB_TREASURYYIELD"
-                      for c in page_calls)
-              and [c.get("p") for c in page_calls] == ["1", "2"],
-              "⑤ 东财请求参数：ps=500 / 倒序 / 翻到跨过起点即停（不拉第 3 页）",
-              str(page_calls))
-
-        # 东财错误路径
-        bad_yld = [
-            ("非 dict", lambda p: _fake_resp(["x"])),
-            ("缺 result", lambda p: _fake_resp({"success": False, "message": "err"})),
-            ("缺 data", lambda p: _fake_resp({"result": {"pages": 1}})),
-            ("空页", lambda p: _fake_resp({"result": {"pages": 0, "data": []}})),
-            ("无有效值", lambda p: _fake_resp({"result": {"pages": 1, "data": [
-                {"SOLAR_DATE": "2026-12-30", "EMM00166466": None}]}})),
-            ("无有效日期", lambda p: _fake_resp({"result": {"pages": 1, "data": [
-                {"SOLAR_DATE": "bad", "EMM00166466": 1.5}]}})),
-            ("截断覆盖", lambda p: _fake_resp({"result": {"pages": 1, "data": [
-                {"SOLAR_DATE": "2026-12-30", "EMM00166466": 1.5}]}})),
-        ]
-        for tag, maker in bad_yld:
-            def get_bad(url, params=None, headers=None, timeout=None, _m=maker):
-                return _fake_resp(_m(params))
-            E._requests_mod = lambda: _fake_requests(get_bad)
-            raised = None
-            try:
-                E._fetch_bond_yield_10y("2016-12-15", "2026-12-31")
-            except DataFetchError as exc:
-                raised = exc
-            check(raised is not None, f"⑤ 东财异常路径（{tag}）→ DataFetchError")
-
-        def get_boom(*a, **k):
-            raise ConnectionError("net down")
-        E._requests_mod = lambda: _fake_requests(get_boom)
+        # 覆盖不足的具体原因
+        E._requests_mod = lambda: _FakeRequests(resp=_FakeHttpResp(
+            payload={"data": [{"tradeDate": "2012-12-03", "peg": 10.0}]}))
         raised = None
         try:
-            E._fetch_bond_yield_10y("2016-12-15", "2026-12-31")
+            E._fetch_index_pe_daily("2012-09-01", "2012-12-31")
         except DataFetchError as exc:
             raised = exc
-        check(raised is not None and "net down" in str(raised),
-              "⑤ 东财网络异常 → DataFetchError（带原因）")
+        check(raised is not None and "未覆盖窗口起点" in str(raised),
+              "⑤ 中证官网最早有效日晚于窗口起点+60 天 → DataFetchError（带原因）",
+              str(raised))
+
+        # requests 依赖缺失 → DataFetchError
+        def boom_req():
+            raise DataFetchError("股债收益差数据源依赖缺失（requests）: no module")
+        E._requests_mod = boom_req
+        raised = None
+        try:
+            E._fetch_index_pe_daily("2012-09-01", "2012-12-31")
+        except DataFetchError as exc:
+            raised = exc
+        check(raised is not None and "requests" in str(raised),
+              "⑤ requests 依赖缺失 → DataFetchError")
+
+        # ── 数据源 2：MacExClient.macro_kline（5_CNTY 月度）
+        mcalls = []
+        bars = [
+            _FakeBar(datetime(2012, 9, 28), 3.45),
+            _FakeBar(datetime(2012, 10, 31), 3.5),
+            _FakeBar(datetime(2012, 11, 30), None),       # 缺值
+            _FakeBar(datetime(2012, 12, 31), float("nan")),  # 非有限
+            _FakeBar(datetime(2013, 1, 31), "bad"),       # 非数值
+            _FakeBar(None, 3.0),                          # 缺时间
+            _FakeBar("2013-06-30", 3.0),                  # 非 datetime
+            _FakeBar(datetime(2016, 12, 30), 3.0),
+            _FakeBar(datetime(2017, 1, 31), 3.2),         # 晚于 end_iso 月份
+        ]
+        mac = _FakeMacClient(bars=bars, calls=mcalls)
+        E._eltdx_mod = lambda: _fake_eltdx(mac_client=mac)
+        y = E._fetch_bond_yield_monthly("2016-12-31")
+        check(y == {"2012-09": 3.45, "2012-10": 3.5, "2016-12": 3.0},
+              "⑤ 宏观 5_CNTY：取月度 bar 的 close、非法 / 非有限 / 越界月跳过", str(y))
+        check(mcalls == [("5_CNTY", "MONTHLY", 800)],
+              "⑤ 宏观请求参数：code=5_CNTY / period=MONTHLY / count=800", str(mcalls))
+
+        bad_mac = [
+            ("空列表", _FakeMacClient(bars=[])),
+            ("None bars", _FakeMacClient(bars=None)),
+            ("全非法", _FakeMacClient(bars=[_FakeBar(None, 1.0), _FakeBar(datetime(2014, 1, 31), None)])),
+            ("覆盖不足", _FakeMacClient(bars=[_FakeBar(datetime(2015, 1, 30), 3.0)])),
+            ("接口异常", _FakeMacClient(raises=RuntimeError("macro down"))),
+        ]
+        for tag, mac_bad in bad_mac:
+            E._eltdx_mod = lambda _m=mac_bad: _fake_eltdx(mac_client=_m)
+            raised = None
+            try:
+                E._fetch_bond_yield_monthly("2016-12-31")
+            except DataFetchError as exc:
+                raised = exc
+            check(raised is not None, f"⑤ 宏观异常路径（{tag}）→ DataFetchError")
+
+        # eltdx 依赖缺失 / 客户端构造异常 → DataFetchError
+        def boom():
+            raise DataFetchError("股债收益差数据源依赖缺失（eltdx）: no module")
+        E._eltdx_mod = boom
+        raised = None
+        try:
+            E._fetch_bond_yield_monthly("2016-12-31")
+        except DataFetchError as exc:
+            raised = exc
+        check(raised is not None and "eltdx" in str(raised),
+              "⑤ eltdx 依赖缺失 → DataFetchError")
     finally:
-        E._requests_mod, E._akshare_mod = orig_req, orig_ak
+        E._requests_mod, E._eltdx_mod = orig_req, orig_eltdx
 
 
 def test_backend_stats():
     import App.AppEquityBond as E
     from App.AppErrors import DataFetchError
 
-    orig_pe, orig_yld = E._fetch_index_pe_monthly, E._fetch_bond_yield_10y
-    orig_req, orig_ak = E._requests_mod, E._akshare_mod
+    orig_pe, orig_yld = E._fetch_index_pe_daily, E._fetch_bond_yield_monthly
+    orig_eltdx = E._eltdx_mod
     try:
         E.clear_cache()
-        # 月末 PE(TTM) 主表（2006-02-28 的国债缺值且回溯 >7 天 → 应被剔除）
-        pe = {
-            "2005-04-29": 10.0,
-            "2005-05-31": 20.0,
-            "2005-06-30": 10.0,
-            "2005-07-29": 12.5,
-            "2005-08-31": 25.0,
-            "2005-09-30": 8.0,
-            "2005-10-31": 10.0,
-            "2005-11-30": 16.0,
-            "2005-12-30": 20.0,
-            "2006-01-31": 12.0,
-            "2006-02-28": 99.0,
+        # 日频 PE（每月多天，只有最后交易日的值生效）→ 月频 10 个月 + 1 个
+        # 国债缺值的月份（2014-11 应被剔除）
+        pe_daily = {
+            "2014-01-02": 99.0, "2014-01-15": 88.0, "2014-01-31": 10.0,
+            "2014-02-10": 77.0, "2014-02-28": 20.0,
+            "2014-03-31": 10.0,
+            "2014-04-30": 12.5,
+            "2014-05-30": 25.0,
+            "2014-06-30": 8.0,
+            "2014-07-30": 66.0, "2014-07-31": 10.0,
+            "2014-08-29": 16.0,
+            "2014-09-30": 20.0,
+            "2014-10-31": 12.0,
+            "2014-11-28": 99.0,
         }
-        yld = {
-            "2005-04-29": 3.0,      # 100/10 - 3.0 = 7.0
-            "2005-05-31": 2.0,      # 100/20 - 2.0 = 3.0
-            "2005-06-30": 4.0,      # 6.0
-            "2005-07-28": 2.5,      # 07-29 缺 → 回溯 1 天 → 100/12.5 - 2.5 = 5.5
-            "2005-08-31": 1.5,      # 2.5
-            "2005-09-30": 1.0,      # 11.5
-            "2005-10-31": 1.5,      # 8.5
-            "2005-11-30": 1.0,      # 5.25
-            "2005-12-30": 0.5,      # 4.5
-            "2006-01-31": 1.0,      # 7.33
-            "2006-01-20": 1.0,      # 距 2006-02-28 39 天 > 7 → 该月剔除
+        yld_month = {
+            "2014-01": 3.0,     # 100/10 - 3.0 = 7.0
+            "2014-02": 2.0,     # 3.0
+            "2014-03": 4.0,     # 6.0
+            "2014-04": 2.5,     # 5.5
+            "2014-05": 1.5,     # 2.5
+            "2014-06": 1.0,     # 11.5
+            "2014-07": 1.5,     # 8.5
+            "2014-08": 1.0,     # 5.25
+            "2014-09": 0.5,     # 4.5
+            "2014-10": 1.0,     # 7.33
+            "2014-12": 0.9,     # 多出的月份忽略
         }
         seen = []
-        E._fetch_index_pe_monthly = lambda: (seen.append(("pe",)) or dict(pe))
-        E._fetch_bond_yield_10y = lambda s, e: (
-            seen.append(("yld", s, e)) or dict(yld))
+        E._fetch_index_pe_daily = lambda s, e: (
+            seen.append(("pe", s, e)) or dict(pe_daily))
+        E._fetch_bond_yield_monthly = lambda e: (
+            seen.append(("yld", e)) or dict(yld_month))
         r = E.call_equity_bond()
-        check(len(seen) == 2 and seen[0] == ("pe",)
-              and seen[1][0] == "yld" and seen[1][1] == "2005-04-08"
-              and seen[1][2] == date.today().isoformat(),
-              "⑥ 取数：PE 月表一次 + 国债收益率从上市日起一次", str(seen))
-        want_dates = ["2005/04/29", "2005/05/31", "2005/06/30", "2005/07/29",
-                      "2005/08/31", "2005/09/30", "2005/10/31", "2005/11/30",
-                      "2005/12/30", "2006/01/31"]
+        check(len(seen) == 2 and seen[0] == ("pe", "2012-09-01", date.today().isoformat())
+              and seen[1] == ("yld", date.today().isoformat()),
+              "⑥ 取数：PE 日频一次（窗口起点 2012-09-01）+ 国债月度一次", str(seen))
+        want_dates = ["2014/01/31", "2014/02/28", "2014/03/31", "2014/04/30",
+                      "2014/05/30", "2014/06/30", "2014/07/31", "2014/08/29",
+                      "2014/09/30", "2014/10/31"]
         check(r["dates"] == want_dates,
-              "⑥ 以月末 PE 为主表对齐：缺值回溯 1 天生效、超 7 天剔除该月、输出斜杠日期",
+              "⑥ 日频 PE 取每月最后交易日、按自然月对齐、国债缺月剔除、输出斜杠日期",
               str(r["dates"]))
         check(r["erp"] == [7.0, 3.0, 6.0, 5.5, 2.5, 11.5, 8.5, 5.25, 4.5, 7.33],
-              "⑥ 收益差 = 100/PE(TTM) − 收益率（%，2 位小数）", str(r["erp"]))
+              "⑥ 收益差 = 100/PE − 收益率（%，2 位小数）", str(r["erp"]))
         s = r["stats"]
         check(s["n"] == 10 and s["current"] == 7.33
-              and s["current_date"] == "2006/01/31",
+              and s["current_date"] == "2014/10/31",
               "⑥ 统计：样本数 / 当前收益差与日期", str(s))
-        check(s["min"] == 2.5 and s["min_date"] == "2005/08/31"
-              and s["max"] == 11.5 and s["max_date"] == "2005/09/30",
+        check(s["min"] == 2.5 and s["min_date"] == "2014/05/30"
+              and s["max"] == 11.5 and s["max_date"] == "2014/06/30",
               "⑥ 统计：最低 / 最高收益差及日期", str(s))
         check(s["percentile"] == 80.0 and s["median"] == 5.75
               and s["p5"] == 2.5 and s["p20"] == 4.5
@@ -449,8 +516,8 @@ def test_backend_stats():
               "⑥ 两端构成回传：current_pe / current_yield / current_earnings_yield",
               str({k: s[k] for k in ("current_pe", "current_yield",
                                      "current_earnings_yield")}))
-        check(r["window"] == {"frequency": "monthly", "start": "2005/04/29",
-                              "end": "2006/01/31"}
+        check(r["window"] == {"frequency": "monthly", "start": "2014/01/31",
+                              "end": "2014/10/31"}
               and r["symbols"]["index"] == {"code": "000300", "name": "沪深300"}
               and r["symbols"]["bond"]["code"] == "CGB10Y",
               "⑥ window（月频）/ symbols 标的口径回传",
@@ -464,26 +531,32 @@ def test_backend_stats():
         E.call_equity_bond()
         check(len(seen) == 4, "⑦ clear_cache 后重新取数", str(len(seen)))
 
-        # 无共同有效日期 → DataFetchError（先清缓存，避免命中上一条同窗口结果）
+        # 无共同有效月份 → DataFetchError（先清缓存）
         E.clear_cache()
-        E._fetch_index_pe_monthly = lambda: {"2005-04-29": 10.0}
-        E._fetch_bond_yield_10y = lambda s, e: {"2005-05-31": 3.0}
+        E._fetch_index_pe_daily = lambda s, e: {"2014-01-31": 10.0}
+        E._fetch_bond_yield_monthly = lambda e: {"2014-02": 3.0}
         raised = None
         try:
             E.call_equity_bond()
         except DataFetchError as exc:
             raised = exc
-        check(raised is not None and "无共同有效日期" in str(raised),
-              "⑦ 无共同有效日期 → DataFetchError")
+        check(raised is not None and "无共同有效月份" in str(raised),
+              "⑦ 无共同有效月份 → DataFetchError")
 
-        # 上市起点常量 / 日期工具
-        check(E._LISTING_DATE == "2005-04-08"
-              and E._days_between("2005-07-28", "2005-07-29") == 1
-              and E._add_days("2005-04-08", 60) == "2005-06-07",
-              "⑦ 上市起点 2005-04-08 / 回溯天数与覆盖缓冲换算")
+        # 窗口常量 / 月聚合 / 对齐 / 日期工具
+        mp = E._monthly_pe({"2014-01-02": 1.0, "2014-01-31": 2.0,
+                            "2014-02-28": 3.0})
+        check(E._WINDOW_START == "2012-09-01"
+              and E._add_days("2012-09-01", 60) == "2012-10-31"
+              and mp == {"2014-01": ("2014-01-31", 2.0),
+                         "2014-02": ("2014-02-28", 3.0)}
+              and E._align_monthly(mp, {"2014-01": 4.0, "2014-03": 5.0})
+              == {"2014-01-31": (2.0, 4.0)},
+              "⑦ 窗口起点 2012-09-01 / 日频聚月取最后交易日 / 按自然月对齐",
+              f"{mp} {E._align_monthly(mp, {'2014-01': 4.0, '2014-03': 5.0})}")
     finally:
-        E._requests_mod, E._akshare_mod = orig_req, orig_ak
-        E._fetch_index_pe_monthly, E._fetch_bond_yield_10y = orig_pe, orig_yld
+        E._eltdx_mod = orig_eltdx
+        E._fetch_index_pe_daily, E._fetch_bond_yield_monthly = orig_pe, orig_yld
         E.clear_cache()
 
 
@@ -582,21 +655,21 @@ RENDER_FUNCS = ("fmtEbPct", "fmtEbNum", "fmtEbThreshold", "fmtEbAxisDate",
 
 def test_real_render():
     data = {
-        "dates": ["2005/04/29", "2007/10/31", "2014/05/30",
-                  "2018/12/28", "2026/12/30"],
-        "erp": [3.08, -2.4, 8.4, 6.68, 6.23],
-        "stats": {"current": 6.23, "current_date": "2026/12/30",
-                  "percentile": 75.5, "median": 5.15,
-                  "p5": -0.33, "p20": 2.79, "p80": 6.48, "p95": 7.39,
-                  "min": -2.4, "min_date": "2007/10/31",
-                  "max": 8.4, "max_date": "2014/05/30",
-                  "below_low_pct": 20.3, "above_high_pct": 20.7,
-                  "current_pe": 12.84, "current_yield": 1.56,
-                  "current_earnings_yield": 7.79, "n": 261},
-        "thresholds": {"low": 2.79, "high": 6.48},
+        "dates": ["2012/09/28", "2015/05/29", "2018/12/28",
+                  "2021/11/30", "2026/12/30"],
+        "erp": [6.09, 1.85, 4.55, 6.2, 5.99],
+        "stats": {"current": 5.99, "current_date": "2026/12/30",
+                  "percentile": 75.6, "median": 5.17,
+                  "p5": 2.71, "p20": 3.79, "p80": 6.12, "p95": 6.74,
+                  "min": 1.85, "min_date": "2015/05/29",
+                  "max": 7.49, "max_date": "2013/06/28",
+                  "below_low_pct": 19.8, "above_high_pct": 20.3,
+                  "current_pe": 13.24, "current_yield": 1.56,
+                  "current_earnings_yield": 7.55, "n": 172},
+        "thresholds": {"low": 3.79, "high": 6.12},
         "symbols": {"index": {"code": "000300", "name": "沪深300"},
                     "bond": {"code": "CGB10Y", "name": "中国10年期国债收益率"}},
-        "window": {"frequency": "monthly", "start": "2005/04/29",
+        "window": {"frequency": "monthly", "start": "2012/09/28",
                    "end": "2026/12/30"},
         # 其它模块 / 旧口径脏字段：一个都不许上屏
         "balances": [999999], "RZYE": 777777, "pe_ratio": 888888,
@@ -606,47 +679,48 @@ def test_real_render():
     if err:
         check(False, "⑧ node 真渲染 harness 执行失败", err)
         return
-    check(out["current"] == "6.23%" and out["percentile"] == "75.5%"
-          and out["pe"] == "12.84" and out["yld"] == "1.56%",
+    check(out["current"] == "5.99%" and out["percentile"] == "75.6%"
+          and out["pe"] == "13.24" and out["yld"] == "1.56%",
           "⑧ 统计栏：当前收益差 / 历史分位 / 沪深300 PE(TTM) / 10年国债",
           f"{out['current']} {out['percentile']} {out['pe']} {out['yld']}")
-    check(out["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频（2005-04 至今）"
-          and out["pctTitle"] == "当前收益差在 2005-04 至今上市以来月度样本中的分位"
+    check(out["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 月频（2012-09 至今）"
+          and out["pctTitle"] == "当前收益差在 2012-09 至今月度样本中的分位"
           and out["curTitle"] == "当前收益差（2026-12-30 收盘口径）",
           "⑧ 副标题 / 悬停按响应日期起点与当前日期更新",
           f"{out['sub']} | {out['pctTitle']} | {out['curTitle']}")
     texts = out["texts"]
     joined = " ".join(texts)
-    check("2.79% p20 低位线（股相对债贵）" in texts
-          and "6.48% p80 高位线（股相对债便宜）" in texts
+    check("3.79% p20 低位线（股相对债贵）" in texts
+          and "6.12% p80 高位线（股相对债便宜）" in texts
           and out["dashes"] >= 4,
           "⑧ 两条历史分位参考线（p20 低位 / p80 高位，虚线）带文字标注",
           str([t for t in texts if "线" in t]))
     check("股债收益差（沪深300 PE(TTM)倒数 − 10年国债）" in texts
-          and "2.79 / 6.48 分位参考线（p20 / p80）" in texts,
+          and "3.79 / 6.12 分位参考线（p20 / p80）" in texts,
           "⑧ 图例：收益差曲线 + 分位参考线")
     date_labels = [t for t in texts if re.match(r"^\d{2}-\d{2}-\d{2}$", t)]
-    check(date_labels == ["05-04-29", "07-10-31", "14-05-30",
-                          "18-12-28", "26-12-30"],
+    check(date_labels == ["12-09-28", "15-05-29", "18-12-28",
+                          "21-11-30", "26-12-30"],
           "⑧ 日期轴按 %Y/%m/%d → YY-MM-DD 上屏", str(date_labels))
-    check("-4%" in texts and "10%" in texts and "收益差 %" in texts
-          and "-2%" in texts,
-          "⑧ 纵轴覆盖 -4%~10%（含负收益差与两条参考线）并标注「收益差 %」",
+    check("2%" in texts and "7%" in texts and "收益差 %" in texts,
+          "⑧ 纵轴刻度覆盖 2%~7% 并标注「收益差 %」",
           str([t for t in texts if t.endswith("%")]))
-    cur_label = "当前 6.23%（75.5% 分位）"
+    cur_label = "当前 5.99%（75.6% 分位）"
     placed_cur = [r for r in out["placed"] if r[0] == cur_label]
     check(cur_label in texts and len(placed_cur) == 1
           and placed_cur[0][3] == "right",
           "⑧ 当前点标注在最右端左侧（右对齐，不被画布裁掉）",
           str(placed_cur))
-    check("历史口径（2005-04 至今，月频）：中位 5.15%，区间 -2.40%（2007-10-31）"
-          " ~ 8.40%（2014-05-30）" in out["note"]
-          and "2.79% 以下占 20.3%、6.48% 以上占 20.7%" in out["note"]
+    check("历史口径（2012-09 至今，月频）：中位 5.17%，区间 1.85%（2015-05-29）"
+          " ~ 7.49%（2013-06-28）；3.79% 以下占 19.8%、6.12% 以上占 20.3%。"
+          "数据源：沪深300 PE-TTM 取中证指数公司官网滚动市盈率"
+          "（peg 字段，每月最后交易日），10 年国债取 eltdx 宏观指标 5_CNTY "
+          "月度收盘。" in out["note"]
           and "不是机械买卖信号" in out["note"]
           and "盈利下修时仍可继续走高" in out["note"]
           and out["noteDisplay"] == "block",
-          "⑧ 口径注：月频文案 + 中位 / 极值区间 / 两侧占比 / 非机械信号提示",
-          out["note"])
+          "⑧ 口径注：月频文案 + 中位 / 极值区间 / 两侧占比 / 数据源说明 / "
+          "非机械信号提示", out["note"])
     check(out["strokes"] >= 10 and out["fills"] >= 5
           and out["arcs"] == 4 and out["cleared"],
           "⑧ 画布画出网格 / 曲线面积 / 参考线 / 极值点 / 当前点 / 图例",
@@ -668,15 +742,15 @@ def test_real_render():
           and out2["current"] == "--" and out2["percentile"] == "--"
           and out2["pe"] == "--" and out2["yld"] == "--"
           and out2["noteDisplay"] == "none"
-          and out2["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频",
+          and out2["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 月频",
           "⑧ 空序列 → 空态文案、统计为 --、不画曲线、口径注隐藏", str(out2))
 
     # 统计缺失但不崩（防脏响应）：缺两端成分与极值 → 显示 -- / 口径注隐藏
     out3, err3 = _run_node(RENDER_HARNESS, RENDER_FUNCS,
-                           {"dates": ["2005/04/29", "2005/05/31"],
+                           {"dates": ["2014/01/31", "2014/02/28"],
                             "erp": [5.0, 5.1],
                             "stats": {"current": 5.1, "percentile": 99.0},
-                            "thresholds": {"low": 2.79, "high": 6.48}})
+                            "thresholds": {"low": 4.2, "high": 6.05}})
     if err3:
         check(False, "⑧ 缺失统计 harness 执行失败", err3)
         return
@@ -735,7 +809,7 @@ var seqBefore = _ebReqSeq;
 window.closeEquityBondPanel();
 out.closed = {show: panel.show, seqBefore: seqBefore, seq: _ebReqSeq};
 
-updateEquityBondSub("2005-04");
+updateEquityBondSub("2012-09");
 out.subUpdated = subEl.textContent;
 console.log(JSON.stringify(out));
 """
@@ -781,7 +855,7 @@ def test_toggle_behavior():
           str(out["disabledBlock"]))
     check(out["opened"]["show"] is True
           and out["opened"]["calls"] == ["amo", "margin", "pepb", "etf", "gv", "load"]
-          and out["opened"]["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频",
+          and out["opened"]["sub"] == "沪深300 PE(TTM)倒数 − 10年国债 · 月频",
           "⑨ 打开：先关掉其余五块浮层再显示并取数，副标题回到默认",
           str(out["opened"]))
     check(out["toggledOff"]["show"] is False
@@ -791,7 +865,7 @@ def test_toggle_behavior():
           and out["closed"]["seq"] == out["closed"]["seqBefore"] + 1,
           "⑨ closeEquityBondPanel：隐藏面板并递增请求序号作废在途响应",
           str(out["closed"]))
-    check(out["subUpdated"] == "沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频（2005-04 至今）",
+    check(out["subUpdated"] == "沪深300 PE(TTM)倒数 − 10年国债 · 月频（2012-09 至今）",
           "⑨ updateEquityBondSub：副标题按起点月份更新", out["subUpdated"])
 
 
@@ -875,7 +949,7 @@ def test_availability():
     for tag in ("stock_d", "etf_d"):
         r = rows[tag]
         check(r["disabled"] is False
-              and r["title"] == "股债收益差（沪深300 PE(TTM)倒数 − 10年国债 · 上市以来月频）"
+              and r["title"] == "股债收益差（沪深300 PE(TTM)倒数 − 10年国债 · 2012-09 起月频）"
               and r["display"] == "" and r["closedEquity"] == 0,
               f"⑨ {tag}：股票日K 可用（个股 / ETF 一视同仁）、title 写口径",
               str(r))

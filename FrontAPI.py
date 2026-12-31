@@ -583,10 +583,10 @@ async def api_growth_value_read(target: str = Query("cyb")):
 async def api_equity_bond_read():
     """获取股债收益差月度序列（orch.call_equity_bond）
 
-    口径：沪深300（000300）滚动市盈率（TTM）倒数 − 中国 10 年期国债收益率，
-    上市以来（2005-04-08 起）、月频（每月末最后交易日）。数据源：乐咕乐股
-    指数市盈率（月度滚动市盈率列）+ 东方财富中美国债收益率（10 年期列），
-    均单一来源无兜底。
+    口径：沪深300（000300）滚动市盈率（PE-TTM）倒数 − 中国 10 年期国债收益率，
+    2012-09 起（中证官网 PE-TTM 连续覆盖起点）、月频（每月末最后交易日）。
+    数据源：PE 取中证指数公司官网 perf/index-perf 的 peg 字段（滚动市盈率
+    = PE-TTM）；10 年期国债取 eltdx 宏观指标 5_CNTY 月度收盘，按自然月对齐。
     """
     try:
         result = await run_in_threadpool(orch.call_equity_bond)
