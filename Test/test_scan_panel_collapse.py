@@ -597,7 +597,7 @@ def part_save_state():
     out = (proc.stdout or "").strip()
     for line in out.splitlines():
         print("  " + line)      # node 侧自带 PASS/FAIL 前缀，缩进对齐本文件风格
-    check("③ 保存按钮状态机行为：12 条路径全绿（node 桩，rc=0，含备注对话框/取消不提交/500/非 JSON 5xx/失败态重入/旧收尾不覆盖新请求/备注进度轮询）",
+    check("③ 保存按钮状态机行为：13 条路径全绿（T0~T11 + T10b）（node 桩，rc=0，含备注对话框/取消不提交/500/非 JSON 5xx/失败态重入/旧收尾不覆盖新请求/备注进度轮询）",
           proc.returncode == 0,
           "rc=%s，末段输出：%s" % (proc.returncode, out[-400:]))
 
