@@ -21,6 +21,9 @@
      自定义路径 / 含港股美股指数时回退直接写文件且不触碰网关；保留指数排在最前。
   ⑤ 脚本 main 端到端接线：同花顺返回的标的经 live 路径写入假网关（clear→send），
      保留的标准指数/私有指数在前，顺序正确。
+  ⑥ 面板「保存到自选」路径：AppScan.zxg_save 调 save_to_zxg_blk(live=True)，
+     经网关纯追加（绝不 clear）、已存在的代码不重发、文件已有但客户端缺失时
+     仍补齐；网关不可用/含港股美股指数/默认 live=False 时保持写文件兜底。
 
 运行：python Test/test_ths_sync_live_refresh.py     # 非 0 退出即失败
 """
@@ -474,6 +477,95 @@ def test_script_main():
             f"err={err!r} live={state.live} methods={methods}")
 
 
+# ══════════════════════════════════════════════════════════════════════
+# ⑥ 面板「保存到自选」AppScan.zxg_save → save_to_zxg_blk(live=True)
+# ══════════════════════════════════════════════════════════════════════
+def test_panel_save_live():
+    # 6a. 面板保存：经网关纯追加（绝不 clear），已存在的代码不重发、原顺序不变
+    with _tmp_tdx() as (_tmp, blk), _fake_gateway(
+            ["880008.SH", "000001.SH", "600519.SH"]) as state:
+        _write_blk(blk, ["1880008", "1000001", "1600519"])
+        added = app_data.save_to_zxg_blk(["600519.SH", "000002.SZ"], live=True)
+        methods = [c[0] for c in state.calls]
+        sends = [c[1].get("stock_list") for c in state.calls
+                 if c[0] == "send_user_block"]
+        rec("⑥a", "面板保存 live=True → 网关纯追加新增代码（无 clear、原顺序不变）",
+            added == 1
+            and state.live == ["880008.SH", "000001.SH", "600519.SH", "000002.SZ"]
+            and "clear_sector" not in methods and sends == [["000002.SZ"]]
+            and _read_blk(blk) == ["1880008", "1000001", "1600519", "0000002"],
+            f"added={added} live={state.live} methods={methods} sends={sends} "
+            f"lines={_read_blk(blk)}")
+
+    # 6b. 文件里已有该代码（上次仅写文件未重启），客户端实时列表缺失 → 仍补齐
+    with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH"]) as state:
+        _write_blk(blk, ["1600519"])
+        added = app_data.save_to_zxg_blk(["600519.SH"], live=True)
+        rec("⑥b", "文件已有但客户端实时缺失 → 仍推送补齐（added=0、文件不变）",
+            added == 0 and state.live == ["880008.SH", "600519.SH"]
+            and _read_blk(blk) == ["1600519"],
+            f"added={added} live={state.live} lines={_read_blk(blk)}")
+
+    # 6c. 默认 live=False：旧调用方零影响（仅写文件、不探测网关）
+    with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH"]) as state:
+        _write_blk(blk, ["1880008"])
+        added = app_data.save_to_zxg_blk(["600519.SH"])
+        rec("⑥c", "默认 live=False → 仅写文件、零网关调用",
+            added == 1 and state.calls == []
+            and _read_blk(blk) == ["1880008", "1600519"],
+            f"added={added} gw_calls={state.calls} lines={_read_blk(blk)}")
+
+    # 6d. 网关不可用（通达信未运行）→ 落盘兜底，不报错
+    with _tmp_tdx() as (_tmp, blk), _env_port(_closed_port()):
+        _write_blk(blk, ["1880008"])
+        added = app_data.save_to_zxg_blk(["600519.SH"], live=True)
+        rec("⑥d", "网关不可用 → 仍写入 zxg.blk 兜底（重启后可见）",
+            added == 1 and _read_blk(blk) == ["1880008", "1600519"],
+            f"added={added} lines={_read_blk(blk)}")
+
+    # 6e. 含港股指数（网关不支持）→ 整批不回退成部分推送，零网关调用、完整写文件
+    with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH"]) as state:
+        _write_blk(blk, ["1880008"])
+        added = app_data.save_to_zxg_blk(["600519.SH", "HS2198.HK"], live=True)
+        rec("⑥e", "含港股指数 → 不触碰网关（不 clear），完整写入文件",
+            added == 2 and state.calls == [] and state.live == ["880008.SH"]
+            and _read_blk(blk) == ["1880008", "1600519", "27#HZ5489"],
+            f"added={added} gw_calls={state.calls} gw_live={state.live} "
+            f"lines={_read_blk(blk)}")
+
+    # 6f. AppScan.zxg_save 接线：必须把 live=True 传下去（否则面板保存仅写文件）
+    import App.AppScan as _scan
+    seen = []
+
+    def _fake_save(codes, live=False):
+        seen.append((list(codes), live))
+        return len(codes)
+
+    had_own = "save_to_zxg_blk" in _scan.app_data.__dict__
+    old_own = _scan.app_data.__dict__.get("save_to_zxg_blk")
+    old_m = (_scan._m._THS_CLOUD_AVAILABLE, _scan._m.save_scan_to_ths_cloud)
+    _scan.app_data.save_to_zxg_blk = _fake_save
+    _scan._m._THS_CLOUD_AVAILABLE = True
+    _scan._m.save_scan_to_ths_cloud = lambda codes: {
+        "added": list(codes), "skipped": [], "failed": [], "source": "test"}
+    err = ""
+    res, code = {}, None
+    try:
+        res, code = _scan.zxg_save("600519, 000001")
+    except Exception as e:                              # noqa: BLE001
+        err = f"{type(e).__name__}: {e}"
+    finally:
+        if had_own:
+            _scan.app_data.__dict__["save_to_zxg_blk"] = old_own
+        else:
+            _scan.app_data.__dict__.pop("save_to_zxg_blk", None)
+        _scan._m._THS_CLOUD_AVAILABLE, _scan._m.save_scan_to_ths_cloud = old_m
+    rec("⑥f", "AppScan.zxg_save 调 save_to_zxg_blk 时传 live=True",
+        not err and code == 200 and bool(seen) and seen[0][1] is True
+        and len(seen[0][0]) == 2 and res.get("tdx_saved") == 2,
+        f"err={err!r} code={code} seen={seen} res={res}")
+
+
 def _safe(name, fn):
     try:
         fn()
@@ -488,6 +580,7 @@ _safe("code_conversion", test_code_conversion)
 _safe("gateway_client", test_gateway_client)
 _safe("sync_live", test_sync_live)
 _safe("script_main", test_script_main)
+_safe("panel_save_live", test_panel_save_live)
 
 failed = [r for r in _RESULTS if not r[2]]
 print("\n" + "=" * 64)

@@ -843,9 +843,10 @@ def zxg_save(codes):
         codes_raw = [c.strip() for c in codes_list]
         codes_ths = list(dict.fromkeys(codes_raw))
 
-        # 通达信
+        # 通达信（live=True：写文件后经通达信量化网关追加进运行中的客户端，
+        # 自选股列表即时刷新；网关不可用时已落盘，重启客户端后可见）
         log.info(f"[保存] 通达信: 输入 {len(codes_raw)} 只, 代码={codes_raw}")
-        tdx_added = app_data.save_to_zxg_blk(codes_raw)
+        tdx_added = app_data.save_to_zxg_blk(codes_raw, live=True)
         log.info(f"[保存] 通达信: 实际写入 {tdx_added} 只")
 
         # 同花顺

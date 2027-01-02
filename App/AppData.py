@@ -1934,12 +1934,60 @@ class AppData:
             return []
         return _read_zxg_blk_file(path)
 
-    def save_to_zxg_blk(self, codes):
+    def _append_zxg_via_gateway(self, path, lines):
+        """面板「保存到自选」实时刷新：把本次请求的自选行追加进通达信 ZXG。
+
+        与 `_sync_zxg_via_gateway` 同一网关，但**纯追加、绝不 clear_sector**：
+        网关侧已存在的代码不会重发（`append_user_block` 内部去重，避免网关
+        把重复代码移到末尾打乱原顺序），因此即便文件里已有该代码而客户端
+        实时列表缺失（上次仅写文件未重启），本次也能补齐并即时显示。
+
+        调用方已先写 zxg.blk 落盘，本方法成功与否都不丢数据：
+          · 成功返回 None（客户端网格界面已即时刷新）；
+          · 不适用/失败返回原因字符串（回退即"重启客户端后可见"）：
+            custom_path / gateway_module_missing / gateway_unavailable /
+            unsupported_code / gateway_error。
+        含网关不支持的格式（港股/美股指数 27#/12#）时整批不走网关 —— 网关
+        写入后客户端会用自己的内存列表重写 zxg.blk，只推一部分会把刚写的
+        不支持条目冲掉；整批回退写文件才完整。
+        """
+        default_path = self.zxg_blk_path
+        if not default_path or (
+                os.path.normcase(os.path.abspath(path))
+                != os.path.normcase(os.path.abspath(default_path))):
+            return "custom_path"
+        try:
+            from App import AppTdxGateway as gw
+        except Exception as e:                  # noqa: BLE001 —— 缺模块按不可用处理
+            log.warning("[自选保存] 通达信网关模块不可用：%s", e)
+            return "gateway_module_missing"
+        if not gw.gateway_available():
+            return "gateway_unavailable"
+        gw_codes = [_zxg_line_to_gateway_code(ln) for ln in lines]
+        if any(c is None for c in gw_codes):
+            log.info("[自选保存] 含网关不支持的格式（港股/美股指数），"
+                     "回退为直接写文件")
+            return "unsupported_code"
+        try:
+            res = gw.append_user_block("ZXG", gw_codes)
+        except gw.TdxGatewayError as e:
+            log.warning("[自选保存] 通达信量化网关追加失败，"
+                        "回退为直接写文件：%s", e)
+            return "gateway_error"
+        log.info("[自选保存] 已通过通达信量化网关追加自选股（新增 %d 只），"
+                 "客户端即时刷新", res.get("count", 0))
+        return None
+
+    def save_to_zxg_blk(self, codes, live=False):
         """将股票代码列表追加到通达信自选股文件 zxg.blk。
         codes: list of str，内部标准格式 market(小写)+code：
         如 "sh600519"、"sz000001"、"hk00700"（外部点号写法 600519.SH 仅作读取容忍）
         自动去重，已存在的不会重复添加；无法识别的代码跳过。
         格式转换单一源：本方法内部统一走 _code_to_zxg_line。
+        live: True=写完文件后经通达信量化网关把标的追加进运行中的客户端，
+              自选股列表**立即刷新**（免重启）；网关未开/自定义路径/含
+              港股美股指数时回退为仅写文件（重启客户端后可见）。默认 False
+              保持旧行为（仅写文件）。
         """
         # 原实现是 `open(path, "a")` 的**无锁非原子追加**——
         # ① 并发两次 POST 会让两批代码交错写入；② 写一半进程退出会留下
@@ -1965,11 +2013,14 @@ class AppData:
 
                 added = 0
                 new_lines = []
+                requested_lines = []
                 for code_str in codes:
                     line = _code_to_zxg_line(code_str)
                     if line is None:
                         log.info(f"[自选保存] 跳过无法识别的代码: {code_str.strip()}")
                         continue
+                    if line not in requested_lines:
+                        requested_lines.append(line)
                     if line not in seen:
                         new_lines.append(line)
                         seen.add(line)
@@ -1981,6 +2032,15 @@ class AppData:
                 if new_lines:
                     _atomic_write_text(path, "\n".join(existing + new_lines) + "\n",
                                        encoding="gbk")
+
+                # 面板「保存到自选」实时刷新：经通达信量化网关把本次请求的标的
+                # 追加进客户端 ZXG（纯追加、绝不 clear），界面立即显示；网关
+                # 不可用/不适用时已写文件兜底，重启客户端后可见。
+                if live and requested_lines:
+                    reason = self._append_zxg_via_gateway(path, requested_lines)
+                    if reason and reason != "gateway_error":
+                        log.info("[自选保存] 通达信客户端未即时刷新（%s），"
+                                 "重启客户端后可见", reason)
 
         log.info(f"[自选保存] 共添加 {added} 只股票到自选股")
         return added

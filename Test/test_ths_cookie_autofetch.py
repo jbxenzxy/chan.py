@@ -840,7 +840,8 @@ def _raise_cookie_err(codes):
 
 _restore_m = _shadow(_scan._m, _THS_CLOUD_AVAILABLE=True,
                      save_scan_to_ths_cloud=_raise_cookie_err)
-_restore_data = _shadow(_scan.app_data, save_to_zxg_blk=lambda codes: len(codes))
+_restore_data = _shadow(_scan.app_data,
+                       save_to_zxg_blk=lambda codes, live=False: len(codes))
 try:
     _save_res, _save_code = _scan.zxg_save("600000, 000001")
 finally:
