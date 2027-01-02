@@ -479,6 +479,12 @@ COMPONENTS = [
      [sys.executable, os.path.join("Test", "test_ths_cookie_autofetch.py")]),
     ("ths_code_normalize",
      [sys.executable, os.path.join("Test", "test_ths_code_normalize.py")]),
+    # 同花顺→通达信同步（2027-01-02）：脚本失效自动弹登录窗口并继续同步；
+    #   sync_zxg_blk(live=True) 经通达信量化网关（127.0.0.1:17709）即时刷新
+    #   客户端自选股（免重启），网关不可用/不支持格式自动回退写文件。
+    #   本地假网关 + 临时目录，全程不触碰真实通达信与自选股文件。
+    ("ths_sync_live_refresh",
+     [sys.executable, os.path.join("Test", "test_ths_sync_live_refresh.py")]),
     ("sina_name_pairing",
      [sys.executable, os.path.join("Test", "test_sina_name_pairing.py")]),
     # 成交额/量「类MACD」显示模式（2026-09-18）：入口为绘图窗双击（抽屉条目全删）

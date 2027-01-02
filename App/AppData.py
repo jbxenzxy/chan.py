@@ -359,6 +359,27 @@ def _code_to_zxg_line(code_str):
     return None
 
 
+def _zxg_line_to_gateway_code(line):
+    """zxg.blk 行 → 通达信量化网关（tqcenter）代码（带点号市场后缀）。
+
+    网关只认 600519.SH / 000001.SZ / 920001.BJ / 00700.HK / AAPL.US 这类格式；
+    港股指数（27#HZ..）与美股指数（12#A_..）在网关侧无对应可写格式，返回 None ——
+    调用方据此回退为直接写文件，绝不对含这些条目的列表做网关 clear_sector
+    （会把无法回写的条目删掉）。
+    """
+    s = (line or "").strip()
+    if len(s) == 7 and s.isdigit() and s[0] in "012":
+        suffix = {"1": "SH", "0": "SZ", "2": "BJ"}[s[0]]
+        return f"{s[1:]}.{suffix}"
+    if s.startswith("31#") and len(s) > 3:
+        code = s[3:].strip()
+        return f"{code.zfill(5)}.HK" if code.isdigit() else None
+    if s.startswith("74#") and len(s) > 3:
+        code = s[3:].strip()
+        return f"{code}.US" if code else None
+    return None
+
+
 def _read_preserved_zxg_lines(path):
     """读取 zxg.blk 中已有的保留代码（标准指数 + 通达信私有指数 88/188xxxx）。
 
@@ -1972,7 +1993,52 @@ class AppData:
         """
         return _read_preserved_zxg_lines(path if path else self.zxg_blk_path)
 
-    def sync_zxg_blk(self, codes, path=None, append=False):
+    def _sync_zxg_via_gateway(self, blk_path, final, new_lines, append):
+        """经通达信量化网关（本机 17709）实时写自选股（调用方已持进程锁+文件锁）。
+
+        成功返回 None —— 客户端已自行落盘 ZXG.blk 并即时刷新界面，调用方不再
+        重复写文件；不适用 / 失败返回回退原因字符串，调用方继续直接写 zxg.blk。
+        仅当目标路径就是单一事实源 zxg_blk_path（非 --tdx-path 覆盖的自定义路径）
+        时才尝试网关；网关未开（通达信未运行）或列表含网关不支持的格式
+        （港股/美股指数）时绝不调用 clear_sector，直接回退。
+        """
+        default_path = self.zxg_blk_path
+        if not default_path or (
+                os.path.normcase(os.path.abspath(blk_path))
+                != os.path.normcase(os.path.abspath(default_path))):
+            return "custom_path"
+        try:
+            from App import AppTdxGateway as gw
+        except Exception as e:                  # noqa: BLE001 —— 缺模块按不可用处理
+            log.warning("[自选同步] 通达信网关模块不可用：%s", e)
+            return "gateway_module_missing"
+        if not gw.gateway_available():
+            return "gateway_unavailable"
+        try:
+            if append:
+                gw_codes = [_zxg_line_to_gateway_code(ln) for ln in new_lines]
+                if any(c is None for c in gw_codes):
+                    log.info("[自选同步] 新增代码含网关不支持的格式（港股/美股指数），"
+                             "回退为直接写文件")
+                    return "unsupported_code"
+                if gw_codes:
+                    gw.append_user_block("ZXG", gw_codes)
+                n = len(gw_codes)
+            else:
+                gw_codes = [_zxg_line_to_gateway_code(ln) for ln in final]
+                if any(c is None for c in gw_codes):
+                    log.info("[自选同步] 自选股含网关不支持的格式（港股/美股指数），"
+                             "回退为直接写文件")
+                    return "unsupported_code"
+                gw.replace_user_block("ZXG", gw_codes)
+                n = len(gw_codes)
+        except gw.TdxGatewayError as e:
+            log.warning("[自选同步] 通达信量化网关写入失败，回退为直接写文件：%s", e)
+            return "gateway_error"
+        log.info("[自选同步] 已通过通达信量化网关写入自选股（%d 只），客户端即时刷新", n)
+        return None
+
+    def sync_zxg_blk(self, codes, path=None, append=False, live=False):
         """全量同步自选股到 zxg.blk（同花顺→通达信 单一写入源）。
 
         replace（默认，append=False）：清空重写，仅保留标准指数与通达信私有指数
@@ -1983,11 +2049,15 @@ class AppData:
                       （点号写法 600519.SH / 00700.HK 仅作外部同花顺源读取容忍）
         :param path: zxg.blk 路径，缺省取 self.zxg_blk_path；--tdx-path 覆盖时传入
         :param append: True=追加模式，False=替换模式（默认）
-        :return: {"written": 实际写入行数, "preserved": 保留的行数}
+        :param live: True=优先经通达信量化网关写入，客户端自选股列表**立即刷新**
+                     （免重启）；网关未开 / 自定义路径 / 含港股美股指数等网关
+                     不支持的代码时回退为直接写文件（重启客户端后可见）。
+        :return: {"written": 实际写入行数, "preserved": 保留的行数,
+                  "live": 是否经网关实时写入, "reason": 未实时写入的原因（空串=成功）}
         """
         blk_path = path if path else self.zxg_blk_path
         if not blk_path:
-            return {"written": 0, "preserved": 0}
+            return {"written": 0, "preserved": 0, "live": False, "reason": "no_target"}
         # 整段读-改-写持 _user_store_lock + 原子落盘：.blk 是自选股用户数据，
         # 并发 POST /api/stocks/scan/save/zxg 会互相截断。
         with self._user_store_lock:
@@ -2014,9 +2084,19 @@ class AppData:
                 else:
                     final = list(dict.fromkeys(preserved + new_lines))
 
+                reason = ""
+                if live:
+                    reason = self._sync_zxg_via_gateway(
+                        blk_path, final, new_lines, append)
+                    if reason is None:
+                        # 网关已把列表写入客户端并落盘 ZXG.blk，不再重复写文件
+                        return {"written": len(new_lines),
+                                "preserved": len(preserved),
+                                "live": True, "reason": ""}
                 _atomic_write_text(blk_path, "\n".join(final) + "\n", encoding="gbk")
 
-        return {"written": len(new_lines), "preserved": len(preserved)}
+        return {"written": len(new_lines), "preserved": len(preserved),
+                "live": False, "reason": reason}
 
 
 # 全局单例（实例化即完成选点/标注启动加载）

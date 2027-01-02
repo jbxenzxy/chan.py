@@ -9,7 +9,13 @@
 
 依赖：
   - DataAPI/ThsCloudZxgAPI.py（同花顺云端自选股 API，DataAPI 层，自仓库根以包形式导入）
+  - DataAPI/ThsCookieSource.py（Cookie 自动获取：缓存/env → 本机浏览器 → 登录窗口）
   - App/AppData.py（app_data 单一写入源：zxg_blk_path 路径推导 + sync_zxg_blk 全量同步）
+  - App/AppTdxGateway.py（通达信量化网关：同步后即时刷新客户端自选股列表，免重启）
+
+Cookie：无需手工准备。缓存文件 / 环境变量 / 本机浏览器均无可用登录态时，
+本脚本自动弹出同花顺登录窗口；登录完成后自动继续同步并写回 Cookie 缓存。
+仅在显式传 `--cookie-file` 时不走自动登录（该文件失效则直接报错）。
 """
 import sys
 import os
@@ -87,6 +93,87 @@ STANDARD_INDEX_CODES = {"000001", "000300", "000905", "000852", "000688", "39900
 # =============================================================================
 
 
+# 回退直接写文件（未经网关实时刷新）时的提示文案：reason -> 用户可读说明
+_FALLBACK_HINTS = {
+    "gateway_unavailable": "通达信未运行或量化网关未就绪，未能实时刷新；重启通达信后可见"
+                           "（通达信运行时再次执行本脚本即可即时刷新）。",
+    "custom_path": "已用 --tdx-path 指定非默认自选股路径，未走实时刷新；重启通达信后可见。",
+    "unsupported_code": "自选股含港股/美股指数（量化网关不支持），已直接写文件；重启通达信后可见。",
+    "gateway_error": "通达信量化网关写入失败，已回退直接写文件；重启通达信后可见。",
+    "gateway_module_missing": "通达信网关模块缺失，已直接写文件；重启通达信后可见。",
+    "no_target": "未找到通达信自选股文件路径。",
+}
+
+
+def _log_unavailable(err):
+    """打出 ThsCookieUnavailable 的结论与逐通道明细（与面板保存链路一致）。"""
+    log.error("[错误] %s", err)
+    details = [str(d).strip() for d in (getattr(err, "details", None) or [])]
+    for d in details:
+        if d:
+            log.error("  · %s", d)
+
+
+def _connect_ths_api(cookie_file=None):
+    """取得**已登录**的同花顺 API 客户端；失败返回 None（调用方退出码 1）。
+
+    --cookie-file 显式指定：只校验该文件，失效直接报错（不自动换通道）。
+    否则与面板保存链路（save_scan_to_ths_cloud）同一范式：
+      ① ensure_cookie 三级自动取（env → 缓存文件 → 本机浏览器，不打扰）；
+      ② 全通道无可用登录态 / Cookie 失效 → 强制重取并弹出登录窗口
+         （interactive_login，等待上限 THS_LOGIN_TIMEOUT 默认 90s）；
+      ③ 窗口内登录成功后 Cookie 自动写回，脚本继续同步，无需单独运行登录工具。
+    """
+    from DataAPI.ThsCloudZxgAPI import CThsCloudZxg
+    from DataAPI.ThsCookieSource import ThsCookieUnavailable, ensure_cookie
+
+    if cookie_file:
+        try:
+            api = CThsCloudZxg(cookie_file=cookie_file)
+        except ValueError as e:
+            log.error("[错误] %s", e)
+            return None
+        if not api.check_login(force=True):
+            log.error("[错误] 同花顺登录状态失效（--cookie-file 指定的 Cookie 不可用），请更新后重试")
+            return None
+        log.info("[OK] 同花顺登录有效（来源：指定 Cookie 文件）")
+        return api
+
+    try:
+        value, source = ensure_cookie(force=False)
+    except ThsCookieUnavailable as e:
+        log.info("[THS-Cookie] 后台通道无可用登录态（%s），正在打开同花顺登录窗口…", e)
+        try:
+            value, source = ensure_cookie(force=True, allow_interactive=True,
+                                          skip_browser=True)
+        except ThsCookieUnavailable as e2:
+            _log_unavailable(e2)
+            log.error("[错误] 未取到可用的同花顺登录态，自动登录未完成；"
+                      "请在弹出的登录窗口内完成登录后重试")
+            return None
+        api = CThsCloudZxg(cookie=value)
+    else:
+        api = CThsCloudZxg(cookie=value)
+        if not api.check_login(force=True):
+            log.info("[THS-Cookie] Cookie 已失效，正在强制重新获取（必要时打开登录窗口）…")
+            try:
+                value, source = ensure_cookie(force=True, allow_interactive=True,
+                                              skip_browser=True)
+            except ThsCookieUnavailable as e2:
+                _log_unavailable(e2)
+                log.error("[错误] 同花顺登录态无效：已自动尝试缓存文件/浏览器/登录窗口，"
+                          "仍未取到可用 Cookie")
+                return None
+            api = CThsCloudZxg(cookie=value)
+            if not api.check_login():
+                log.error("[错误] 同花顺登录态无效：已自动尝试缓存文件/浏览器/登录窗口，"
+                          "仍未取到可用 Cookie")
+                return None
+
+    log.info("[OK] 同花顺登录有效（来源：%s）", source)
+    return api
+
+
 def main():
     import argparse
 
@@ -97,28 +184,20 @@ def main():
     parser.add_argument("--cookie-file", type=str, default=None, help="同花顺Cookie文件路径")
     args = parser.parse_args()
 
-    # 1. 导入同花顺 API（DataAPI/ThsCloudZxgAPI.py，自仓库根以包形式导入）
-    try:
-        from DataAPI.ThsCloudZxgAPI import CThsCloudZxg
-    except ImportError:
-        log.error("[错误] 找不到 DataAPI/ThsCloudZxgAPI.py，请确保 DataAPI/ 目录完整")
-        sys.exit(1)
-
-    # 2. 连接同花顺
+    # 1. 连接同花顺（Cookie 自动获取；失效时自动弹登录窗口，登录后自动继续）
     log.info("=" * 50)
     log.info("  同花顺 -> 通达信 自选股同步")
     log.info("=" * 50)
 
     try:
-        api = CThsCloudZxg(cookie_file=args.cookie_file)
-    except ValueError as e:
-        # 显式 --cookie-file 写错 / 一个通道都没命中：给一行结论，不要 traceback
-        log.error("[错误] %s", e)
+        from DataAPI.ThsCloudZxgAPI import CThsCloudZxg  # noqa: F401 —— 预检模块完整
+    except ImportError:
+        log.error("[错误] 找不到 DataAPI/ThsCloudZxgAPI.py，请确保 DataAPI/ 目录完整")
         sys.exit(1)
-    if not api.check_login():
-        log.error("[错误] 同花顺登录状态失效，请更新 Cookie")
+
+    api = _connect_ths_api(args.cookie_file)
+    if api is None:
         sys.exit(1)
-    log.info("[OK] 同花顺登录有效")
 
     # 3. 获取同花顺自选股
     stocks = api.get_self_stocks()
@@ -288,10 +367,22 @@ def main():
     # 5. 写入通达信（单一写入源 app_data.sync_zxg_blk）
     #    replace（默认）：清空重写但保留标准指数/私有指数；--append 时在现有基础上追加
     #    （去重 / 代码格式转换 / 指数保留均收敛于 AppData）
+    #    live=True：通达信运行时经本机量化网关写入并即时刷新客户端列表（免重启）；
+    #               网关不可用 / 自定义路径 / 网关不支持的格式自动回退为直接写文件。
     valid_suffix = ("SH", "SZ", "BJ", "HK", "US")
     codes_to_write = [c for c in codes_tdx if "." not in c or c.rsplit(".", 1)[1] in valid_suffix]
 
-    app_data.sync_zxg_blk(codes_to_write, path=blk_path, append=args.append)
+    result = app_data.sync_zxg_blk(codes_to_write, path=blk_path, append=args.append, live=True)
+    written = result.get("written", 0)
+    preserved_n = result.get("preserved", 0)
+    if result.get("live"):
+        log.info("[OK] 已通过通达信量化网关写入自选股（写入%d只，保留%d只），客户端已即时刷新",
+                 written, preserved_n)
+    else:
+        reason = result.get("reason", "")
+        hint = _FALLBACK_HINTS.get(reason, "重启通达信后可见。")
+        log.info("[提示] 已写入通达信自选股文件 zxg.blk（写入%d只，保留%d只）。%s",
+                 written, preserved_n, hint)
 
 
 if __name__ == "__main__":
