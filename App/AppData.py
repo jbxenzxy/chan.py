@@ -414,6 +414,19 @@ def _read_preserved_zxg_lines(path):
     return preserved
 
 
+# 通达信量化网关写操作的**专用**跨进程锁（P3-1：网络 RPC 绝不在持有
+# _user_store_lock / zxg.blk.lock 期间执行）。网关单次 RPC 超时 10~30s + 回读
+# 2s，若和文件锁共用一把锁，网关无响应时会连带卡住所有自选/标注读写请求；
+# 拆成独立的 .gw.lock 后：文件读写只受 zxg.blk.lock 保护（毫秒级），网关写
+# 操作之间仍严格串行（replace 的 clear+send+回读 不允许与 append 交错）。
+_GATEWAY_LOCK_TIMEOUT = 60.0
+
+
+def _zxg_gateway_lock_path(blk_path):
+    """网关写操作的互斥锁文件路径（与 zxg.blk.lock 分开，见上）。"""
+    return blk_path + ".gw.lock"
+
+
 # ════════════════════════════════════════════════════════════════
 # 结构化缓存键（消除字符串拼接歧义与漂移）
 # ════════════════════════════════════════════════════════════════
@@ -1968,6 +1981,8 @@ class AppData:
           · 不适用/失败返回原因字符串（回退即"重启客户端后可见"）：
             custom_path / gateway_module_missing / gateway_unavailable /
             unsupported_code / gateway_error。
+        调用方不持 _user_store_lock / zxg.blk.lock（P3-1：网络 RPC 移出文件锁），
+        只持 .gw.lock 串行化网关写操作。
         港股指数（27#HZ..→HZ..HI）与美股指数（12#A_..→A_..WI）网关同样支持
         （2027-01-02 实测）；只有真正无法映射的未知行才整批回退写文件 ——
         网关写入后客户端会用自己的内存列表重写 zxg.blk，只推一部分会把刚写
@@ -2058,11 +2073,25 @@ class AppData:
                 # 面板「保存到自选」实时刷新：经通达信量化网关把本次请求的标的
                 # 追加进客户端 ZXG（纯追加、绝不 clear），界面立即显示；网关
                 # 不可用/不适用时已写文件兜底，重启客户端后可见。
-                if live and requested_lines:
-                    reason = self._append_zxg_via_gateway(path, requested_lines)
-                    if reason and reason != "gateway_error":
-                        log.info("[自选保存] 通达信客户端未即时刷新（%s），"
-                                 "重启客户端后可见", reason)
+                # 网关调用移到锁外（P3-1），只在下面持网关专用锁执行。
+                live_lines = list(requested_lines) if (live and requested_lines) else []
+
+        if live_lines:
+            # P3-1：网络 RPC（探测 0.4s + 追加 RPC 最长 30s + 回读 2s）绝不在
+            # _user_store_lock / zxg.blk.lock 内执行 —— 否则网关无响应时会把
+            # 其他自选保存/标注读写全部堵住数十秒。文件已落盘，锁只护文件写。
+            try:
+                with file_lock(_zxg_gateway_lock_path(path),
+                               timeout=_GATEWAY_LOCK_TIMEOUT):
+                    reason = self._append_zxg_via_gateway(path, live_lines)
+            except TimeoutError:
+                reason = "gateway_busy"
+                log.warning("[自选保存] 等待通达信网关锁超时（%s），跳过即时刷新；"
+                            "已写文件，重启客户端后可见",
+                            _zxg_gateway_lock_path(path))
+            if reason and reason != "gateway_error":
+                log.info("[自选保存] 通达信客户端未即时刷新（%s），"
+                         "重启客户端后可见", reason)
 
         log.info(f"[自选保存] 共添加 {added} 只股票到自选股")
         return added
@@ -2076,14 +2105,22 @@ class AppData:
         return _read_preserved_zxg_lines(path if path else self.zxg_blk_path)
 
     def _sync_zxg_via_gateway(self, blk_path, final, new_lines, append):
-        """经通达信量化网关（本机 17709）实时写自选股（调用方已持进程锁+文件锁）。
+        """经通达信量化网关（本机 17709）实时写自选股。
 
+        调用方**不持** _user_store_lock / zxg.blk.lock（P3-1：网络 RPC 移出
+        文件锁，避免网关无响应时阻塞其他读写），只持网关专用锁 .gw.lock。
         成功返回 None —— 客户端已自行落盘 ZXG.blk 并即时刷新界面，调用方不再
         重复写文件；不适用 / 失败返回回退原因字符串，调用方继续直接写 zxg.blk。
         仅当目标路径就是单一事实源 zxg_blk_path（非 --tdx-path 覆盖的自定义路径）
         时才尝试网关；网关未开（通达信未运行）或列表含网关无法映射的未知行时
         绝不调用 clear_sector，直接回退。
         港股指数（HZ..HI）/美股指数（A_..WI）网关已实测支持，不再触发回退。
+        标准指数（000001.SH/399001.SZ/…）与通达信板块指数（880008.SH/881075.SH/…）
+        也已真机实测可写：2027-01-02 08:55 对运行中的 TDX V7.73 读取 ZXG 全量
+        114 只（含 7 个标准指数 + 12 个 188/88 私有指数）→ clear_sector →
+        send_user_block(原列表) → 回读 114 只完全一致、zxg.blk 由客户端重写为
+        原顺序（首行 0#000000、1880008、1000001…）。故 replace 全量列表不会因
+        保留指数被整批拒绝而静默回退（P3-2 实机复核）。
         """
         default_path = self.zxg_blk_path
         if not default_path or (
@@ -2141,43 +2178,80 @@ class AppData:
         blk_path = path if path else self.zxg_blk_path
         if not blk_path:
             return {"written": 0, "preserved": 0, "live": False, "reason": "no_target"}
+
+        def _plan_locked():
+            """按当前 zxg.blk 计算 (preserved, new_lines, final)；调用方持锁。"""
+            preserved = _read_preserved_zxg_lines(blk_path)
+            new_lines = []
+            for c in codes:
+                line = _code_to_zxg_line(c)
+                if line is not None:
+                    new_lines.append(line)
+
+            if append:
+                existing = []
+                if os.path.exists(blk_path):
+                    with open(blk_path, "r", encoding="gbk") as f:
+                        existing = [ln.strip() for ln in f if ln.strip()]
+                final = list(dict.fromkeys(existing + preserved + new_lines))
+            else:
+                final = list(dict.fromkeys(preserved + new_lines))
+            return preserved, new_lines, final
+
         # 整段读-改-写持 _user_store_lock + 原子落盘：.blk 是自选股用户数据，
         # 并发 POST /api/stocks/scan/save/zxg 会互相截断。
+        if not live:
+            with self._user_store_lock:
+                _dir = os.path.dirname(blk_path)
+                if _dir:
+                    os.makedirs(_dir, exist_ok=True)
+                # 跨进程文件锁：本方法也被**独立脚本进程**调用，
+                # 它与 API 进程各自的 _user_store_lock 互不可见，必须靠 OS 级
+                # 文件锁才能真正串行化两进程的读-改-写。
+                with file_lock(blk_path + ".lock"):
+                    preserved, new_lines, final = _plan_locked()
+                    _atomic_write_text(blk_path, "\n".join(final) + "\n",
+                                       encoding="gbk")
+            return {"written": len(new_lines), "preserved": len(preserved),
+                    "live": False, "reason": ""}
+
+        # live=True：网关网络 RPC 绝不在 _user_store_lock / zxg.blk.lock 内执行
+        # （P3-1：网关无响应最长 30s+2s 会把其他自选读写全堵住）。顺序：
+        #   ① 持网关专用锁 .gw.lock（串行化 replace/append，不阻塞纯文件读写）
+        #   ② 短锁内读文件算 final 后立刻释放
+        #   ③ 锁外调网关；成功 → 客户端自行落盘，返回
+        #   ④ 失败 → 重新持文件锁，以**锁内当前文件**重算 final 再落盘兜底
+        reason = ""
+        preserved, new_lines = [], []
+        try:
+            with file_lock(_zxg_gateway_lock_path(blk_path),
+                           timeout=_GATEWAY_LOCK_TIMEOUT):
+                with self._user_store_lock:
+                    _dir = os.path.dirname(blk_path)
+                    if _dir:
+                        os.makedirs(_dir, exist_ok=True)
+                    with file_lock(blk_path + ".lock"):
+                        preserved, new_lines, final = _plan_locked()
+                reason = self._sync_zxg_via_gateway(
+                    blk_path, final, new_lines, append)
+        except TimeoutError:
+            reason = "gateway_busy"
+            log.warning("[自选同步] 等待通达信网关锁超时（%s），回退为直接写文件",
+                        _zxg_gateway_lock_path(blk_path))
+
+        if reason is None:
+            # 网关已把列表写入客户端并落盘 ZXG.blk，不再重复写文件
+            return {"written": len(new_lines),
+                    "preserved": len(preserved),
+                    "live": True, "reason": ""}
+
         with self._user_store_lock:
-            _dir = os.path.dirname(blk_path)
-            if _dir:
-                os.makedirs(_dir, exist_ok=True)
-            # 跨进程文件锁：本方法也被**独立脚本进程**调用，
-            # 它与 API 进程各自的 _user_store_lock 互不可见，必须靠 OS 级
-            # 文件锁才能真正串行化两进程的读-改-写。
             with file_lock(blk_path + ".lock"):
-                preserved = _read_preserved_zxg_lines(blk_path)
-                new_lines = []
-                for c in codes:
-                    line = _code_to_zxg_line(c)
-                    if line is not None:
-                        new_lines.append(line)
-
-                if append:
-                    existing = []
-                    if os.path.exists(blk_path):
-                        with open(blk_path, "r", encoding="gbk") as f:
-                            existing = [ln.strip() for ln in f if ln.strip()]
-                    final = list(dict.fromkeys(existing + preserved + new_lines))
-                else:
-                    final = list(dict.fromkeys(preserved + new_lines))
-
-                reason = ""
-                if live:
-                    reason = self._sync_zxg_via_gateway(
-                        blk_path, final, new_lines, append)
-                    if reason is None:
-                        # 网关已把列表写入客户端并落盘 ZXG.blk，不再重复写文件
-                        return {"written": len(new_lines),
-                                "preserved": len(preserved),
-                                "live": True, "reason": ""}
-                _atomic_write_text(blk_path, "\n".join(final) + "\n", encoding="gbk")
-
+                # 网关调用期间文件可能被并发写入（如面板保存追加）：以锁内当前
+                # 文件重算，避免用早先快照把别人刚写的条目覆盖掉。
+                preserved, new_lines, final = _plan_locked()
+                _atomic_write_text(blk_path, "\n".join(final) + "\n",
+                                   encoding="gbk")
         return {"written": len(new_lines), "preserved": len(preserved),
                 "live": False, "reason": reason}
 

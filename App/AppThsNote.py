@@ -122,8 +122,38 @@ def mcp_port():
         return MCP_PORT
 
 
+def _dechunk_body(data):
+    """解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体（P3-3）。"""
+    out = bytearray()
+    rest = data
+    while rest:
+        line, sep, rest = rest.partition(b"\r\n")
+        if not sep:
+            raise ValueError("本机接口 chunked 响应不完整")
+        size_text = line.split(b";", 1)[0].strip()
+        try:
+            size = int(size_text, 16)
+        except ValueError:
+            raise ValueError(f"本机接口 chunked 长度非法：{size_text[:20]!r}")
+        if size == 0:
+            break
+        if len(rest) < size:
+            raise ValueError("本机接口 chunked 响应体不完整")
+        out.extend(rest[:size])
+        rest = rest[size:]
+        if rest.startswith(b"\r\n"):
+            rest = rest[2:]
+        elif rest:
+            raise ValueError("本机接口 chunked 响应缺少分隔符")
+    return bytes(out)
+
+
 def _mcp_rpc(method, params=None, timeout=_RPC_TIMEOUT):
-    """一次 JSON-RPC 调用：裸 socket + Connection: close（原因见模块头）。"""
+    """一次 JSON-RPC 调用：裸 socket + Connection: close（原因见模块头）。
+
+    同时解析 HTTP 状态行与 chunked 编码（P3-3）：非 2xx 状态或 chunked 响应
+    不再表现为「连不上/格式异常」，而是给出可定位的原因。
+    """
     body_obj = {"jsonrpc": "2.0", "id": 1, "method": method}
     if params is not None:
         body_obj["params"] = params
@@ -144,11 +174,23 @@ def _mcp_rpc(method, params=None, timeout=_RPC_TIMEOUT):
             chunks.append(chunk)
     finally:
         sock.close()
-    raw = b"".join(chunks).decode("utf-8", "replace")
-    _head, sep, payload = raw.partition("\r\n\r\n")
+    raw_head, sep, raw_body = b"".join(chunks).partition(b"\r\n\r\n")
     if not sep:
         raise ValueError("本机接口响应格式异常")
-    return json.loads(payload)
+    head_lines = raw_head.decode("iso-8859-1", "replace").split("\r\n")
+    parts = head_lines[0].split() if head_lines else []
+    status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    if not (200 <= status < 300):
+        snippet = raw_body[:120].decode("utf-8", "replace")
+        raise ValueError(f"本机接口 HTTP {status or '???'}：{snippet}")
+    headers = {}
+    for line in head_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    if "chunked" in headers.get("transfer-encoding", "").lower():
+        raw_body = _dechunk_body(raw_body)
+    return json.loads(raw_body.decode("utf-8", "replace"))
 
 
 def _mark_call(arguments, timeout=_RPC_TIMEOUT):
@@ -168,9 +210,10 @@ def _mark_call(arguments, timeout=_RPC_TIMEOUT):
             if attempt + 1 < _RPC_RETRIES:
                 time.sleep(0.2 * (attempt + 1))
     if resp is None:
+        detail = f"{type(last).__name__}: {last}" if last is not None else "无响应"
         raise ThsNoteError(
             f"未能连接同花顺本机接口（{MCP_HOST}:{mcp_port()}）："
-            f"请先启动并登录同花顺客户端（{type(last).__name__ if last else '无响应'}）")
+            f"请先启动并登录同花顺客户端（{detail}）")
     if isinstance(resp, dict) and resp.get("error"):
         err = resp["error"] or {}
         msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -400,7 +443,9 @@ def _run_task(codes, addition, writer):
     except Exception as exc:
         log.info("[ths-note] 任务异常终止: %s: %s", type(exc).__name__, exc)
         with _lock:
-            _status["errors"].append(f"任务异常终止: {type(exc).__name__}: {exc}")
+            if len(_status["errors"]) < _MAX_ERRORS:
+                _status["errors"].append(
+                    f"任务异常终止: {type(exc).__name__}: {exc}")
     finally:
         with _lock:
             _status["state"] = "done"

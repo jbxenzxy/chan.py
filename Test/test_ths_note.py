@@ -23,11 +23,12 @@
      →回读校验，超 450 跳过不写，success=false / 抛错 / 回读不一致 记 failed；
      _mark_call 解析 structuredContent / content 文本 / isError / JSON-RPC error；
      裸 socket 协议层对假本机 HTTP 服务（POST / + Connection: close + 无
-     Accept-Encoding，首连断连后重试成功）。
+     Accept-Encoding，首连断连后重试成功；chunked 响应解码、非 2xx 状态给出
+     HTTP 原因——评审 P3-3）。
   ③ 任务层状态机：空文字/空代码/本机接口不在线拒绝；逐只写入计数（written /
      skipped / failed）与错误明细；writer 抛异常兜底为 failed；未知状态归一为
      failed；并发任务互斥（running 时拒绝第二个）；get_status 返回副本；
-     默认写入器只拉一次全量标记。
+     默认写入器只拉一次全量标记；任务异常兜底也守 _MAX_ERRORS 上限（P3-3）。
   ④ AppScan.zxg_save 接线：带 note 才启动后台任务（原样透传代码与文字）；
      空 note 保持旧行为（不碰 AppThsNote）；任务启动失败/抛异常不影响保存主流程，
      原因落 note_error；zxg_note_status 合并 available 并带异常兜底；
@@ -205,6 +206,9 @@ class _FakeMCP(object):
                 item = self.script.pop(0) if self.script else b'{"jsonrpc":"2.0","id":1,"result":{}}'
                 if item is None:
                     conn.close()
+                    continue
+                if isinstance(item, dict) and "raw" in item:   # 原样回包（P3-3 探针）
+                    conn.sendall(item["raw"])
                     continue
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                              b"Content-Length: " + str(len(item)).encode() + b"\r\n"
@@ -440,6 +444,54 @@ def test_mcp_layer():
         and avail_after is False,
         f"avail={avail} sc={sc} n={len(reqs)} after={avail_after}")
 
+    # ②i 同花顺若改用 Transfer-Encoding: chunked（P3-3）：能正确解出 JSON
+    body = _ok_body({"marks": [{"code": "600900", "text": "  分块"}],
+                     "operation": "stock_mark"})
+    pieces = [body[:17], body[17:63], body[63:]]
+    chunked = b"".join(
+        hex(len(p))[2:].encode() + b"\r\n" + p + b"\r\n" for p in pieces if p)
+    raw_chunked = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                   b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                   + chunked + b"0\r\n\r\n")
+    srv = _FakeMCP([{"raw": raw_chunked}])
+    old_port = os.environ.get("THS_MCP_PORT")
+    os.environ["THS_MCP_PORT"] = str(srv.port)
+    got_chunked = {}
+    chunk_err = ""
+    try:
+        got_chunked = N._mark_call({"operation": "get_mark_info", "all": True})
+    except Exception as exc:                    # noqa: BLE001
+        chunk_err = f"{type(exc).__name__}: {exc}"
+    finally:
+        if old_port is None:
+            os.environ.pop("THS_MCP_PORT", None)
+        else:
+            os.environ["THS_MCP_PORT"] = old_port
+        srv.close()
+    rec("②i", "chunked 响应（Transfer-Encoding: chunked）正确解码",
+        not chunk_err and got_chunked.get("marks") == [{"code": "600900", "text": "  分块"}],
+        f"err={chunk_err!r} got={got_chunked}")
+
+    # ②j 非 2xx 状态（P3-3）：给可定位原因（HTTP 500），重试 3 次后抛 ThsNoteError
+    raw_500 = (b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n"
+               b"Content-Length: 11\r\nConnection: close\r\n\r\nserver down")
+    srv = _FakeMCP([{"raw": raw_500}, {"raw": raw_500}, {"raw": raw_500}])
+    os.environ["THS_MCP_PORT"] = str(srv.port)
+    err_500 = ""
+    try:
+        N._mark_call({"operation": "get_mark_info", "all": True})
+    except N.ThsNoteError as exc:
+        err_500 = str(exc)
+    finally:
+        if old_port is None:
+            os.environ.pop("THS_MCP_PORT", None)
+        else:
+            os.environ["THS_MCP_PORT"] = old_port
+        srv.close()
+    rec("②j", "非 2xx 响应给出 HTTP 状态原因（HTTP 500），不再只显示格式异常",
+        "HTTP 500" in err_500 and "未能连接" in err_500,
+        f"err={err_500!r}")
+
 
 # ══════════════════════════════════════════════════════════════════════
 # ③ 任务层状态机（writer 注入，不碰真实接口）
@@ -582,6 +634,29 @@ def test_task_layer():
         and store_h.get("33:002475") == "   新"
         and len(calls_h) == 5,
         f"r={r} st={st} n_all={len(all_reads)} sets={sets_h} store={store_h} calls={len(calls_h)}")
+
+    # ③i 任务异常兜底也遵守 _MAX_ERRORS 上限（P3-3）
+    _reset_status()
+
+    class _BadEq(object):
+        def __eq__(self, other):
+            raise RuntimeError("eq boom")
+
+        def __hash__(self):
+            return 0
+
+    def _bad_eq_writer(code, addition):
+        return _BadEq(), "x"
+
+    with N._lock:
+        N._status.update(state="running", total=1, done=0, written=0, skipped=0,
+                         failed=0, errors=[f"e{i}" for i in range(N._MAX_ERRORS)],
+                         addition="x")
+    N._run_task(["a"], "x", _bad_eq_writer)
+    st_i = N.get_status()
+    rec("③i", "任务异常兜底也守 _MAX_ERRORS（已有 10 条时不再追加第 11 条）",
+        st_i["state"] == "done" and len(st_i["errors"]) == N._MAX_ERRORS,
+        f"state={st_i['state']} errors={len(st_i['errors'])}")
 
 
 # ══════════════════════════════════════════════════════════════════════

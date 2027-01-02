@@ -10716,6 +10716,19 @@
                                 setTimeout(pollNote, 1000);
                                 return;
                             }
+                            if (!ns || ns.state !== "done") {
+                                // 面板服务重启/任务状态丢失：接口回 idle（total=0），
+                                // 不能当「已写入」汇报（P3-3）。
+                                btn.innerHTML = parts.join("&nbsp;&nbsp;&nbsp;")
+                                    + "&nbsp;&nbsp;&nbsp;<span style='color:#a8b2d1'>备注：</span>"
+                                    + "<span style='color:#e6a23c'>进度查询异常</span>";
+                                btn.title = "同花顺备注进度查询异常（面板服务可能已重启），请到同花顺自选股确认备注结果";
+                                if (typeof showToast === "function") {
+                                    showToast("同花顺备注进度查询异常：服务可能已重启，请到同花顺自选股确认备注结果", 8000);
+                                }
+                                finish(3000);
+                                return;
+                            }
                             var np = "<span style='color:#a8b2d1'>备注：</span>";
                             if (ns && ns.written > 0) { np += "<span style='color:#ff3c3c'>" + ns.written + "</span><span style='color:#a8b2d1'> 只</span>"; }
                             if (ns && ns.skipped > 0) { np += "<span style='color:#a8b2d1'> 跳过 </span><span style='color:#ff3c3c'>" + ns.skipped + "</span>"; }

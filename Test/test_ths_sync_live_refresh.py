@@ -27,6 +27,9 @@
      经网关纯追加（绝不 clear）、已存在的代码不重发、文件已有但客户端缺失时
      仍补齐；港股指数经 .HI 追加、03441 按 .OT/.HK 归一；网关不可用/默认
      live=False 时保持写文件兜底。
+  ⑦ 评审 P3-1：网关 RPC 阻塞期间不持 _user_store_lock / zxg.blk.lock（其他
+     自选文件读写不被堵），网关写操作之间仍由独立 .gw.lock 串行；④h / ⑥h
+     用阻塞的 send_user_block 实测锁可获取、文件已先落盘。
 
 运行：python Test/test_ths_sync_live_refresh.py     # 非 0 退出即失败
 """
@@ -39,6 +42,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +75,7 @@ class _GWState:
         self.calls = []
         self.lock = threading.Lock()
         self.fail_codes = set()
+        self.block = None      # threading.Event：非空时 send_user_block 阻塞到 set（P3-1 探针）
 
 
 def _start_fake_gateway(initial=None):
@@ -96,6 +101,8 @@ def _start_fake_gateway(initial=None):
                         out = {"id": 1, "result": {"ErrorId": "0", "Msg": "清空成功"}}
                     elif method == "send_user_block":
                         codes = list(params.get("stock_list") or [])
+                        if state.block is not None:          # P3-1：模拟网关慢响应
+                            state.block.wait(5.0)
                         # 与真实网关一致：整批拒绝；.OT 不可作入参（codestr error）
                         if any(c in state.fail_codes or c.endswith(".OT") for c in codes):
                             out = {"id": 1, "result": {"ErrorId": "2", "Msg": "codestr error"}}
@@ -472,6 +479,43 @@ def test_sync_live():
             and _read_blk(blk) == ["1880008", "1600519"],
             f"res={res} gw_calls={state.calls}")
 
+    # 4h. P3-1：网关 RPC 阻塞期间不持 _user_store_lock / zxg.blk.lock
+    with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH", "000001.SH"]) as state:
+        _write_blk(blk, ["1880008", "1000001"])
+        state.block = threading.Event()
+        box = {}
+
+        def _run_live():
+            box["res"] = app_data.sync_zxg_blk(["600519.SH"], path=blk,
+                                               append=False, live=True)
+
+        th = threading.Thread(target=_run_live, daemon=True)
+        th.start()
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not any(
+                c[0] == "send_user_block" for c in list(state.calls)):
+            time.sleep(0.02)
+        rpc_blocked = any(c[0] == "send_user_block" for c in list(state.calls))
+        got_user_lock = app_data._user_store_lock.acquire(timeout=0.3)
+        if got_user_lock:
+            app_data._user_store_lock.release()
+        file_lock_free = False
+        try:
+            with AD.file_lock(blk + ".lock", timeout=0.3):
+                file_lock_free = True
+        except TimeoutError:
+            pass
+        state.block.set()
+        th.join(5.0)
+        res = box.get("res") or {}
+        rec("④h", "P3-1：网关 RPC 阻塞期间不持 _user_store_lock / zxg.blk.lock"
+                  "（其他自选文件读写不被堵）；网关专用锁仍串行",
+            rpc_blocked and got_user_lock and file_lock_free and not th.is_alive()
+            and res.get("live") is True
+            and state.live == ["880008.SH", "000001.SH", "600519.SH"],
+            f"blocked={rpc_blocked} user_lock={got_user_lock} file_lock={file_lock_free} "
+            f"alive={th.is_alive()} res={res} live={state.live}")
+
 
 # ══════════════════════════════════════════════════════════════════════
 # ⑤ 脚本 main 端到端接线
@@ -579,6 +623,43 @@ def test_panel_save_live():
             and sends == [["03441.HK"]]
             and _read_blk(blk) == ["1880008", "31#03441"],
             f"added={added} gw_live={state.live} sends={sends} lines={_read_blk(blk)}")
+
+    # 6h. P3-1：面板保存的网关追加同样在锁外（RPC 阻塞期间文件已落盘、锁可获取）
+    with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH"]) as state:
+        _write_blk(blk, ["1880008"])
+        state.block = threading.Event()
+        box = {}
+
+        def _run_save():
+            box["added"] = app_data.save_to_zxg_blk(["600519.SH"], live=True)
+
+        th = threading.Thread(target=_run_save, daemon=True)
+        th.start()
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not any(
+                c[0] == "send_user_block" for c in list(state.calls)):
+            time.sleep(0.02)
+        rpc_blocked = any(c[0] == "send_user_block" for c in list(state.calls))
+        got_user_lock = app_data._user_store_lock.acquire(timeout=0.3)
+        if got_user_lock:
+            app_data._user_store_lock.release()
+        file_lock_free = False
+        try:
+            with AD.file_lock(blk + ".lock", timeout=0.3):
+                file_lock_free = True
+        except TimeoutError:
+            pass
+        lines_during_rpc = _read_blk(blk)      # 文件在网关调用前已落盘
+        state.block.set()
+        th.join(5.0)
+        rec("⑥h", "P3-1：面板保存网关追加在锁外（RPC 阻塞期间文件已落盘、锁可获取）",
+            rpc_blocked and got_user_lock and file_lock_free and not th.is_alive()
+            and box.get("added") == 1
+            and state.live == ["880008.SH", "600519.SH"]
+            and lines_during_rpc == ["1880008", "1600519"],
+            f"blocked={rpc_blocked} user_lock={got_user_lock} file_lock={file_lock_free} "
+            f"alive={th.is_alive()} added={box.get('added')} live={state.live} "
+            f"lines_during={lines_during_rpc}")
 
     # 6f. AppScan.zxg_save 接线：必须把 live=True 传下去（否则面板保存仅写文件）
     import App.AppScan as _scan

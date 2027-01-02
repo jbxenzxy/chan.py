@@ -348,6 +348,31 @@ async function main() {
   assert(api.isSaving() === false && btn.onclick === api.save,
          "T10 finish(3000) 后复位、可再次保存");
 
+  // ── T10b 轮询期间后端重启（回 state=idle/total=0）：不得显示「已写入」──
+  startSave("周线突破");
+  pending.resolve({ ok: true, status: 200, json: function () {
+    return Promise.resolve({ tdx_saved: 2, ths_saved: 2, ths_msg: "ok",
+                             note_started: true, note_error: "" });
+  } });
+  await tick(); await tick(); await tick();
+  fetchCalls = 0;
+  flush(800);
+  await tick(); await tick();
+  assert(fetchCalls === 1 && pending && pending.url === "/api/stocks/scan/save/zxg/note",
+         "T10b 轮询备注状态接口");
+  pending.resolve({ ok: true, status: 200, json: function () {
+    return Promise.resolve({ state: "idle", total: 0, done: 0, written: 0,
+                             skipped: 0, failed: 0, errors: [], available: true });
+  } });
+  await tick(); await tick(); await tick();
+  assert(btn.innerHTML.indexOf("进度查询异常") >= 0 && btn.innerHTML.indexOf("备注") >= 0,
+         "T10b 后端重启回 idle：显示「进度查询异常」，实得 " + btn.innerHTML);
+  assert(String(btn.title).indexOf("已写入") < 0 && String(btn.title).indexOf("重启") >= 0,
+         "T10b title 不声称已写入、提示服务可能重启，实得 " + JSON.stringify(btn.title));
+  flush(3000);
+  assert(api.isSaving() === false && btn.onclick === api.save,
+         "T10b finish(3000) 后复位");
+
   // ── T11 备注任务未启动（note_error）：保存结果照常显示，原因挂 title ──
   startSave("周线突破");
   pending.resolve({ ok: true, status: 200, json: function () {
@@ -542,7 +567,8 @@ def part_static():
           _blk[:200])
     check("③ 备注进度轮询：接口 /api/stocks/scan/save/zxg/note + 独立收尾 finish(3000)/finish(2500)",
           '"/api/stocks/scan/save/zxg/note"' in _blk
-          and _blk.count("finish(3000);") == 1 and _blk.count("finish(2500);") == 1,
+          and _blk.count("finish(3000);") == 2 and _blk.count("finish(2500);") == 1
+          and 'ns.state !== "done"' in _blk and "进度查询异常" in _blk,
           (_blk.count("finish(3000);"), _blk.count("finish(2500);")))
 
 
