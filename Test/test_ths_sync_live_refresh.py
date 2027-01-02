@@ -13,17 +13,20 @@
   ① 脚本自动登录范式：后台无登录态 → 自动弹登录窗口（force/allow_interactive/
      skip_browser）；缓存 Cookie 失效 → 强制重取并重试；全失败返回 None；
      显式 --cookie-file 失效直接失败、不触发自动获取。
-  ② zxg.blk 行 ↔ 网关代码转换：A 股/北交所/港股/美股/指数全通，港股美股指数
-     返回 None（触发回退，绝不 clear）。
+  ② zxg.blk 行 ↔ 网关代码转换：A 股/北交所/港股/美股全通；港股指数 .HI、
+     美股指数 .WI、TDX 重写后的 49# 港股行同样可映射；未知行返回 None。
   ③ 网关客户端（假 HTTP 网关）：replace=clear+send+回读校验；append 跳过已存在
-     且保持原顺序；写入失败自动恢复原列表并抛 TdxGatewayError；端口关闭不可用。
-  ④ AppData.sync_zxg_blk(live=True)：替换/追加走网关即时刷新；网关不可用 /
-     自定义路径 / 含港股美股指数时回退直接写文件且不触碰网关；保留指数排在最前。
+     且保持原顺序；.OT/.HK 归一（03441 实时列表 .OT、入参 .HK，失败恢复时 .OT
+     转回 .HK 再发）；写入失败自动恢复原列表并抛 TdxGatewayError；端口关闭不可用。
+  ④ AppData.sync_zxg_blk(live=True)：替换/追加走网关即时刷新；港股/美股指数经
+     .HI/.WI 走网关（不再回退）；网关不可用 / 自定义路径 / 含未知行时回退直接
+     写文件且不触碰网关；保留指数排在最前。
   ⑤ 脚本 main 端到端接线：同花顺返回的标的经 live 路径写入假网关（clear→send），
      保留的标准指数/私有指数在前，顺序正确。
   ⑥ 面板「保存到自选」路径：AppScan.zxg_save 调 save_to_zxg_blk(live=True)，
      经网关纯追加（绝不 clear）、已存在的代码不重发、文件已有但客户端缺失时
-     仍补齐；网关不可用/含港股美股指数/默认 live=False 时保持写文件兜底。
+     仍补齐；港股指数经 .HI 追加、03441 按 .OT/.HK 归一；网关不可用/默认
+     live=False 时保持写文件兜底。
 
 运行：python Test/test_ths_sync_live_refresh.py     # 非 0 退出即失败
 """
@@ -93,14 +96,16 @@ def _start_fake_gateway(initial=None):
                         out = {"id": 1, "result": {"ErrorId": "0", "Msg": "清空成功"}}
                     elif method == "send_user_block":
                         codes = list(params.get("stock_list") or [])
-                        if any(c in state.fail_codes for c in codes):
-                            # 与真实网关一致：整批拒绝，不写入任何代码
+                        # 与真实网关一致：整批拒绝；.OT 不可作入参（codestr error）
+                        if any(c in state.fail_codes or c.endswith(".OT") for c in codes):
                             out = {"id": 1, "result": {"ErrorId": "2", "Msg": "codestr error"}}
                         else:
                             for c in codes:
-                                if c in state.live:
-                                    state.live.remove(c)
-                                state.live.append(c)
+                                # 真实客户端把 03441.HK 归类为 03441.OT 显示
+                                stored = "03441.OT" if c == "03441.HK" else c
+                                if stored in state.live:
+                                    state.live.remove(stored)
+                                state.live.append(stored)
                             out = {"id": 1, "result": {"ErrorId": "0",
                                                        "Msg": "Add User Block Completed"}}
                     else:
@@ -301,9 +306,22 @@ def test_code_conversion():
             bad.append(f"roundtrip {code}->{back}!={line}")
     rec("②a", "8 类支持格式 行→网关代码→行 双向一致", not bad, "; ".join(bad[:5]))
 
-    rejects = ["27#HZ5489", "12#A_NBI", "0#000000", "", "31#", "74#"]
+    extra = [
+        ("27#HZ5489", "HZ5489.HI"),
+        ("27#HZ5017", "HZ5017.HI"),
+        ("12#A_NBI", "A_NBI.WI"),
+        ("49#03441", "03441.HK"),
+    ]
+    bad_extra = []
+    for line, code in extra:
+        if conv(line) != code:
+            bad_extra.append(f"{line}->{conv(line)}!={code}")
+    rec("②b", "港股/美股指数行与 49# 港股行 → .HI/.WI/.HK 网关代码",
+        not bad_extra, "; ".join(bad_extra[:5]))
+
+    rejects = ["0#000000", "", "31#", "74#", "27#", "12#"]
     wrong = [x for x in rejects if conv(x) is not None]
-    rec("②b", "港股/美股指数与非法行 → None（决定回退，不误走网关）",
+    rec("②c", "未知/残缺行 → None（决定回退，不误走网关）",
         not wrong, f"误转换={wrong}")
 
 
@@ -332,7 +350,19 @@ def test_gateway_client():
             and last_sent == ["000002.SZ"],
             f"live={state.live} added={res.get('added')} last_sent={last_sent}")
 
-        # 写入失败 → 自动恢复原列表再抛错
+        # .OT/.HK 归一：03441 入参 03441.HK，实时列表显示 03441.OT；再次追加不重发
+        res_ot = GW.append_user_block("ZXG", ["03441.HK"])
+        n_sends = sum(1 for c in state.calls if c[0] == "send_user_block")
+        res_ot2 = GW.append_user_block("ZXG", ["03441.HK"])
+        n_sends2 = sum(1 for c in state.calls if c[0] == "send_user_block")
+        rec("③b2", "03441.HK 入参归一为 .OT 显示；再次追加不重发",
+            res_ot.get("added") == ["03441.HK"]
+            and state.live == ["600519.SH", "000001.SZ", "000002.SZ", "03441.OT"]
+            and res_ot2.get("added") == [] and n_sends == n_sends2,
+            f"added={res_ot.get('added')}/{res_ot2.get('added')} "
+            f"sends={n_sends}->{n_sends2} live={state.live}")
+
+        # 写入失败 → 自动恢复原列表再抛错（原列表含 03441.OT，恢复须转回 .HK 再发）
         before = list(state.live)
         state.fail_codes = {"BAD.SH"}
         raised = False
@@ -343,7 +373,7 @@ def test_gateway_client():
             raised = True
             msg = str(e)
         state.fail_codes = set()
-        rec("③c", "replace 写入失败 → 恢复原列表后抛 TdxGatewayError",
+        rec("③c", "replace 写入失败 → 恢复原列表（含 .OT 转 .HK 回发）后抛错",
             raised and state.live == before and "恢复" in msg,
             f"raised={raised} live={state.live} msg={msg[:80]}")
 
@@ -386,17 +416,19 @@ def test_sync_live():
             and lines == ["1880008", "1000001", "1600519"],
             f"res={res} lines={lines}")
 
-    # 4c. 含港股指数（27#HZ..）→ 绝不 clear，回退写文件
+    # 4c. 含港股/美股指数 → 网关支持 .HI/.WI，全程走网关即时刷新（不再回退）
     with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH"]) as state:
         _write_blk(blk, ["1880008", "1000001"])
-        res = app_data.sync_zxg_blk(["600519.SH", "HS2198.HK"], path=blk,
+        res = app_data.sync_zxg_blk(["600519.SH", "HS2198.HK", "NBI.US"], path=blk,
                                    append=False, live=True)
-        lines = _read_blk(blk)
-        rec("④c", "含港股指数（网关不支持）→ 不触碰网关、回退写文件",
-            res.get("live") is False and res.get("reason") == "unsupported_code"
-            and state.live == ["880008.SH"] and state.calls == []
-            and lines == ["1880008", "1000001", "1600519", "27#HZ5489"],
-            f"res={res} gw_live={state.live} gw_calls={state.calls} lines={lines}")
+        sends = [c[1].get("stock_list") for c in state.calls
+                 if c[0] == "send_user_block"]
+        want = ["880008.SH", "000001.SH", "600519.SH", "HZ5489.HI", "A_NBI.WI"]
+        rec("④c", "含港股/美股指数 → 网关 .HI/.WI 写入并即时刷新（不回退写文件）",
+            res.get("live") is True and res.get("reason") == ""
+            and state.live == want and sends and sends[-1] == want
+            and _read_blk(blk) == ["1880008", "1000001"],
+            f"res={res} live={state.live} sends={sends} lines={_read_blk(blk)}")
 
     # 4d. 追加模式：只把新增代码送网关；已有代码不重发
     with _tmp_tdx() as (_tmp, blk), _fake_gateway(
@@ -523,15 +555,30 @@ def test_panel_save_live():
             added == 1 and _read_blk(blk) == ["1880008", "1600519"],
             f"added={added} lines={_read_blk(blk)}")
 
-    # 6e. 含港股指数（网关不支持）→ 整批不回退成部分推送，零网关调用、完整写文件
+    # 6e. 含港股指数 → 网关 .HI 同样支持，走网关追加（不再整批回退）
     with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH"]) as state:
         _write_blk(blk, ["1880008"])
         added = app_data.save_to_zxg_blk(["600519.SH", "HS2198.HK"], live=True)
-        rec("⑥e", "含港股指数 → 不触碰网关（不 clear），完整写入文件",
-            added == 2 and state.calls == [] and state.live == ["880008.SH"]
+        sends = [c[1].get("stock_list") for c in state.calls
+                 if c[0] == "send_user_block"]
+        rec("⑥e", "面板保存含港股指数 → 经网关 .HI 追加并即时刷新",
+            added == 2
+            and state.live == ["880008.SH", "600519.SH", "HZ5489.HI"]
+            and sends == [["600519.SH", "HZ5489.HI"]]
             and _read_blk(blk) == ["1880008", "1600519", "27#HZ5489"],
-            f"added={added} gw_calls={state.calls} gw_live={state.live} "
-            f"lines={_read_blk(blk)}")
+            f"added={added} gw_live={state.live} sends={sends} lines={_read_blk(blk)}")
+
+    # 6g. 03441：文件写 31#03441，网关入参 03441.HK，实时列表显示 03441.OT（归一不误判）
+    with _tmp_tdx() as (_tmp, blk), _fake_gateway(["880008.SH"]) as state:
+        _write_blk(blk, ["1880008"])
+        added = app_data.save_to_zxg_blk(["03441.HK"], live=True)
+        sends = [c[1].get("stock_list") for c in state.calls
+                 if c[0] == "send_user_block"]
+        rec("⑥g", "面板保存 03441.HK → 网关 .OT 归一校验通过、即时刷新",
+            added == 1 and state.live == ["880008.SH", "03441.OT"]
+            and sends == [["03441.HK"]]
+            and _read_blk(blk) == ["1880008", "31#03441"],
+            f"added={added} gw_live={state.live} sends={sends} lines={_read_blk(blk)}")
 
     # 6f. AppScan.zxg_save 接线：必须把 live=True 传下去（否则面板保存仅写文件）
     import App.AppScan as _scan
@@ -585,7 +632,7 @@ _safe("panel_save_live", test_panel_save_live)
 failed = [r for r in _RESULTS if not r[2]]
 print("\n" + "=" * 64)
 print(f"共 {len(_RESULTS)} 项，通过 {len(_RESULTS) - len(failed)}，失败 {len(failed)}")
-for _, tag, name, detail in failed:
-    print(f"  ✗ {tag} {name}: {detail}")
+for tag, name, _ok in failed:
+    print(f"  ✗ {tag} {name}")
 print("=" * 64)
 sys.exit(1 if failed else 0)

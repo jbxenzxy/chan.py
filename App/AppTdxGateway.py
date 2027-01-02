@@ -19,12 +19,13 @@
         → result.Value: ["600519.SH", "000001.SZ", ...]
   · clear_sector(block_code="ZXG")
   · send_user_block(block_code="ZXG", stock_list=[...], show=False, block_bond=0)
-        追加写入（已存在的代码会被移到末尾）；不接受 31#00700 / 27#HZ5489 这类
-        blk 行格式，只认带点号市场后缀的代码：
-        600519.SH / 000001.SZ / 920001.BJ / 00700.HK / AAPL.US。
-        港股指数（27#HZ..）与美股指数（12#A_..）在网关侧无对应可写格式
-        （发送后 ErrorId=0 但静默不写入）—— 调用方须先过滤，绝不能对含这类
-        条目的列表做 clear_sector，否则它们会被永久删掉。
+        追加写入（已存在的代码会被移到末尾）。可写代码格式（实测）：
+        600519.SH / 000001.SZ / 920001.BJ / 00700.HK / AAPL.US /
+        HZ5489.HI（港股指数，blk 行 27#HZ5489）/
+        A_NBI.WI（美股指数，blk 行 12#A_NBI）。
+        例外：部分港股（如 03441）实时列表显示为 03441.OT，但入参仍须写
+        03441.HK（发 03441.OT 会报 codestr error）；比较/去重时 .OT 与
+        .HK 按同一标的归一。
 
 约束：
   · 仅用标准库；不 import AppData/DataAPI，供 App/AppData.py 的 live 同步路径
@@ -138,13 +139,28 @@ def _clear_sector(block_code, timeout=RPC_TIMEOUT):
     _rpc("clear_sector", {"block_code": block_code}, timeout=timeout)
 
 
+def _norm_code(code):
+    """比较/去重用的归一化：实时列表把部分港股（如 03441）显示为 .OT，
+    而网关入参统一用 .HK；两者按同一标的处理。"""
+    s = str(code or "").strip()
+    if s.endswith(".OT"):
+        return s[:-3] + ".HK"
+    return s
+
+
+def _sendable_code(code):
+    """把实时列表读回的代码转回可发送形式（.OT → .HK，网关不收 .OT）。"""
+    return _norm_code(code)
+
+
 def _wait_live(block_code, expected, timeout=VERIFY_TIMEOUT):
-    """轮询回读，直到网关内存列表与 expected 完全一致或超时。"""
+    """轮询回读，直到网关内存列表与 expected 按归一化一致或超时。"""
+    want = [_norm_code(c) for c in expected]
     deadline = time.monotonic() + timeout
     last = []
     while True:
         last = get_sector_codes(block_code)
-        if last == expected:
+        if [_norm_code(c) for c in last] == want:
             return True, last
         if time.monotonic() >= deadline:
             return False, last
@@ -171,7 +187,8 @@ def replace_user_block(block_code, codes, timeout=SEND_TIMEOUT):
         try:
             _clear_sector(block_code)
             if original:
-                _send_user_block(block_code, original, timeout=timeout)
+                _send_user_block(block_code, [_sendable_code(c) for c in original],
+                                 timeout=timeout)
                 ok, _got = _wait_live(block_code, original)
                 restore_msg = "已恢复原列表" if ok else "已尝试恢复原列表但回读不一致"
             else:
@@ -189,8 +206,8 @@ def append_user_block(block_code, codes, timeout=SEND_TIMEOUT):
     if not wanted:
         return {"block_code": block_code, "count": 0, "added": []}
     live = get_sector_codes(block_code)
-    existing = set(live)
-    to_add = [c for c in wanted if c not in existing]
+    existing = {_norm_code(c) for c in live}
+    to_add = [c for c in wanted if _norm_code(c) not in existing]
     if to_add:
         _send_user_block(block_code, to_add, timeout=timeout)
         expected = live + to_add

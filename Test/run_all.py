@@ -414,6 +414,10 @@ COMPONENTS = [
      [sys.executable, os.path.join("Test", "test_legacy_scan_session.py")]),
     ("annotation_filelock",
      [sys.executable, os.path.join("Test", "test_annotation_filelock.py")]),
+    # 标注扫描过滤口径（2027-01-02 用户口径）：只列有文字标注的标的，仅有画线
+    #   （空 text / 空白 text / 无 text 字段的历史记录）不进入扫描结果。
+    ("annotation_scan_filter",
+     [sys.executable, os.path.join("Test", "test_annotation_scan_filter.py")]),
     # P3 变异门禁：把「守卫能抓回退」这一性质本身纳入 CI——每次回归先验证
     # 上述守卫不是「跑得绿但拦不住」的假绿（八种回归形态须全部使守卫变红）。
     ("p3_mutation_gate",

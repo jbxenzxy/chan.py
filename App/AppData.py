@@ -362,21 +362,33 @@ def _code_to_zxg_line(code_str):
 def _zxg_line_to_gateway_code(line):
     """zxg.blk 行 → 通达信量化网关（tqcenter）代码（带点号市场后缀）。
 
-    网关只认 600519.SH / 000001.SZ / 920001.BJ / 00700.HK / AAPL.US 这类格式；
-    港股指数（27#HZ..）与美股指数（12#A_..）在网关侧无对应可写格式，返回 None ——
-    调用方据此回退为直接写文件，绝不对含这些条目的列表做网关 clear_sector
-    （会把无法回写的条目删掉）。
+    实测（2027-01-02，TDX V7.73 网关 17709）：网关除 A 股/港股/美股个股外，
+    也接受港股指数与美股指数，但后缀与 blk 行前缀的对应关系不同：
+      · 27#HZ5489 → HZ5489.HI   （港股指数，.HI 后缀；回写 blk 为 27#HZ5489）
+      · 12#A_NBI  → A_NBI.WI    （美股指数，.WI 后缀；回写 blk 为 12#A_NBI）
+      · 31#00700  → 00700.HK    （港股个股；TDX 归类为 OT 的港股如 03441
+                                  实时列表显示 03441.OT，网关入参仍用 .HK，
+                                  回写 blk 可能是 49#03441）
+      · 49#03441  → 03441.HK    （TDX 重写后的港股 blk 行前缀，同样入参 .HK）
+      · 74#AAPL   → AAPL.US     （美股个股）
+    仍无法识别的行返回 None（调用方回退为直接写文件，绝不 clear_sector）。
     """
     s = (line or "").strip()
     if len(s) == 7 and s.isdigit() and s[0] in "012":
         suffix = {"1": "SH", "0": "SZ", "2": "BJ"}[s[0]]
         return f"{s[1:]}.{suffix}"
-    if s.startswith("31#") and len(s) > 3:
+    if s.startswith(("31#", "49#")) and len(s) > 3:
         code = s[3:].strip()
         return f"{code.zfill(5)}.HK" if code.isdigit() else None
     if s.startswith("74#") and len(s) > 3:
         code = s[3:].strip()
         return f"{code}.US" if code else None
+    if s.startswith("27#") and len(s) > 3:
+        code = s[3:].strip()
+        return f"{code}.HI" if code else None
+    if s.startswith("12#") and len(s) > 3:
+        code = s[3:].strip()
+        return f"{code}.WI" if code else None
     return None
 
 
@@ -1839,7 +1851,7 @@ class AppData:
             return True
 
     def get_annotated_codes(self, freq=""):
-        """获取所有有标注的股票代码+周期列表，用于自选扫描
+        """获取所有有文字标注的股票代码+周期列表，用于自选扫描（仅有画线的不算）
         返回 bare_code + market + name，方便前端与自选股列表交叉匹配。
         例如 key "sh000001_d" → {"code": "000001", "market": "sh", "name": "上证指数", "freq": "d", "count": N}
         期货 key "KQ.m@SHFE.rb_d" → {"code": "KQ.m@SHFE.rb", "market": "", "name": "", "freq": "d", "count": N}
@@ -1869,6 +1881,14 @@ class AppData:
         result = []
         for key, anns in annotations_snapshot.items():
             if not anns:
+                continue
+            # 只筛选「有文字标注」的标的（2027-01-02 用户口径）：仅有画线（或历史
+            # 遗留的空 text / 无 text 记录）不算标注，不进入标注扫描结果，也不
+            # 计入 count。画线本身存前端 localStorage，不落标注库；此处做防御性
+            # 过滤，保证扫描行一律有可展示的文字标注。
+            text_anns = [a for a in anns
+                         if isinstance(a, dict) and str(a.get("text") or "").strip()]
+            if not text_anns:
                 continue
             parts = key.rsplit("_", 1)
             if len(parts) != 2:
@@ -1906,9 +1926,10 @@ class AppData:
                 "market": market,
                 "name": name,
                 "freq": key_freq,
-                "count": len(anns),
+                "count": len(text_anns),
                 "float_mc": float_mc,
-                "annotations": [{"date": a.get("date", ""), "text": a.get("text", "")} for a in anns if a.get("text")]
+                "annotations": [{"date": a.get("date", ""), "text": a.get("text", "")}
+                                for a in text_anns]
             })
         return result
 
@@ -1947,9 +1968,10 @@ class AppData:
           · 不适用/失败返回原因字符串（回退即"重启客户端后可见"）：
             custom_path / gateway_module_missing / gateway_unavailable /
             unsupported_code / gateway_error。
-        含网关不支持的格式（港股/美股指数 27#/12#）时整批不走网关 —— 网关
-        写入后客户端会用自己的内存列表重写 zxg.blk，只推一部分会把刚写的
-        不支持条目冲掉；整批回退写文件才完整。
+        港股指数（27#HZ..→HZ..HI）与美股指数（12#A_..→A_..WI）网关同样支持
+        （2027-01-02 实测）；只有真正无法映射的未知行才整批回退写文件 ——
+        网关写入后客户端会用自己的内存列表重写 zxg.blk，只推一部分会把刚写
+        的未知条目冲掉，整批回退才完整。
         """
         default_path = self.zxg_blk_path
         if not default_path or (
@@ -1965,7 +1987,7 @@ class AppData:
             return "gateway_unavailable"
         gw_codes = [_zxg_line_to_gateway_code(ln) for ln in lines]
         if any(c is None for c in gw_codes):
-            log.info("[自选保存] 含网关不支持的格式（港股/美股指数），"
+            log.info("[自选保存] 含网关不支持的格式（未知 blk 行），"
                      "回退为直接写文件")
             return "unsupported_code"
         try:
@@ -1986,8 +2008,8 @@ class AppData:
         格式转换单一源：本方法内部统一走 _code_to_zxg_line。
         live: True=写完文件后经通达信量化网关把标的追加进运行中的客户端，
               自选股列表**立即刷新**（免重启）；网关未开/自定义路径/含
-              港股美股指数时回退为仅写文件（重启客户端后可见）。默认 False
-              保持旧行为（仅写文件）。
+              网关无法映射的未知行时回退为仅写文件（重启客户端后可见）。
+              默认 False 保持旧行为（仅写文件）。
         """
         # 原实现是 `open(path, "a")` 的**无锁非原子追加**——
         # ① 并发两次 POST 会让两批代码交错写入；② 写一半进程退出会留下
@@ -2059,8 +2081,9 @@ class AppData:
         成功返回 None —— 客户端已自行落盘 ZXG.blk 并即时刷新界面，调用方不再
         重复写文件；不适用 / 失败返回回退原因字符串，调用方继续直接写 zxg.blk。
         仅当目标路径就是单一事实源 zxg_blk_path（非 --tdx-path 覆盖的自定义路径）
-        时才尝试网关；网关未开（通达信未运行）或列表含网关不支持的格式
-        （港股/美股指数）时绝不调用 clear_sector，直接回退。
+        时才尝试网关；网关未开（通达信未运行）或列表含网关无法映射的未知行时
+        绝不调用 clear_sector，直接回退。
+        港股指数（HZ..HI）/美股指数（A_..WI）网关已实测支持，不再触发回退。
         """
         default_path = self.zxg_blk_path
         if not default_path or (
@@ -2078,7 +2101,7 @@ class AppData:
             if append:
                 gw_codes = [_zxg_line_to_gateway_code(ln) for ln in new_lines]
                 if any(c is None for c in gw_codes):
-                    log.info("[自选同步] 新增代码含网关不支持的格式（港股/美股指数），"
+                    log.info("[自选同步] 新增代码含网关不支持的格式（未知 blk 行），"
                              "回退为直接写文件")
                     return "unsupported_code"
                 if gw_codes:
@@ -2087,8 +2110,8 @@ class AppData:
             else:
                 gw_codes = [_zxg_line_to_gateway_code(ln) for ln in final]
                 if any(c is None for c in gw_codes):
-                    log.info("[自选同步] 自选股含网关不支持的格式（港股/美股指数），"
-                             "回退为直接写文件")
+                    log.info("[自选同步] 自选股含网关不支持的格式（未知 blk 行），"
+                            "回退为直接写文件")
                     return "unsupported_code"
                 gw.replace_user_block("ZXG", gw_codes)
                 n = len(gw_codes)
@@ -2110,8 +2133,8 @@ class AppData:
         :param path: zxg.blk 路径，缺省取 self.zxg_blk_path；--tdx-path 覆盖时传入
         :param append: True=追加模式，False=替换模式（默认）
         :param live: True=优先经通达信量化网关写入，客户端自选股列表**立即刷新**
-                     （免重启）；网关未开 / 自定义路径 / 含港股美股指数等网关
-                     不支持的代码时回退为直接写文件（重启客户端后可见）。
+                     （免重启）；网关未开 / 自定义路径 / 含网关无法映射的未知行时
+                     回退为直接写文件（重启客户端后可见）。
         :return: {"written": 实际写入行数, "preserved": 保留的行数,
                   "live": 是否经网关实时写入, "reason": 未实时写入的原因（空串=成功）}
         """
