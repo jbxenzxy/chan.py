@@ -10547,6 +10547,9 @@
         // 代号，定时器触发时若已被更新的请求顶掉（seq !== _scanSaveSeq）就放弃 ——
         // 旧请求的收尾不得覆盖新请求的按钮状态与标志（P2-1 时序问题的另一半）。
         var _scanSaveSeq = 0;
+        // 点「保存到自选」先弹「备注文字」对话框：这里暂存本次勾选的代码，
+        // 确认时连同文字一起交给 _doScanSave；取消/点遮罩/Esc 则什么都不做。
+        var _scanSaveCodes = [];
 
         // 收集勾选的代码并更新按钮状态
         window.updateScanSaveBtn = function() {
@@ -10558,12 +10561,56 @@
             btn.textContent = checks.length > 0 ? "保存到自选(" + checks.length + ")" : "保存到自选";
         };
 
-        // 保存勾选到自选股（通达信+同花顺）
+        // 点「保存到自选」：先弹「备注文字」对话框（可留空 = 只保存不加备注），
+        // 确认后由 _doScanSave 提交；取消 / 点遮罩 / Esc = 什么都不做。
         window.saveScanToZxg = function() {
+            if (_scanSaving) return;      // 保存/写备注进行中：防直调重入（按钮此时已改绑）
             var checks = document.querySelectorAll("#scan-body .scan-col-chk input[type=checkbox]:checked");
             if (checks.length === 0) return;
-            var codes = [];
-            checks.forEach(function(cb) { codes.push(cb.value); });
+            _scanSaveCodes = [];
+            checks.forEach(function(cb) { _scanSaveCodes.push(cb.value); });
+            var dlg = document.getElementById("ths-note-dialog");
+            var inp = document.getElementById("ths-note-input");
+            if (!dlg || !inp) {           // 对话框 DOM 缺失（旧缓存页面）→ 退回旧行为：不写备注直接保存
+                _doScanSave(_scanSaveCodes.slice(), "");
+                return;
+            }
+            var cnt = document.getElementById("ths-note-count");
+            if (cnt) { cnt.textContent = "已勾选 " + _scanSaveCodes.length + " 只 · 文字留空 = 只保存自选，不写备注"; }
+            inp.value = "";
+            dlg.classList.add("show");
+            setTimeout(function() { try { inp.focus(); } catch (e) {} }, 30);
+        };
+
+        // 备注文字对话框：确定（空文字也允许 = 不写备注）/ 取消 / 键盘（Enter 确定、Esc 取消）
+        window.thsNoteDialogConfirm = function() {
+            var dlg = document.getElementById("ths-note-dialog");
+            var inp = document.getElementById("ths-note-input");
+            var text = inp ? String(inp.value || "").trim() : "";
+            if (dlg) dlg.classList.remove("show");
+            if (_scanSaving) return;      // 防御：对话框开着期间已有请求在跑
+            _doScanSave(_scanSaveCodes.slice(), text);
+        };
+        window.thsNoteDialogCancel = function() {
+            var dlg = document.getElementById("ths-note-dialog");
+            if (dlg) dlg.classList.remove("show");
+        };
+        window.thsNoteDialogKeydown = function(ev) {
+            if (!ev) return;
+            if (ev.key === "Enter") {
+                if (ev.preventDefault) ev.preventDefault();
+                thsNoteDialogConfirm();
+            } else if (ev.key === "Escape") {
+                if (ev.preventDefault) ev.preventDefault();
+                if (ev.stopPropagation) ev.stopPropagation();   // 别让全局 Esc 再收起别的层
+                thsNoteDialogCancel();
+            }
+        };
+
+        // 保存勾选到自选股（通达信+同花顺）+ 可选：把 note 文字写入同花顺「备注」列
+        // codes: 代码数组；note: 文字内容（空=不写备注）。由备注对话框确认后调用。
+        function _doScanSave(codes, note) {
+            if (!codes || codes.length === 0) return;
             var btn = document.getElementById("scan-save-btn");
             var seq = ++_scanSaveSeq;     // 本次请求代号（finish/slowTimer 的归属判据）
             _scanSaving = true;
@@ -10605,8 +10652,10 @@
                 btn.disabled = true;
                 finish(1200);
             };
-            fetch("/api/stocks/scan/save/zxg?codes=" + encodeURIComponent(codes.join(",")),
-                  { method: "POST", signal: ctrl ? ctrl.signal : undefined })
+            // 备注文字随保存请求一起提交（空则不带 note 参数，行为与旧版一致）
+            var saveUrl = "/api/stocks/scan/save/zxg?codes=" + encodeURIComponent(codes.join(","));
+            if (note) { saveUrl += "&note=" + encodeURIComponent(note); }
+            fetch(saveUrl, { method: "POST", signal: ctrl ? ctrl.signal : undefined })
             // 必须先判 HTTP 状态：后端 `zxg_save` 的 except 分支回 **500 + {"error": ...}**，
             // 而 500 的 body 依然是合法 JSON——直接 `r.json()` 会把它当成功数据喂给下面的
             // 渲染：`tdx_saved` 取不到 → 走 else 分支显示「通达信： 已保存」，
@@ -10650,6 +10699,55 @@
                 // 具体原因（如「2 只失败：传入股票代码有误」）不显示出来等于没报。
                 btn.title = (data.ths_msg && data.ths_msg !== "ok")
                     ? ("同花顺：" + data.ths_msg) : "";
+                // 同花顺「备注」写入：后端走同花顺本机接口（127.0.0.1:9500，不碰桌面），只启后台任务 +
+                // 轮询进度；期间按钮保持「保存中」态（点击无效，不可取消），完成后出汇总。
+                if (data.note_started) {
+                    btn.onclick = function(ev) { if (ev) { ev.preventDefault(); } };
+                    btn.style.cursor = "";
+                    btn.title = "同花顺备注写入中（经本机接口写入，请保持同花顺客户端运行）...";
+                    var pollNote = function() {
+                        if (seq !== _scanSaveSeq) return;
+                        fetch("/api/stocks/scan/save/zxg/note")
+                        .then(function(r) { return r.json().catch(function() { return {}; }); })
+                        .then(function(ns) {
+                            if (seq !== _scanSaveSeq) return;
+                            if (ns && ns.state === "running") {       // 仍在逐只写入：刷新进度
+                                btn.textContent = "备注写入中 " + ns.done + "/" + ns.total + " ...";
+                                setTimeout(pollNote, 1000);
+                                return;
+                            }
+                            var np = "<span style='color:#a8b2d1'>备注：</span>";
+                            if (ns && ns.written > 0) { np += "<span style='color:#ff3c3c'>" + ns.written + "</span><span style='color:#a8b2d1'> 只</span>"; }
+                            if (ns && ns.skipped > 0) { np += "<span style='color:#a8b2d1'> 跳过 </span><span style='color:#ff3c3c'>" + ns.skipped + "</span>"; }
+                            if (ns && ns.failed > 0) { np += "<span style='color:#a8b2d1'> 失败 </span><span style='color:#ff3c3c'>" + ns.failed + "</span>"; }
+                            parts.push(np);
+                            btn.innerHTML = parts.join("&nbsp;&nbsp;&nbsp;");
+                            btn.title = (ns && ns.errors && ns.errors.length)
+                                ? ("备注：" + ns.errors.join("；")) : "同花顺备注已写入";
+                            // 有跳过/失败时必须弹一条显眼的提示：按钮汇总 3 秒后就复位，
+                            // 失败原因只挂 title 等于没提示（用户会以为备注已经写进去了）。
+                            if (ns && (ns.skipped > 0 || ns.failed > 0)) {
+                                var nmsg = "同花顺备注未写入：成功 " + (ns.written || 0)
+                                    + " 只，跳过 " + (ns.skipped || 0) + " 只，失败 " + (ns.failed || 0) + " 只";
+                                if (ns.errors && ns.errors.length) { nmsg += "（" + ns.errors[0] + "）"; }
+                                if (typeof showToast === "function") { showToast(nmsg, 8000); }
+                            }
+                            finish(3000);
+                        })
+                        .catch(function() {
+                            if (seq !== _scanSaveSeq) return;
+                            btn.innerHTML = parts.join("&nbsp;&nbsp;&nbsp;");
+                            btn.title = "备注进度查询失败（写入任务可能仍在后台继续，请稍后看同花顺自选股）";
+                            finish(2500);
+                        });
+                    };
+                    setTimeout(pollNote, 800);
+                    return;
+                }
+                if (note) {   // 填了文字但后台任务没启动（同花顺本机接口不可用等）：保存已成功，原因挂 title
+                    btn.title = (btn.title ? btn.title + "；" : "")
+                        + "备注未写入：" + (data.note_error || "未知原因");
+                }
                 btn.innerHTML = parts.join("&nbsp;&nbsp;&nbsp;");
                 finish(2000);
             })
@@ -15011,6 +15109,12 @@
                 if (_measureRect) {
                     _measureRect = null;
                     render();
+                    return;
+                }
+                // 「保存到自选」备注对话框最靠上（弹在扫描面板之上）⇒ 先收它
+                var noteDlg = document.getElementById("ths-note-dialog");
+                if (noteDlg && noteDlg.classList.contains("show")) {
+                    thsNoteDialogCancel();
                     return;
                 }
                 var drawer = document.getElementById("bsp-filter-dialog");

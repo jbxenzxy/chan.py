@@ -489,6 +489,12 @@ COMPONENTS = [
     #   本地假网关 + 临时目录，全程不触碰真实通达信与自选股文件。
     ("ths_sync_live_refresh",
      [sys.executable, os.path.join("Test", "test_ths_sync_live_refresh.py")]),
+    # 同花顺自选股「备注」列写入（2027-01-02）：保存到自选时弹框输入文字 →
+    #   写入同花顺备注列（空备注=三空格+文字；非空=原前导+文字+空格+原正文；
+    #   450 字上限超限跳过不截断）。纯逻辑 + 任务层状态机 + zxg_save 接线/路由
+    #   契约；全程打桩，不碰真实桌面与同花顺客户端。
+    ("ths_note",
+     [sys.executable, os.path.join("Test", "test_ths_note.py")]),
     ("sina_name_pairing",
      [sys.executable, os.path.join("Test", "test_sina_name_pairing.py")]),
     # 成交额/量「类MACD」显示模式（2026-09-18）：入口为绘图窗双击（抽屉条目全删）

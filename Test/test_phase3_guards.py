@@ -71,6 +71,8 @@ EXPECTED_ROUTES = {
     ("GET", "/api/stocks/scan/{task_id}/read/status"),
     ("POST", "/api/stocks/scan/{task_id}/cancel"),
     ("POST", "/api/stocks/scan/save/zxg"),
+    # 「保存到自选」备注文字写入同花顺备注列：后台任务进度轮询（走同花顺本机接口 127.0.0.1:9500）
+    ("GET", "/api/stocks/scan/save/zxg/note"),
     ("GET", "/api/stocks/scan/annotation"),
     ("GET", "/api/futures/read/status"),
     ("GET", "/api/futures/read/config"),

@@ -121,12 +121,16 @@ const boot = await evalJS(`(() => ({
   ready: document.readyState,
   hasFn: typeof window.updateScanSaveBtn === 'function',
   hasSaveFn: typeof window.saveScanToZxg === 'function',
+  hasNoteConfirm: typeof window.thsNoteDialogConfirm === 'function',
   hasBtn: !!document.getElementById('scan-save-btn'),
   hasBody: !!document.getElementById('scan-body'),
+  hasNoteDlg: !!document.getElementById('ths-note-dialog') && !!document.getElementById('ths-note-input'),
+  hasNoteBtn: !!document.querySelector('#ths-note-dialog .annotation-dialog-btn.primary'),
 }))()`);
-record('T0', boot.hasFn && boot.hasSaveFn && boot.hasBtn && boot.hasBody,
-  `真 app.js 执行后：ready=${boot.ready} updateScanSaveBtn=${boot.hasFn} saveScanToZxg=${boot.hasSaveFn} btn=${boot.hasBtn} #scan-body=${boot.hasBody}`);
-if (!(boot.hasFn && boot.hasBtn && boot.hasBody)) {
+record('T0', boot.hasFn && boot.hasSaveFn && boot.hasBtn && boot.hasBody && boot.hasNoteDlg
+  && boot.hasNoteConfirm && boot.hasNoteBtn,
+  `真 app.js 执行后：ready=${boot.ready} updateScanSaveBtn=${boot.hasFn} saveScanToZxg=${boot.hasSaveFn} btn=${boot.hasBtn} #scan-body=${boot.hasBody} 备注框=${boot.hasNoteDlg}/${boot.hasNoteBtn} 备注确认=${boot.hasNoteConfirm}`);
+if (!(boot.hasFn && boot.hasBtn && boot.hasBody && boot.hasNoteDlg)) {
   console.log(JSON.stringify({ fatal: '页面未完成初始化', boot, consoleErrors }));
   ws.close(); cleanup(1);
 }
@@ -165,6 +169,19 @@ await evalJS(`window.__probe = {
     return boxes.length;
   },
   click() { document.getElementById('scan-save-btn').click(); },
+  // 「保存到自选」备注文字对话框：真实键盘事件走输入框的内联 onkeydown
+  noteOpen() { return document.getElementById('ths-note-dialog').classList.contains('show'); },
+  noteKey(value, key) {
+    var i = document.getElementById('ths-note-input');
+    i.value = (value == null ? '' : value);
+    i.focus();
+    i.dispatchEvent(new KeyboardEvent('keydown', { key: key || 'Enter', bubbles: true, cancelable: true }));
+    return document.getElementById('ths-note-dialog').classList.contains('show');
+  },
+  noteClickOk() {
+    document.querySelector('#ths-note-dialog .annotation-dialog-btn.primary').click();
+    return document.getElementById('ths-note-dialog').classList.contains('show');
+  },
 }; 1`);
 
 // 等按钮真正回到「可再保存」态：文案是裸标题 + onclick 已交回 saveScanToZxg。
@@ -192,8 +209,22 @@ s = await evalJS('window.__probe.state()');
 record('T2', s.disabled === false && s.text === '保存到自选(2)',
   `勾 2/2 只：disabled=${s.disabled} text=${JSON.stringify(s.text)}`);
 
-// ── T3 点击保存 ⇒ 进入取消态，且**不置 disabled**（置了就点不动取消）──
+// ── T2b 点保存先弹「备注文字」对话框；Esc 取消不提交任何请求 ────────
+const reqsBeforeDlg = (await (await fetch(BASE + '/__requests')).json()).length;
 await evalJS('window.__probe.click()');
+const dlgShown = await evalJS('window.__probe.noteOpen()');
+const stDlg = await evalJS('window.__probe.state()');
+const stillShown = await evalJS('window.__probe.noteKey("", "Escape")');
+const stAfterEsc = await evalJS('window.__probe.state()');
+const reqsAfterEsc = (await (await fetch(BASE + '/__requests')).json()).length;
+record('T2b', dlgShown === true && stillShown === false && reqsAfterEsc === reqsBeforeDlg
+  && stDlg.norm === '保存到自选(2)' && stAfterEsc.norm === '保存到自选(2)' && stAfterEsc.hasHandler,
+  `点保存弹备注框=${dlgShown} 框内 Esc 后仍显示=${stillShown} 新增请求=${reqsAfterEsc - reqsBeforeDlg}` +
+  ` 按钮文案=${JSON.stringify(stAfterEsc.norm)} 仍有点击处理=${stAfterEsc.hasHandler}`);
+
+// ── T3 对话框里按 Enter 确认 ⇒ 进入取消态，且**不置 disabled**（置了就点不动取消）──
+await evalJS('window.__probe.click()');
+await evalJS('window.__probe.noteKey("", "Enter")');
 s = await evalJS('window.__probe.state()');
 record('T3', s.text === '保存中...（点此取消）' && s.disabled === false && s.cursor === 'pointer',
   `保存中文案=${JSON.stringify(s.text)} disabled=${s.disabled} cursor=${JSON.stringify(s.cursor)}` +
@@ -244,8 +275,9 @@ await evalJS('window.__probe.rows(["sz002523","SLOW001"])');
 await evalJS('window.__probe.tick(2)');
 const reqBefore = (await (await fetch(BASE + '/__requests')).json()).length;
 await evalJS('window.__probe.click()');
+await evalJS('window.__probe.noteClickOk()');    // 备注框点「确定」（空文字=不写备注）
 await sleep(300);
-await evalJS('window.__probe.click()');
+await evalJS('window.__probe.click()');          // 保存中点按钮 = 取消
 await sleep(150);
 s = await evalJS('window.__probe.state()');
 const cancelOk = s.text === '已取消保存' && s.disabled === true && (s.title || '').includes('已取消');
@@ -260,6 +292,7 @@ await sleep(3200);   // 等被取消的那次慢请求彻底落地，避免污�
 await evalJS('window.__probe.rows(["FAILME01"])');
 await evalJS('window.__probe.tick(1)');
 await evalJS('window.__probe.click()');
+await evalJS('window.__probe.noteKey("", "Enter")');
 let fail = null;
 for (let i = 0; i < 50; i++) {
   const st = await evalJS('window.__probe.state()');
@@ -271,6 +304,30 @@ record('T8', fail && fail.title.length > 0 && fail.disabled === false
               && idle8.text === '保存到自选(1)' && idle8.isDefaultHandler,
   fail ? `失败态 title=${JSON.stringify(fail.title.slice(0, 80))}；复位 text=${JSON.stringify(idle8.text)}`
        : '等 5s 仍未出现「保存失败」');
+
+// ── T12 备注文字模式：填文字 → Enter → 请求带 note 参数 → 轮询备注进度 → 汇总 ──
+await sleep(200);
+await evalJS('window.__probe.rows(["sz002523","sh600519"])');
+await evalJS('window.__probe.tick(2)');
+await evalJS('window.__probe.click()');
+const dlgForNote = await evalJS('window.__probe.noteOpen()');
+await evalJS('window.__probe.noteKey("周线突破", "Enter")');
+let noted = null;
+for (let i = 0; i < 80; i++) {
+  const st = await evalJS('window.__probe.state()');
+  if (st.norm.indexOf('备注：') >= 0) { noted = st; break; }
+  await sleep(100);
+}
+const allReqs = await (await fetch(BASE + '/__requests')).json();
+const lastReq = allReqs[allReqs.length - 1] || {};
+const idle12 = await waitIdle(7000);
+record('T12', dlgForNote === true && !!noted
+  && lastReq.note === '周线突破' && lastReq.codes && lastReq.codes.length === 2
+  && noted.norm.indexOf('通达信：2 只') >= 0 && noted.norm.indexOf('同花顺：2 只') >= 0
+  && noted.norm.indexOf('备注：2 只') >= 0
+  && idle12.isDefaultHandler && idle12.text === '保存到自选(2)' && (idle12.title || '') === '',
+  `备注框=${dlgForNote} 最终=${JSON.stringify(noted && noted.norm)} 末次请求 note=${JSON.stringify(lastReq.note)}` +
+  ` 复位=${JSON.stringify(idle12.text)}/onclick=${idle12.isDefaultHandler}`);
 
 // ── T11 全程无 JS 异常（真浏览器才暴露 ReferenceError / 类型错误）────
 record('T11', consoleErrors.length === 0,

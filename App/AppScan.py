@@ -827,10 +827,14 @@ def read_zxg_stocks():
     return app_data.read_zxg_stocks()
 
 
-def zxg_save(codes):
+def zxg_save(codes, note=""):
     """保存勾选股票到通达信 + 同花顺自选股（/api/zxg_save）
 
     codes: 逗号分隔字符串
+    note:  可选，要写入同花顺自选股「备注」列的**文字内容**（空=不写备注，旧行为）。
+           备注走同花顺本机接口（127.0.0.1:9500 的 stock_mark，与「保存到自选」调
+           云端接口同性质，不碰桌面；详见 App/AppThsNote.py 模块头），这里启动后台
+           任务并立即返回 note_started；前端轮询 GET /api/stocks/scan/save/zxg/note。
     返回 (result_dict, status_code)。
     """
     from App.AppData import app_data
@@ -889,16 +893,51 @@ def zxg_save(codes):
             ths_msg = "DataAPI/ThsCloudZxgAPI.py 未找到，请确保 DataAPI/ 目录完整"
             log.info(f"[保存] 同花顺: {ths_msg}")
 
+        # 备注文字：同花顺加自选成功后启动后台任务（走同花顺本机接口，不碰桌面）。
+        # 备注是增强项：启动失败不影响「保存到自选」主流程，原因经 note_error 回传。
+        note_text = str(note or "").strip()
+        note_started = False
+        note_error = ""
+        if note_text:
+            try:
+                from App import AppThsNote
+                _nr = AppThsNote.start_task(codes_ths, note_text)
+                note_started = bool(_nr.get("ok"))
+                if not note_started:
+                    note_error = str(_nr.get("error") or "备注写入任务启动失败")
+            except Exception as exc:
+                note_error = f"{type(exc).__name__}: {exc}"
+            log.info(f"[保存] 同花顺备注: started={note_started} 文字={note_text!r} "
+                     f"err={note_error}")
+
         log.info(f"[保存] 汇总: 通达信={tdx_added}, 同花顺={ths_added}, msg={ths_msg}")
         return {
             "ok": True,
             "tdx_saved": tdx_added,
             "ths_saved": ths_added,
             "ths_msg": ths_msg,
+            "note_started": note_started,
+            "note_error": note_error,
         }, 200
     except Exception as exc:
         traceback.print_exc()
         return {"error": str(exc)}, 500
+
+
+def zxg_note_status():
+    """同花顺备注写入任务状态（GET /api/stocks/scan/save/zxg/note，前端轮询用）。
+
+    返回 AppThsNote.get_status() 快照 + available（同花顺本机接口是否在线）。
+    """
+    try:
+        from App import AppThsNote
+        snap = AppThsNote.get_status()
+        snap["available"] = bool(AppThsNote.client_available())
+        return snap
+    except Exception as exc:
+        return {"state": "idle", "total": 0, "done": 0, "written": 0,
+                "skipped": 0, "failed": 0, "errors": [], "addition": "",
+                "available": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 # ═══════════════════════════════════════════════════════════════════════

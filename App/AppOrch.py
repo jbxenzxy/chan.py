@@ -44,7 +44,7 @@ from App.AppChart import (
 )
 from App.AppScan import (
     Scanner, scanner,
-    get_annotated_codes, read_zxg_stocks, zxg_save,
+    get_annotated_codes, read_zxg_stocks, zxg_save, zxg_note_status,
     save_scan_to_ths_cloud,
     load_float_mc_cache, fetch_float_mc_all, update_float_mc_cache,
 )
@@ -328,7 +328,7 @@ __all__ = [
     "get_stock_names_cache_file",
     # 扫描（AppScan）
     "Scanner", "ScannerService", "scanner",
-    "get_annotated_codes", "read_zxg_stocks", "zxg_save",
+    "get_annotated_codes", "read_zxg_stocks", "zxg_save", "zxg_note_status",
     "save_scan_to_ths_cloud",
     "load_float_mc_cache", "fetch_float_mc_all",
     "update_float_mc_cache",

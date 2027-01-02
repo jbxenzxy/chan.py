@@ -171,6 +171,12 @@ WINDOW_INLINE_BRIDGES = {
     #          它与 amo/margin 同一范式：业务函数在 IIFE 闭包内，不挂 window
     #          点击即 ReferenceError。）
     "togglePepbPanel", "switchPepbKind", "switchPepbWindow", "closePepbPanel",
+    #   「保存到自选」备注文字对话框（2027-01-02）：app.html 内联引用三个 ——
+    #     thsNoteDialogConfirm  <- 确定按钮 onclick
+    #     thsNoteDialogCancel   <- 取消按钮 onclick + 遮罩 onclick
+    #     thsNoteDialogKeydown  <- 输入框 onkeydown（Enter 确定 / Esc 取消）
+    #   业务函数在 ScanPanel IIFE 闭包内，不挂 window 则点击即 ReferenceError。
+    "thsNoteDialogConfirm", "thsNoteDialogCancel", "thsNoteDialogKeydown",
 }
 # 允许的区块外顶层辅助函数（既有基线即存在的必要工具，非业务组件）
 ALLOWED_STRAY = {"getLayoutParams",

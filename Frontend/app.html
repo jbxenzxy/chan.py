@@ -582,6 +582,25 @@
             </div>
         </div>
     </div>
+    <!-- 「保存到自选」备注文字对话框（写入同花顺自选股「备注」列） -->
+    <!-- 点击弹窗之外的区域等价于点击「取消」（与标注/扫描弹窗一致）；
+         输入框里按 Enter = 确定、Esc = 取消（thsNoteDialogKeydown）。 -->
+    <div class="annotation-dialog" id="ths-note-dialog" onclick="if(event.target===this)thsNoteDialogCancel()">
+        <div class="annotation-dialog-box" style="max-width:460px;">
+            <div class="annotation-dialog-title">保存到自选 · 写入同花顺备注</div>
+            <div class="annotation-dialog-date" id="ths-note-count">文字留空 = 只保存自选，不写备注</div>
+            <input class="annotation-dialog-input" id="ths-note-input" type="text" placeholder="输入要写入「备注」列的文字，如：周线突破" onkeydown="thsNoteDialogKeydown(event)">
+            <div class="annotation-dialog-date" style="line-height:1.7;margin-bottom:12px;">
+                当前备注为空 → 写入「文字」（前加三个空格）；<br>
+                已有备注 → 文字插在最前面，后空一格接原备注。<br>
+                同花顺备注最多 450 字，超出时该只跳过、原备注不动。
+            </div>
+            <div class="annotation-dialog-btns">
+                <button class="annotation-dialog-btn primary" onclick="thsNoteDialogConfirm()">确定</button>
+                <button class="annotation-dialog-btn" onclick="thsNoteDialogCancel()">取消</button>
+            </div>
+        </div>
+    </div>
     <!-- 设置抽屉（买卖点过滤 + 均线周期） -->
     <div class="settings-drawer-overlay" id="bsp-filter-overlay" onclick="closeBspSettings()"></div>
     <aside class="settings-drawer" id="bsp-filter-dialog">

@@ -27,9 +27,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 FRONTEND = os.path.join(os.path.dirname(os.path.dirname(_HERE)), "Frontend")
 
 SAVE_PATH = "/api/stocks/scan/save/zxg"
+NOTE_PATH = "/api/stocks/scan/save/zxg/note"
 SLOW_DELAY = 5.2
 REQUESTS = []
 _LOCK = threading.Lock()
+# 备注写入任务状态（GET NOTE_PATH 轮询用）：POST 带 note 文字时置为 done
+NOTE_STATUS = {"state": "idle", "total": 0, "done": 0, "written": 0, "skipped": 0,
+               "failed": 0, "errors": [], "addition": "", "available": True}
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -57,6 +61,9 @@ class Handler(SimpleHTTPRequestHandler):
             with _LOCK:
                 return self._json(list(REQUESTS))
         if parsed.path.startswith("/api/"):
+            if parsed.path == NOTE_PATH:
+                with _LOCK:
+                    return self._json(dict(NOTE_STATUS))
             if parsed.path == "/api/config":
                 # 只给扫描面板关心的三项；其余字段缺失由 app.js 的 if 保护兜住
                 return self._json({"config": {
@@ -95,15 +102,21 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({})
         qs = parse_qs(parsed.query)
         codes = (qs.get("codes") or [""])[0]
+        note = (qs.get("note") or [""])[0]
         items = [c for c in codes.split(",") if c]
         with _LOCK:
-            REQUESTS.append({"codes": items, "at": time.time()})
+            REQUESTS.append({"codes": items, "note": note, "at": time.time()})
+            if note:
+                NOTE_STATUS.update(state="done", total=len(items), done=len(items),
+                                   written=len(items), skipped=0, failed=0,
+                                   errors=[], addition=note)
         if any("FAILME" in c for c in items):
             return self._json({"error": "stub failure"}, status=500)
         if any("SLOW" in c for c in items):
             time.sleep(SLOW_DELAY)
         n = len(items)
-        return self._json({"tdx_saved": n, "ths_saved": n, "ths_msg": "ok"})
+        return self._json({"tdx_saved": n, "ths_saved": n, "ths_msg": "ok",
+                           "note_started": bool(note), "note_error": ""})
 
 
 class QuietServer(ThreadingHTTPServer):

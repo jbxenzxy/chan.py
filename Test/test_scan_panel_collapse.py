@@ -110,10 +110,24 @@ function flush(ms) {
 
 const btn = { textContent: "", innerHTML: "", title: "", disabled: false,
               style: {}, onclick: null };
+// 「保存到自选」备注文字对话框（2027-01-02 新增）的 DOM 桩
+function mkClassList() {
+  const s = {};
+  return { add: function (k) { s[k] = true; }, remove: function (k) { delete s[k]; },
+           contains: function (k) { return !!s[k]; } };
+}
+const noteDlg = { classList: mkClassList() };
+const noteInput = { value: "", focused: false, focus: function () { this.focused = true; } };
+const noteCnt = { textContent: "" };
 const CHECKS = [{ value: "sz002523" }, { value: "sh600519" }];
 const document = {
   querySelectorAll: function () { return CHECKS; },
-  getElementById: function () { return btn; },
+  getElementById: function (id) {
+    if (id === "ths-note-dialog") return noteDlg;
+    if (id === "ths-note-input") return noteInput;
+    if (id === "ths-note-count") return noteCnt;
+    return btn;                       // scan-save-btn 及其余
+  },
 };
 // 必须让 window === globalThis：真浏览器里 `window.updateScanSaveBtn = ...` 会
 // 同时成为全局变量，于是 finish() 里的裸调用 `updateScanSaveBtn()` 能解析；
@@ -137,21 +151,52 @@ const factory = new Function(
   "document", "window", "setTimeout", "clearTimeout", "AbortController",
   "fetch", "console", "encodeURIComponent",
   block + "\n;return { save: window.saveScanToZxg, update: window.updateScanSaveBtn," +
+          " confirm: window.thsNoteDialogConfirm, cancel: window.thsNoteDialogCancel," +
+          " keydown: window.thsNoteDialogKeydown, run: _doScanSave," +
           " isSaving: function () { return _scanSaving; } };");
 const api = factory(document, window, st, ct, FakeAC, fakeFetch, console, encodeURIComponent);
 
 async function tick() { await new Promise(function (r) { setImmediate(r); }); }
 
-async function main() {
-  // ── T1 进入保存态：标志置位 / 文案 / 不置灰 / 点击改绑取消 / URL 带全部代码 ──
+// 走完整弹框流程：点保存（弹框）→ 填文字 → 确定
+function startSave(note) {
   api.save();
+  noteInput.value = (note === undefined ? "" : note);
+  api.confirm();
+}
+
+async function main() {
+  // ── T0 备注对话框：点保存先弹框（不直接发请求）；取消 / Esc 不提交 ──
+  api.save();
+  assert(noteDlg.classList.contains("show") === true, "T0 点保存先弹备注对话框（.show）");
+  assert(noteInput.value === "" && noteCnt.textContent.indexOf("已勾选 2 只") >= 0,
+         "T0 对话框重置输入并显示已选只数，实得 " + JSON.stringify(noteCnt.textContent));
+  assert(fetchCalls === 0 && api.isSaving() === false, "T0 确认前不发请求、不置保存中");
+  api.cancel();
+  assert(noteDlg.classList.contains("show") === false && fetchCalls === 0,
+         "T0 取消：对话框关闭且不发请求");
+  api.save();
+  let pe0 = 0, se0 = 0;
+  api.keydown({ key: "Escape", preventDefault: function () { pe0++; },
+                stopPropagation: function () { se0++; } });
+  assert(noteDlg.classList.contains("show") === false && pe0 === 1 && se0 === 1,
+         "T0 输入框 Esc：关闭对话框并阻止冒泡（不误收其他层）");
+  assert(fetchCalls === 0 && api.isSaving() === false, "T0 Esc 取消后无请求、未置保存中");
+
+  // ── T1 进入保存态：Enter 确定 → 标志置位 / 文案 / 不置灰 / 点击改绑取消 / URL 带全部代码 ──
+  api.save();
+  let pe1 = 0;
+  api.keydown({ key: "Enter", preventDefault: function () { pe1++; } });
+  assert(pe1 === 1 && noteDlg.classList.contains("show") === false,
+         "T1 输入框 Enter 触发确定并关闭对话框");
   assert(api.isSaving() === true, "T1 进入保存：_scanSaving = true");
   assert(btn.textContent === "保存中...（点此取消）",
          "T1 文案，实得 " + JSON.stringify(btn.textContent));
   assert(btn.disabled === false, "T1 保存中 disabled 必须 false（否则取消点不动）");
   assert(btn.onclick !== api.save, "T1 点击已改绑为取消（不再是 saveScanToZxg）");
-  assert(!!pending && pending.url.indexOf("codes=sz002523%2Csh600519") > 0,
-         "T1 请求 URL 带全部勾选代码，实得 " + (pending && pending.url));
+  assert(!!pending && pending.url.indexOf("codes=sz002523%2Csh600519") > 0
+         && pending.url.indexOf("note=") < 0,
+         "T1 请求 URL 带全部勾选代码且空文字不带 note 参数，实得 " + (pending && pending.url));
 
   // ── T2 取消 → finish(1200) 复位 ──
   btn.onclick({ preventDefault: function () {} });
@@ -165,8 +210,13 @@ async function main() {
   assert(btn.disabled === false, "T2 finish 后 updateScanSaveBtn 恢复了 enabled");
 
   // ── T3 守卫：保存中 updateScanSaveBtn 不得抢写文案 ──
-  api.save();
+  // 同时钉「保存中再调 saveScanToZxg 不弹框、不发请求」（重入保护）
+  startSave();
   const during = btn.textContent;
+  const fcDuring = fetchCalls;
+  api.save();
+  assert(noteDlg.classList.contains("show") === false && fetchCalls === fcDuring,
+         "T3 保存中重调 saveScanToZxg：不弹框、不发第二个请求");
   api.update();
   assert(btn.textContent === during, "T3 保存中 updateScanSaveBtn 直接 return，文案不被抢写");
 
@@ -182,7 +232,7 @@ async function main() {
   assert(btn.onclick === api.save, "T4 finish 后 onclick 交回 saveScanToZxg");
 
   // ── T5 失败 → finish(1500) 复位 ──
-  api.save();
+  startSave();
   pending.reject(new Error("boom"));
   await tick(); await tick(); await tick();
   assert(btn.textContent === "保存失败", "T5 失败文案，实得 " + JSON.stringify(btn.textContent));
@@ -195,7 +245,7 @@ async function main() {
   // 而 500 的 body 依然是合法 JSON：旧实现直接 `r.json()` 后就当成功数据渲染，
   // `tdx_saved` 取不到 → 显示「通达信： 已保存」，把整次失败显示成成功。
   // 这条只在真浏览器 E2E 里先被发现，这里补一条快测（E2E 依赖 Edge，慢）。
-  api.save();
+  startSave();
   pending.resolve({ ok: false, status: 500, json: function () {
     return Promise.resolve({ error: "boom500" });
   } });
@@ -209,7 +259,7 @@ async function main() {
   assert(btn.onclick === api.save, "T6 finish 后 onclick 交回 saveScanToZxg");
 
   // ── T7 500 且 body 不是 JSON（网关/反代常见）也必须判失败 ──
-  api.save();
+  startSave();
   pending.resolve({ ok: false, status: 502, json: function () {
     return Promise.reject(new SyntaxError("Unexpected token <"));
   } });
@@ -223,7 +273,7 @@ async function main() {
   // ── T8 失败展示期（finish(1500) 未 flush）点击不得重入（P2-1）────────
   // 缺陷形态（2026-11-14 评审实测）：catch 立即交回 onclick，而 _scanSaving
   // 要等 finish(1500) 才清 ⇒ 1.5s 内再点 = 两个并发 POST + 新旧收尾互踩。
-  api.save();
+  startSave();
   pending.reject(new Error("boom"));
   await tick(); await tick(); await tick();
   assert(btn.textContent === "保存失败", "T8 前置：失败文案已显示");
@@ -237,10 +287,12 @@ async function main() {
          "T8 finish(1500) 后正常复位、可重试");
 
   // ── T9 旧请求的 finish 定时器不得覆盖新请求（finish 请求 token）──────
-  api.save();
+  // 弹框流程下 UI 层在收尾期不可能重入（T3 的 _scanSaving 守卫拦住），故这里
+  // 直接调 _doScanSave（未来若有别的调用方在收尾期发起新请求）验证 token 守卫。
+  startSave();
   pending.reject(new Error("boom1"));
   await tick(); await tick(); await tick();   // 失败，finish(1500) 挂起
-  api.save();                                  // 收尾期内重入第二个请求
+  api.run(["sz002523"], "");                  // 收尾期内直接发起第二个请求
   flush(1500);                                 // 旧请求的 finish 此时触发
   assert(api.isSaving() === true, "T9 旧 finish 不得清掉新请求的 _scanSaving");
   assert(btn.onclick !== api.save, "T9 旧 finish 不得把按钮交回 save（新请求仍绑取消）");
@@ -251,6 +303,65 @@ async function main() {
   flush(1500);
   assert(api.isSaving() === false && btn.onclick === api.save,
          "T9 新请求自己的 finish 正常复位");
+
+  // ── T10 备注文字：带 note 参数提交 → 后台任务轮询进度（running → done）──
+  startSave("周线突破");
+  assert(!!pending && pending.url.indexOf("note=" + encodeURIComponent("周线突破")) > 0,
+         "T10 备注文字随保存请求提交，实得 " + (pending && pending.url));
+  pending.resolve({ ok: true, status: 200, json: function () {
+    return Promise.resolve({ tdx_saved: 2, ths_saved: 2, ths_msg: "ok",
+                             note_started: true, note_error: "" });
+  } });
+  await tick(); await tick(); await tick();
+  assert(btn.innerHTML.indexOf("同花顺") >= 0 && String(btn.title).indexOf("备注写入中") >= 0,
+         "T10 保存成功后进入备注写入态（title 说明），实得 " + JSON.stringify(btn.title));
+  assert(api.isSaving() === true && btn.onclick !== api.save,
+         "T10 写备注期间保持保存中、点击无效（不可取消）");
+  fetchCalls = 0;
+  flush(800);                                  // setTimeout(pollNote, 800)
+  await tick(); await tick();
+  assert(fetchCalls === 1 && pending && pending.url === "/api/stocks/scan/save/zxg/note",
+         "T10 轮询备注状态接口，实得 " + JSON.stringify(pending && pending.url));
+  pending.resolve({ ok: true, status: 200, json: function () {
+    return Promise.resolve({ state: "running", total: 2, done: 1, written: 1,
+                             skipped: 0, failed: 0, errors: [] });
+  } });
+  await tick(); await tick(); await tick();
+  assert(btn.textContent === "备注写入中 1/2 ...",
+         "T10 进行中文案带进度，实得 " + JSON.stringify(btn.textContent));
+  flush(1000);                                 // 下一次轮询
+  await tick(); await tick();
+  assert(fetchCalls === 2, "T10 每 1s 继续轮询，实得 " + fetchCalls);
+  pending.resolve({ ok: true, status: 200, json: function () {
+    return Promise.resolve({ state: "done", total: 2, done: 2, written: 1, skipped: 1,
+                             failed: 0, errors: ["sz002523: 自选股列表里没有找到该代码"],
+                             addition: "周线突破" });
+  } });
+  await tick(); await tick(); await tick();
+  assert(btn.innerHTML.indexOf("备注") >= 0 && btn.innerHTML.indexOf("跳过") >= 0
+         && btn.innerHTML.indexOf("同花顺") >= 0,
+         "T10 完成后渲染备注汇总（写入/跳过，保留原保存结果），实得 " + btn.innerHTML);
+  assert(String(btn.title).indexOf("没有找到") >= 0,
+         "T10 跳过原因挂 title，实得 " + JSON.stringify(btn.title));
+  assert(api.isSaving() === true, "T10 完成后仍在收尾（finish(3000)）");
+  flush(3000);
+  assert(api.isSaving() === false && btn.onclick === api.save,
+         "T10 finish(3000) 后复位、可再次保存");
+
+  // ── T11 备注任务未启动（note_error）：保存结果照常显示，原因挂 title ──
+  startSave("周线突破");
+  pending.resolve({ ok: true, status: 200, json: function () {
+    return Promise.resolve({ tdx_saved: 2, ths_saved: 2, ths_msg: "ok",
+                             note_started: false,
+                             note_error: "未检测到「同花顺 - 自选股」窗口" });
+  } });
+  await tick(); await tick(); await tick();
+  assert(btn.innerHTML.indexOf("同花顺") >= 0 && String(btn.title).indexOf("备注未写入") >= 0
+         && String(btn.title).indexOf("未检测到") >= 0,
+         "T11 备注未启动：保存结果照常显示，原因挂 title，实得 " + JSON.stringify(btn.title));
+  flush(2000);
+  assert(api.isSaving() === false && btn.onclick === api.save,
+         "T11 finish(2000) 后复位");
 
   process.exit(fails ? 1 : 0);
 }
@@ -369,7 +480,7 @@ def part_static():
     _sj = js.find("// 扫描运行态的", _si + 1) if _si >= 0 else -1
     _blk = js[_si:_sj] if _si >= 0 and _sj > _si else ""
     check("③ 保存状态机切片有效（两个锚点都在，防在整文件上空转假通过）",
-          2000 < len(_blk) < 12000, len(_blk))
+          2000 < len(_blk) < 16000, len(_blk))
     check("③ `var _scanSaving = false;` 全文件恰 1 处（唯一状态变量）",
           js.count("var _scanSaving = false;") == 1,
           js.count("var _scanSaving = false;"))
@@ -413,6 +524,27 @@ def part_static():
           .count("seq !== _scanSaveSeq") == 1,
           _fin[:240])
 
+    # ── 备注文字对话框（2027-01-02）：点「保存到自选」先弹框，确认才提交 ──
+    #   DOM：app.html 的 #ths-note-dialog / #ths-note-input，内联事件全是 window 桥；
+    #   流程：saveScanToZxg 只收集代码 + 弹框（不 fetch）；确定 → _doScanSave(codes, note)；
+    #   提交：note 非空才带 note 参数；note_started 后轮询进度接口，期间不可取消。
+    check("③ 备注对话框 DOM：app.html 含 #ths-note-dialog / #ths-note-input 且内联事件走 window 桥",
+          'id="ths-note-dialog"' in html and 'id="ths-note-input"' in html
+          and 'onkeydown="thsNoteDialogKeydown(event)"' in html
+          and html.count("thsNoteDialogConfirm()") >= 1
+          and html.count("thsNoteDialogCancel()") >= 2)
+    check("③ saveScanToZxg 只弹框不直接发请求；确认后才由 _doScanSave 提交",
+          "window.thsNoteDialogConfirm = function()" in _blk
+          and "_doScanSave(_scanSaveCodes.slice(), text)" in _blk
+          and 'fetch("/api/stocks/scan/save/zxg?codes="' not in _blk
+          and 'var saveUrl = "/api/stocks/scan/save/zxg?codes="' in _blk
+          and 'if (note) { saveUrl += "&note="' in _blk,
+          _blk[:200])
+    check("③ 备注进度轮询：接口 /api/stocks/scan/save/zxg/note + 独立收尾 finish(3000)/finish(2500)",
+          '"/api/stocks/scan/save/zxg/note"' in _blk
+          and _blk.count("finish(3000);") == 1 and _blk.count("finish(2500);") == 1,
+          (_blk.count("finish(3000);"), _blk.count("finish(2500);")))
+
 
 # ══════════════════════════════════════════════════════════════════════
 # ③ 保存到自选：状态机行为（node 桩；node 不在位降级 SKIP）
@@ -439,7 +571,7 @@ def part_save_state():
     out = (proc.stdout or "").strip()
     for line in out.splitlines():
         print("  " + line)      # node 侧自带 PASS/FAIL 前缀，缩进对齐本文件风格
-    check("③ 保存按钮状态机行为：9 条路径全绿（node 桩，rc=0，含 500/非 JSON 5xx/失败态重入/旧收尾不覆盖新请求）",
+    check("③ 保存按钮状态机行为：12 条路径全绿（node 桩，rc=0，含备注对话框/取消不提交/500/非 JSON 5xx/失败态重入/旧收尾不覆盖新请求/备注进度轮询）",
           proc.returncode == 0,
           "rc=%s，末段输出：%s" % (proc.returncode, out[-400:]))
 

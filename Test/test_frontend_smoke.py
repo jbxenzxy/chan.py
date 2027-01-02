@@ -41,6 +41,8 @@ REQUIRED_DOM_IDS = [
     "stock-code-input", "chart-container", "freq-selector",
     "scan-panel", "scan-body", "stats-panel",
     "bsp-filter-dialog", "annotation-menu", "annotation-dialog",
+    # 「保存到自选」备注文字对话框（同花顺备注列写入）
+    "ths-note-dialog", "ths-note-input",
 ]
 
 # 全局 window 函数入口（HTML onclick / onchange 直接引用）
@@ -51,6 +53,7 @@ REQUIRED_WINDOW_FUNCS = [
     "saveScanToZxg", "closeScanPanel", "toggleScanMinimize",
     "scanModeDialogConfirm", "scanModeDialogCancel",
     "annotationAdd", "annotationDialogConfirm", "annotationDialogCancel",
+    "thsNoteDialogConfirm", "thsNoteDialogCancel", "thsNoteDialogKeydown",
     "cancelSelectedPoint", "toggleMirrorMode", "annotationReplayToHere",
     "handleDateChange", "handleDateKeydown", "handleDateInput",
     "onInputKeydown", "onInputChange", "clearInput", "showHistory",

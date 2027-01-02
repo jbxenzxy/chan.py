@@ -17,6 +17,7 @@
  "GET /api/stocks/refresh/read/status",
  "GET /api/stocks/scan/annotation",
  "GET /api/stocks/scan/read/candidates",
+ "GET /api/stocks/scan/save/zxg/note",
  "GET /api/stocks/scan/{task_id}/read/status",
  "GET /api/stocks/{code}/analyze",
  "GET /api/stocks/{code}/read/annotation",

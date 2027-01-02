@@ -684,10 +684,22 @@ async def api_pepb_read(
 # ── 路由 — 自选股保存 ─────────────────────────────────────────────────
 
 @router.post("/api/stocks/scan/save/zxg")
-async def api_stocks_scan_save_zxg(codes: str = Query("")):
-    """保存勾选的股票到通达信+同花顺自选股（orch.zxg_save，业务段已下沉）"""
-    data, status = await run_in_threadpool(orch.zxg_save, codes)
+async def api_stocks_scan_save_zxg(codes: str = Query(""), note: str = Query("")):
+    """保存勾选的股票到通达信+同花顺自选股（orch.zxg_save，业务段已下沉）
+
+    note: 可选，写入同花顺自选股「备注」列的文字内容（空=不写备注）；
+          同花顺加自选成功后启动后台备注任务（走同花顺本机接口 127.0.0.1:9500，
+          不碰桌面），进度轮询 GET /api/stocks/scan/save/zxg/note。
+    """
+    data, status = await run_in_threadpool(orch.zxg_save, codes, note)
     return _json_response(data, status)
+
+
+@router.get("/api/stocks/scan/save/zxg/note")
+async def api_stocks_scan_save_zxg_note():
+    """同花顺备注写入任务状态（保存后前端轮询：state=running/done + 计数/原因）"""
+    data = await run_in_threadpool(orch.zxg_note_status)
+    return _json_response(data)
 
 
 # ── 路由 — 选点管理 ───────────────────────────────────────────────────
